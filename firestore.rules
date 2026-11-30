@@ -18,9 +18,16 @@ service cloud.firestore {
     // Collection: users
     // Fields: email (string), role (string)
     //
+    // Collection: agent_stores
+    // Fields: id (string), agent_name (string), agent_slug (string), prices (map, optional), updated_at (timestamp, optional)
+    //
     // ===============================================================
 
     // Helper Functions
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
     function isAuthenticated() {
       return request.auth != null;
     }
@@ -165,6 +172,17 @@ service cloud.firestore {
              data.profit_balance is number &&
              data.created_at is timestamp &&
              (!('prices' in data) || data.prices is map);
+    }
+
+    function isValidAgentStore(data, agentId) {
+      return data.keys().hasAll(['id', 'agent_name', 'agent_slug']) &&
+             data.keys().hasOnly(['id', 'agent_name', 'agent_slug', 'prices', 'updated_at']) &&
+             data.id is string && data.id == agentId && data.id.size() > 0 && data.id.size() <= 128 &&
+             data.agent_name is string && data.agent_name.size() > 0 && data.agent_name.size() <= 100 &&
+             data.agent_slug is string && data.agent_slug.size() > 0 && data.agent_slug.size() <= 100 &&
+             data.agent_slug.matches('^[a-zA-Z0-9_\\-]+$') &&
+             (!('prices' in data) || data.prices is map) &&
+             (!('updated_at' in data) || data.updated_at is timestamp);
     }
 
     function isValidAgentOrder(data) {
@@ -345,10 +363,18 @@ service cloud.firestore {
 
     match /agents/{agentId} {
       // Protected: Only admin or the agent owner can read the private details (momo_number, profit_balance)
-      // Public storefront customers read sanitized details via /api/agent-store/:slug
+      // Public storefront customers read sanitized details via /api/agent-store/:slug & /agent_stores
       allow read: if isAdmin() || (isAuthenticated() && request.auth.uid == agentId);
-      // Direct client-side agent creation is disabled; agent records can only be created via backend admin / Admin SDK workflow
-      allow create: if false;
+      allow create: if isValidId(agentId) && (
+        isAdmin() || (
+          isAuthenticated() &&
+          request.auth.uid == agentId &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('isAgent', false) == true &&
+          isValidAgent(request.resource.data) &&
+          request.resource.data.id == request.auth.uid &&
+          request.resource.data.profit_balance == 0
+        )
+      );
       // Agent owner can update profile info, but can never modify their profit_balance
       allow update: if isAdmin() || (
         isAuthenticated() && 
@@ -357,6 +383,22 @@ service cloud.firestore {
         request.resource.data.profit_balance == resource.data.profit_balance
       );
       allow delete: if isAdmin();
+    }
+
+    match /agent_stores/{agentId} {
+      // Sanitized public storefront catalog only (strictly no MoMo or financial balance PII)
+      allow get: if isValidId(agentId);
+      allow list: if true;
+      allow create, update: if isValidId(agentId) && (
+        isAdmin() ||
+        (
+          isAuthenticated() &&
+          request.auth.uid == agentId &&
+          exists(/databases/$(database)/documents/agents/$(request.auth.uid)) &&
+          isValidAgentStore(request.resource.data, agentId)
+        )
+      );
+      allow delete: if isValidId(agentId) && isAdmin();
     }
 
     match /agent_orders/{orderId} {

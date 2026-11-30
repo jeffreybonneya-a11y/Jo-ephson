@@ -462,14 +462,14 @@ export default function SupportModal({
                     <Mail className="w-3.5 h-3.5 shrink-0" />
                     support@dataghananow.com
                   </a>
-                  {agentContext ? (
+                  {agentContext?.momo_number ? (
                     <a
-                      href={`https://wa.me/233${agentContext.momo_number ? agentContext.momo_number.trim().replace(/^0/, "") : ""}`}
+                      href={`https://wa.me/233${agentContext.momo_number.trim().replace(/^0/, "")}`}
                       target="_blank"
                       rel="noreferrer"
                       className="text-primary font-black hover:underline"
                     >
-                      WhatsApp {agentContext.agent_name || "Agent"}: {agentContext.momo_number || ""}
+                      WhatsApp {agentContext.agent_name || "Agent"}: {agentContext.momo_number}
                     </a>
                   ) : (
                     <>

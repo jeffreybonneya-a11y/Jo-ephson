@@ -1561,7 +1561,7 @@ export default function CheckoutForm({
                 CLOSE
               </Button>
 
-              {agentContext ? (
+              {agentContext?.momo_number ? (
                 <Button
                   variant="outline"
                   className="w-full h-12 sm:h-14 font-black rounded-xl sm:rounded-2xl border-4 border-[#25D366] text-[#25D366] hover:bg-[#25D366] hover:text-white transition-all gap-2 text-xs sm:text-sm uppercase"

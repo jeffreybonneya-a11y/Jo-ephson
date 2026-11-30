@@ -482,9 +482,26 @@ export default function AdminDashboard() {
       },
     );
 
-    // 7. Listen for Agents
+    // 7. Listen for Agents & keep sanitized public /agent_stores catalog in sync
+    const syncedAgentStoreIds = new Set<string>();
     const unsubAgents = onSnapshot(collection(db, "agents"), (snapshot) => {
-      setAgents(snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() })));
+      const list = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+      setAgents(list);
+      list.forEach((ag: any) => {
+        if (!ag?.id || !ag?.agent_slug || !ag?.agent_name || syncedAgentStoreIds.has(ag.id)) return;
+        syncedAgentStoreIds.add(ag.id);
+        setDoc(
+          doc(db, "agent_stores", ag.id),
+          {
+            id: ag.id,
+            agent_name: String(ag.agent_name).trim(),
+            agent_slug: String(ag.agent_slug).trim(),
+            prices: ag.prices || {},
+            updated_at: serverTimestamp(),
+          },
+          { merge: true }
+        ).catch(() => {});
+      });
     });
 
     // 8. Listen for Profit Requests

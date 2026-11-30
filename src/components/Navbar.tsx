@@ -217,13 +217,22 @@ export default function Navbar({
 
               <div 
                 className="flex items-center gap-2 cursor-pointer select-none group"
-                onClick={() => { onAdminView(false); onHistoryView(false); onStreamView(false); onDownloadView(false); setIsMobileMenuOpen(false); }}
+                onClick={() => {
+                  onAdminView(false);
+                  onHistoryView(false);
+                  onStreamView(false);
+                  onDownloadView(false);
+                  setIsMobileMenuOpen(false);
+                  if (agentContext) {
+                    window.dispatchEvent(new Event('NAVIGATE_TO_HOME'));
+                  }
+                }}
               >
                 {agentContext ? (
                   <div className="relative p-0.5 rounded-2xl bg-gradient-to-r from-amber-400 via-yellow-300 to-amber-500 shadow-[0_0_15px_rgba(245,158,11,0.25)]">
                     <div className="bg-[#06040A] px-3.5 py-1.5 rounded-[14px] flex items-center gap-2 border border-amber-500/40">
                       <span className="font-serif font-black text-base md:text-lg tracking-wide bg-gradient-to-r from-amber-300 via-yellow-200 to-amber-400 bg-clip-text text-transparent">
-                        {agentContext.agent_name.toUpperCase()} STORE
+                        {(agentContext.agent_name || 'AGENT').toUpperCase()} STORE
                       </span>
                       <span className="text-amber-400 text-lg md:text-xl">👑</span>
                     </div>

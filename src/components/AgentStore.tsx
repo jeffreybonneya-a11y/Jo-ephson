@@ -80,6 +80,34 @@ export default function AgentStore({ profile, onSelectBundle }: AgentStoreProps)
       return;
     }
 
+    const syncPublicCatalog = async (uid: string, data: any) => {
+      const cleanName = String(data?.agent_name || 'Agent').trim() || 'Agent';
+      let cleanSlug = String(data?.agent_slug || '').trim();
+      if (!cleanSlug) {
+        cleanSlug =
+          cleanName
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/(^-|-$)/g, '') || `agent-${uid.slice(0, 5)}`;
+      }
+      try {
+        await setDoc(
+          doc(db, 'agent_stores', uid),
+          {
+            id: uid,
+            agent_name: cleanName,
+            agent_slug: cleanSlug,
+            prices: data?.prices || {},
+            updated_at: serverTimestamp(),
+          },
+          { merge: true }
+        );
+      } catch (syncErr) {
+        console.warn('Public agent storefront sync notice:', syncErr);
+      }
+    };
+
+    let hasSyncedOnMount = false;
     const unsubAgent = onSnapshot(doc(db, 'agents', auth.currentUser.uid), (snapshot) => {
       if (snapshot.exists()) {
         const data = snapshot.data();
@@ -96,6 +124,12 @@ export default function AgentStore({ profile, onSelectBundle }: AgentStoreProps)
           });
         }
         setCustomPrices(old => ({ ...priceMap, ...old }));
+
+        // Backfill / synchronize public storefront catalog once per dashboard mount
+        if (!hasSyncedOnMount && auth.currentUser) {
+          hasSyncedOnMount = true;
+          syncPublicCatalog(auth.currentUser.uid, data);
+        }
       } else {
         setAgent(null);
       }
@@ -353,8 +387,8 @@ export default function AgentStore({ profile, onSelectBundle }: AgentStoreProps)
         baseSlug = "agent-" + auth.currentUser.uid.slice(0, 5);
       }
 
-      // Check uniqueness of slug
-      const q = query(collection(db, 'agents'), where('agent_slug', '==', baseSlug));
+      // Check uniqueness of slug against sanitized public catalog
+      const q = query(collection(db, 'agent_stores'), where('agent_slug', '==', baseSlug));
       const querySnap = await getDocs(q);
       let finalSlug = baseSlug;
       if (!querySnap.empty) {
@@ -373,6 +407,19 @@ export default function AgentStore({ profile, onSelectBundle }: AgentStoreProps)
         created_at: serverTimestamp(),
         prices: {}
       });
+
+      // Publish sanitized storefront details to public catalog (strictly no MoMo/balance PII)
+      await setDoc(
+        doc(db, 'agent_stores', auth.currentUser.uid),
+        {
+          id: auth.currentUser.uid,
+          agent_name: regName.trim(),
+          agent_slug: finalSlug,
+          prices: {},
+          updated_at: serverTimestamp(),
+        },
+        { merge: true }
+      );
 
       // Also ensure the user document reflects isAgent: true
       await updateDoc(doc(db, 'users', auth.currentUser.uid), { isAgent: true });
@@ -407,6 +454,17 @@ export default function AgentStore({ profile, onSelectBundle }: AgentStoreProps)
         momo_name: editMomoName.trim(),
         momo_number: editMomoNumber.trim()
       });
+      await setDoc(
+        doc(db, 'agent_stores', auth.currentUser.uid),
+        {
+          id: auth.currentUser.uid,
+          agent_name: editName.trim(),
+          agent_slug: agent.agent_slug,
+          prices: agent.prices || {},
+          updated_at: serverTimestamp(),
+        },
+        { merge: true }
+      );
       toast.success("Profile specifications updated successfully!");
     } catch (err) {
       console.error("Update profile error:", err);
@@ -438,6 +496,17 @@ export default function AgentStore({ profile, onSelectBundle }: AgentStoreProps)
       await updateDoc(doc(db, 'agents', auth.currentUser.uid), {
         prices: updatedPrices
       });
+      await setDoc(
+        doc(db, 'agent_stores', auth.currentUser.uid),
+        {
+          id: auth.currentUser.uid,
+          agent_name: agent.agent_name,
+          agent_slug: agent.agent_slug,
+          prices: updatedPrices,
+          updated_at: serverTimestamp(),
+        },
+        { merge: true }
+      );
       toast.success("Store pricing updated successfully!");
     } catch (err) {
       console.error("Save price error:", err);
@@ -698,17 +767,27 @@ Reference Code: ${refCode}
               <Copy className="w-4 h-4 text-primary" />
               COPY STORE LINK
             </Button>
-            <a 
-              href={`/store/${agent.agent_slug}`} 
-              target="_blank" 
-              rel="noreferrer" 
-              className="w-full"
-            >
-              <Button className="h-12 rounded-xl w-full bg-primary text-secondary font-black text-xs gap-2">
+            {agent.agent_slug ? (
+              <a 
+                href={getAgentStoreUrl(agent.agent_slug)} 
+                target="_blank" 
+                rel="noreferrer" 
+                className="w-full"
+              >
+                <Button className="h-12 rounded-xl w-full bg-primary text-secondary font-black text-xs gap-2 cursor-pointer">
+                  <Store className="w-4 h-4" />
+                  VISIT STORE FRONT
+                </Button>
+              </a>
+            ) : (
+              <Button
+                className="h-12 rounded-xl w-full bg-primary/60 text-secondary font-black text-xs gap-2"
+                onClick={() => toast.error("Store slug is missing. Please save your Store Settings first.")}
+              >
                 <Store className="w-4 h-4" />
                 VISIT STORE FRONT
               </Button>
-            </a>
+            )}
           </div>
         </div>
 

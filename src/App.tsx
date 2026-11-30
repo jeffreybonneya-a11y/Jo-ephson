@@ -12,8 +12,8 @@ import { Toaster, toast } from 'sonner';
 import { auth, db } from './lib/firebase';
 import { onAuthStateChanged, getRedirectResult } from 'firebase/auth';
 import { syncUserCustomerRecord, ADMIN_EMAILS } from '@/src/lib/userSync';
-import { doc, onSnapshot, query, collection, where, setDoc, serverTimestamp } from 'firebase/firestore';
-import { MessageSquare, Zap, Loader2, Crown } from 'lucide-react';
+import { doc, getDoc, onSnapshot, query, collection, where, setDoc, serverTimestamp } from 'firebase/firestore';
+import { MessageSquare, Zap, Loader2, Crown, AlertTriangle, RefreshCw, ArrowLeft } from 'lucide-react';
 import { motion } from 'motion/react';
 import MyOrders from './components/MyOrders';
 import { UserProfile } from './types';
@@ -69,7 +69,20 @@ export default function App() {
 
   // Agent store context
   const [agentContext, setAgentContext] = useState<any>(null);
-  const [isAgentStoreView, setIsAgentStoreView] = useState(false);
+  const [isAgentStoreView, setIsAgentStoreView] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const p = window.location.pathname;
+    const sp = new URLSearchParams(window.location.search);
+    return /^\/store\/[a-zA-Z0-9_\-]+$/.test(p) || Boolean(sp.get('agent'));
+  });
+  const [agentStoreLoading, setAgentStoreLoading] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const p = window.location.pathname;
+    const sp = new URLSearchParams(window.location.search);
+    return /^\/store\/[a-zA-Z0-9_\-]+$/.test(p) || Boolean(sp.get('agent'));
+  });
+  const [agentStoreError, setAgentStoreError] = useState<string | null>(null);
+  const [agentStoreRetryKey, setAgentStoreRetryKey] = useState(0);
   const [hasRegisteredAgent, setHasRegisteredAgent] = useState(false);
 
   // Theme management
@@ -478,6 +491,13 @@ export default function App() {
       setIsHistoryView(false);
       setIsStreamView(false);
       setIsDownloadView(false);
+      setIsAgentStoreView(false);
+      setAgentContext(null);
+      setAgentStoreError(null);
+      setAgentStoreLoading(false);
+      if (typeof window !== 'undefined' && (window.location.pathname.startsWith('/store/') || new URLSearchParams(window.location.search).has('agent'))) {
+        window.history.pushState({}, '', '/');
+      }
       window.scrollTo({ top: 0, behavior: 'smooth' });
     };
 
@@ -505,40 +525,133 @@ export default function App() {
     window.addEventListener('NAVIGATE_TO_HISTORY', handleHistoryNav);
     window.addEventListener('NAVIGATE_TO_AGENT_STORE', handleAgentStoreNav);
 
-    const path = window.location.pathname;
-    const match = path.match(/^\/store\/([a-zA-Z0-9_\-]+)$/);
-    const searchParams = new URLSearchParams(window.location.search);
-    const slug = match ? match[1] : searchParams.get('agent');
-
-    if (slug) {
-      setIsAgentStoreView(true);
-      fetch(getApiUrl(`/api/agent-store/${encodeURIComponent(slug)}`))
-        .then((res) => res.json())
-        .then((data) => {
-          if (data.success && data.agent) {
-            setAgentContext(data.agent);
-          } else {
-            setAgentContext(null);
-          }
-        })
-        .catch((err) => {
-          console.error("Agent store fetch notice:", err);
-          setAgentContext(null);
-        });
-
-      return () => {
-        window.removeEventListener('NAVIGATE_TO_HOME', handleHomeNav);
-        window.removeEventListener('NAVIGATE_TO_HISTORY', handleHistoryNav);
-        window.removeEventListener('NAVIGATE_TO_AGENT_STORE', handleAgentStoreNav);
-      };
-    }
-
     return () => {
       window.removeEventListener('NAVIGATE_TO_HOME', handleHomeNav);
       window.removeEventListener('NAVIGATE_TO_HISTORY', handleHistoryNav);
       window.removeEventListener('NAVIGATE_TO_AGENT_STORE', handleAgentStoreNav);
     };
   }, [user]);
+
+  useEffect(() => {
+    const path = window.location.pathname;
+    const match = path.match(/^\/store\/([a-zA-Z0-9_\-]+)$/);
+    const searchParams = new URLSearchParams(window.location.search);
+    const slug = (match ? match[1] : searchParams.get('agent'))?.trim() || '';
+
+    if (!slug) {
+      setIsAgentStoreView(false);
+      setAgentStoreLoading(false);
+      setAgentStoreError(null);
+      return;
+    }
+
+    // Avoid re-flashing loading state when auth finishes resolving if this slug is already loaded
+    if (
+      agentContext &&
+      String(agentContext.agent_slug || '').toLowerCase() === slug.toLowerCase() &&
+      agentStoreRetryKey === 0
+    ) {
+      setIsAgentStoreView(true);
+      setAgentStoreLoading(false);
+      setAgentStoreError(null);
+      return;
+    }
+
+    let cancelled = false;
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 15000);
+
+    setIsAgentStoreView(true);
+    setAgentStoreLoading(true);
+    setAgentStoreError(null);
+
+    const loadAgentStore = async () => {
+      try {
+        const headers = await getOptionalAuthHeaders();
+        const res = await fetch(getApiUrl(`/api/agent-store/${encodeURIComponent(slug)}`), {
+          headers,
+          signal: controller.signal,
+        });
+        const data = await res.json().catch(() => ({}));
+
+        if (res.ok && data?.success && data?.agent && data.agent.agent_name) {
+          if (!cancelled) {
+            setAgentContext(data.agent);
+            setAgentStoreError(null);
+          }
+          return;
+        }
+
+        // Fallback if signed-in agent/owner opens their own storefront before public catalog sync
+        const activeUser = auth.currentUser;
+        if (activeUser && !activeUser.isAnonymous) {
+          try {
+            const ownSnap = await getDoc(doc(db, 'agents', activeUser.uid));
+            if (ownSnap.exists()) {
+              const ownData = ownSnap.data() || {};
+              const ownSlug = String(ownData.agent_slug || '').trim();
+              if (ownSlug && ownSlug.toLowerCase() === slug.toLowerCase()) {
+                const sanitized = {
+                  id: ownSnap.id,
+                  agent_name: String(ownData.agent_name || 'Agent'),
+                  agent_slug: ownSlug,
+                  prices: ownData.prices || {},
+                };
+                // Best-effort sync to public /agent_stores catalog
+                setDoc(
+                  doc(db, 'agent_stores', ownSnap.id),
+                  {
+                    ...sanitized,
+                    updated_at: serverTimestamp(),
+                  },
+                  { merge: true }
+                ).catch(() => {});
+                if (!cancelled) {
+                  setAgentContext(sanitized);
+                  setAgentStoreError(null);
+                }
+                return;
+              }
+            }
+          } catch (ownerFallbackErr) {
+            console.warn('[Agent Store] Signed-in owner fallback notice:', ownerFallbackErr);
+          }
+        }
+
+        if (!cancelled) {
+          setAgentContext(null);
+          setAgentStoreError(
+            res.status === 404
+              ? 'This agent storefront could not be found or is no longer active.'
+              : data?.error || 'Could not load this agent storefront right now. Please try again.'
+          );
+        }
+      } catch (err: any) {
+        if (!cancelled) {
+          console.error('Agent store fetch notice:', err);
+          setAgentContext(null);
+          setAgentStoreError(
+            err?.name === 'AbortError'
+              ? 'Loading the agent storefront timed out. Please check your connection and retry.'
+              : 'Network error while loading this agent storefront. Please try again.'
+          );
+        }
+      } finally {
+        window.clearTimeout(timeoutId);
+        if (!cancelled) {
+          setAgentStoreLoading(false);
+        }
+      }
+    };
+
+    loadAgentStore();
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timeoutId);
+      controller.abort();
+    };
+  }, [user, agentStoreRetryKey]);
 
   const [activeService, setActiveService] = useState('data');
 
@@ -619,7 +732,12 @@ export default function App() {
             onBack={() => setIsDownloadView(false)} 
           />
         ) : isAgentStoreView ? (
-          agentContext ? (
+          agentStoreLoading && !agentContext ? (
+            <div className="flex flex-col items-center justify-center min-h-[70vh] gap-4 px-4">
+              <Loader2 className="w-12 h-12 text-primary animate-spin" />
+              <p className="text-slate-500 font-black text-xs tracking-[0.2em]">LOADING AGENT STORE...👑</p>
+            </div>
+          ) : agentContext ? (
             <div className="min-h-screen">
               <div className="pt-24 pb-12 text-center bg-gradient-to-b from-primary/5 to-transparent">
                 <div className="inline-flex items-center gap-2 px-6 py-2 rounded-full bg-slate-900 text-white text-xs font-black uppercase tracking-widest mb-6 shadow-lg">
@@ -627,7 +745,7 @@ export default function App() {
                   VERIFIED ROYAL AGENT
                 </div>
                 <h2 className="text-4xl md:text-6xl font-black mb-4 dark:text-white uppercase tracking-tight">
-                  {agentContext.agent_name.toUpperCase()}'S DEALS
+                  {(agentContext.agent_name || 'AGENT').toUpperCase()}'S DEALS
                 </h2>
                 <p className="text-slate-500 font-bold max-w-xl mx-auto text-base md:text-lg">
                   Welcome to my store! Tap any bundle below to purchase with instant auto-delivery.
@@ -636,9 +754,38 @@ export default function App() {
               <BundleList onSelectBundle={handleSelectBundle} agentContext={agentContext} />
             </div>
           ) : (
-            <div className="flex flex-col items-center justify-center min-h-[70vh] gap-4">
-              <Loader2 className="w-12 h-12 text-primary animate-spin" />
-              <p className="text-slate-500 font-black text-xs tracking-[0.2em]">LOADING AGENT STORE...👑</p>
+            <div className="flex flex-col items-center justify-center min-h-[70vh] px-4 pt-20">
+              <div className="max-w-md w-full bg-white dark:bg-slate-950 rounded-[2rem] p-8 text-center border-2 border-slate-200 dark:border-slate-800 shadow-xl space-y-5">
+                <div className="w-16 h-16 rounded-2xl bg-amber-500/10 text-amber-500 flex items-center justify-center mx-auto">
+                  <AlertTriangle className="w-8 h-8" />
+                </div>
+                <div className="space-y-2">
+                  <h2 className="text-xl font-black uppercase tracking-tight dark:text-white">
+                    Agent Storefront Unavailable
+                  </h2>
+                  <p className="text-sm font-semibold text-slate-500 dark:text-slate-400">
+                    {agentStoreError || 'We could not load this agent storefront right now.'}
+                  </p>
+                </div>
+                <div className="flex flex-col sm:flex-row gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setAgentStoreRetryKey((k) => k + 1)}
+                    className="flex-1 h-11 px-4 rounded-xl bg-primary text-secondary font-black text-xs uppercase tracking-wider inline-flex items-center justify-center gap-2 cursor-pointer hover:opacity-90 transition"
+                  >
+                    <RefreshCw className="w-4 h-4" />
+                    Retry
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => window.dispatchEvent(new Event('NAVIGATE_TO_HOME'))}
+                    className="flex-1 h-11 px-4 rounded-xl bg-slate-100 dark:bg-slate-900 text-foreground dark:text-white font-black text-xs uppercase tracking-wider inline-flex items-center justify-center gap-2 cursor-pointer hover:bg-slate-200 dark:hover:bg-slate-800 transition"
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                    Main Store
+                  </button>
+                </div>
+              </div>
             </div>
           )
         ) : isAdminView && isAdmin ? (

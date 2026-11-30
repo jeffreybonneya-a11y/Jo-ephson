@@ -823,7 +823,10 @@ async function calculateAuthoritativePrice(params: {
     let agentDetails: any = null;
     if (params.agentId) {
         try {
-            const agentSnap = await getFirestoreDoc('agents', params.agentId);
+            let agentSnap = await getFirestoreDoc('agents', params.agentId);
+            if (!agentSnap || !agentSnap.exists) {
+                agentSnap = await getFirestoreDoc('agent_stores', params.agentId);
+            }
             if (agentSnap && agentSnap.exists) {
                 agentDetails = agentSnap.data();
                 if (agentDetails.prices && params.bundleId && agentDetails.prices[params.bundleId]) {
@@ -1737,38 +1740,218 @@ app.patch('/api/admin/support/tickets/:ticketId', async (req, res) => {
     }
 });
 
+function parseFirestoreRestValue(val: any): any {
+    if (!val || typeof val !== 'object') return undefined;
+    if ('stringValue' in val) return val.stringValue;
+    if ('integerValue' in val) return Number(val.integerValue);
+    if ('doubleValue' in val) return Number(val.doubleValue);
+    if ('booleanValue' in val) return Boolean(val.booleanValue);
+    if ('nullValue' in val) return null;
+    if ('timestampValue' in val) return val.timestampValue;
+    if ('mapValue' in val) {
+        const out: Record<string, any> = {};
+        const fields = val.mapValue?.fields || {};
+        for (const k of Object.keys(fields)) {
+            out[k] = parseFirestoreRestValue(fields[k]);
+        }
+        return out;
+    }
+    if ('arrayValue' in val) {
+        const vals = val.arrayValue?.values || [];
+        return vals.map((v: any) => parseFirestoreRestValue(v));
+    }
+    return undefined;
+}
+
+function parseFirestoreRestDocument(docObj: any): { id: string; data: Record<string, any> } | null {
+    if (!docObj || !docObj.name || !docObj.fields) return null;
+    const parts = String(docObj.name).split('/');
+    const id = parts[parts.length - 1] || '';
+    const data: Record<string, any> = {};
+    for (const k of Object.keys(docObj.fields)) {
+        data[k] = parseFirestoreRestValue(docObj.fields[k]);
+    }
+    return { id, data };
+}
+
+async function lookupAgentStoreWithUserToken(
+    idToken: string,
+    slugCandidates: string[],
+    authUser: { uid: string; email: string }
+): Promise<{ id: string; agent_name: string; agent_slug: string; prices: Record<string, any> } | null> {
+    const projectId = fbClientConfig.projectId;
+    const databaseId = fbClientConfig.firestoreDatabaseId || '(default)';
+    const baseDocsUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents`;
+
+    // 1. Check the signed-in user's own /agents/{uid} document first
+    try {
+        const ownResp = await axios.get(`${baseDocsUrl}/agents/${encodeURIComponent(authUser.uid)}`, {
+            headers: { Authorization: `Bearer ${idToken}` },
+            timeout: 8000,
+            validateStatus: () => true,
+        });
+        if (ownResp.status === 200 && ownResp.data?.fields) {
+            const parsed = parseFirestoreRestDocument(ownResp.data);
+            if (parsed) {
+                const rawSlug = String(parsed.data.agent_slug || '').trim();
+                if (slugCandidates.includes(rawSlug.toLowerCase()) || slugCandidates.includes(rawSlug)) {
+                    return {
+                        id: parsed.id || authUser.uid,
+                        agent_name: String(parsed.data.agent_name || 'Agent'),
+                        agent_slug: rawSlug,
+                        prices: parsed.data.prices || {},
+                    };
+                }
+            }
+        }
+    } catch {}
+
+    // 2. If caller is an Admin, run a Firestore REST query against /agents
+    const isAdminCaller = ADMIN_EMAILS_LIST.includes(authUser.email.toLowerCase().trim());
+    if (isAdminCaller) {
+        for (const candidate of slugCandidates) {
+            try {
+                const queryResp = await axios.post(
+                    `${baseDocsUrl}:runQuery`,
+                    {
+                        structuredQuery: {
+                            from: [{ collectionId: 'agents' }],
+                            where: {
+                                fieldFilter: {
+                                    field: { fieldPath: 'agent_slug' },
+                                    op: 'EQUAL',
+                                    value: { stringValue: candidate },
+                                },
+                            },
+                            limit: 1,
+                        },
+                    },
+                    {
+                        headers: { Authorization: `Bearer ${idToken}` },
+                        timeout: 8000,
+                        validateStatus: () => true,
+                    }
+                );
+                if (queryResp.status === 200 && Array.isArray(queryResp.data)) {
+                    for (const row of queryResp.data) {
+                        if (row?.document) {
+                            const parsed = parseFirestoreRestDocument(row.document);
+                            if (parsed) {
+                                return {
+                                    id: parsed.id,
+                                    agent_name: String(parsed.data.agent_name || 'Agent'),
+                                    agent_slug: String(parsed.data.agent_slug || candidate),
+                                    prices: parsed.data.prices || {},
+                                };
+                            }
+                        }
+                    }
+                }
+            } catch {}
+        }
+    }
+
+    return null;
+}
+
 // REST Endpoint: Sanitized Public Agent Storefront Lookup
 app.get('/api/agent-store/:slug', async (req, res) => {
     try {
-        const { slug } = req.params;
-        if (!slug) {
+        const rawSlug = String(req.params.slug || '').trim();
+        if (!rawSlug) {
             return res.status(400).json({ success: false, error: 'slug is required' });
         }
 
-        const cRef = clientCollection(serverClientDb, 'agents');
-        const q = clientQuery(cRef, clientWhere('agent_slug', '==', slug.toLowerCase().trim()), clientLimit(1));
-        let snap = await clientGetDocs(q);
+        const normalizedSlug = rawSlug.toLowerCase();
+        const slugCandidates = Array.from(new Set([normalizedSlug, rawSlug].filter(Boolean)));
+        let foundAgent: { id: string; agent_name: string; agent_slug: string; prices: Record<string, any> } | null = null;
+        let querySucceeded = false;
 
-        if (snap.empty) {
-            const qExact = clientQuery(cRef, clientWhere('agent_slug', '==', slug.trim()), clientLimit(1));
-            snap = await clientGetDocs(qExact);
+        // 1. If Firebase Admin Service Account is configured (e.g., production), query /agents directly
+        if (admin.apps.length > 0 && process.env.FIREBASE_SERVICE_ACCOUNT) {
+            try {
+                const { getFirestore: getAdminFirestore } = await import('firebase-admin/firestore');
+                const adminDb = fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
+                    ? getAdminFirestore(admin.app(), fbClientConfig.firestoreDatabaseId)
+                    : getAdminFirestore(admin.app());
+                for (const candidate of slugCandidates) {
+                    const adminSnap = await adminDb.collection('agents').where('agent_slug', '==', candidate).limit(1).get();
+                    if (!adminSnap.empty) {
+                        const docSnap = adminSnap.docs[0];
+                        const docData = docSnap.data() || {};
+                        foundAgent = {
+                            id: docSnap.id,
+                            agent_name: String(docData.agent_name || 'Agent'),
+                            agent_slug: String(docData.agent_slug || candidate),
+                            prices: docData.prices || {},
+                        };
+                        break;
+                    }
+                }
+                querySucceeded = true;
+            } catch (adminErr: any) {
+                console.warn('[Agent Store] Admin SDK fallback notice:', adminErr?.message || adminErr);
+            }
         }
 
-        if (snap.empty) {
+        // 2. Query sanitized public /agent_stores collection via serverClientDb
+        if (!foundAgent) {
+            try {
+                const storeCol = clientCollection(serverClientDb, 'agent_stores');
+                for (const candidate of slugCandidates) {
+                    const q = clientQuery(storeCol, clientWhere('agent_slug', '==', candidate), clientLimit(1));
+                    const snap = await clientGetDocs(q);
+                    if (!snap.empty) {
+                        const docSnap = snap.docs[0];
+                        const docData = docSnap.data() || {};
+                        foundAgent = {
+                            id: docData.id || docSnap.id,
+                            agent_name: String(docData.agent_name || 'Agent'),
+                            agent_slug: String(docData.agent_slug || candidate),
+                            prices: docData.prices || {},
+                        };
+                        break;
+                    }
+                }
+                querySucceeded = true;
+            } catch (storeErr: any) {
+                console.warn('[Agent Store] public agent_stores query notice:', storeErr?.message || storeErr);
+            }
+        }
+
+        // 3. Authenticated caller fallback (handles existing agents visiting before /agent_stores backfill)
+        if (!foundAgent) {
+            const authHeader = req.headers['authorization'];
+            const idToken = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+            if (idToken) {
+                const authUser = await verifyRequestUser(req);
+                if (authUser) {
+                    foundAgent = await lookupAgentStoreWithUserToken(idToken, slugCandidates, authUser);
+                    if (foundAgent) {
+                        querySucceeded = true;
+                    }
+                }
+            }
+        }
+
+        if (foundAgent) {
+            // Strict data sanitization: strictly NO momo_number, momo_name, or profit_balance returned
+            return res.json({
+                success: true,
+                agent: {
+                    id: foundAgent.id,
+                    agent_name: foundAgent.agent_name,
+                    agent_slug: foundAgent.agent_slug,
+                    prices: foundAgent.prices || {},
+                },
+            });
+        }
+
+        if (querySucceeded) {
             return res.status(404).json({ success: false, error: 'Agent storefront not found' });
         }
 
-        const docData = snap.docs[0].data();
-        // Strict data sanitization: strictly NO momo_number, momo_name, or profit_balance returned
-        return res.json({
-            success: true,
-            agent: {
-                id: snap.docs[0].id,
-                agent_name: docData.agent_name,
-                agent_slug: docData.agent_slug,
-                prices: docData.prices || {}
-            }
-        });
+        return res.status(500).json({ success: false, error: 'Failed to fetch agent store' });
     } catch (err: any) {
         console.error('[Agent Store Error]:', err.message || err);
         return res.status(500).json({ success: false, error: 'Failed to fetch agent store' });

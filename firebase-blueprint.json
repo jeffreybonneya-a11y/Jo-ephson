@@ -102,6 +102,19 @@
       },
       "required": ["id", "agent_name", "agent_slug", "momo_name", "momo_number", "profit_balance", "created_at"]
     },
+    "AgentStorePublic": {
+      "title": "Agent Store Public Catalog",
+      "description": "Sanitized public storefront details for an agent store (strictly no MoMo or financial fields).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "agent_name": { "type": "string" },
+        "agent_slug": { "type": "string" },
+        "prices": { "type": "object" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "agent_name", "agent_slug"]
+    },
     "AgentOrder": {
       "title": "Agent Order",
       "description": "Order made via an agent store.",
@@ -325,6 +338,10 @@
     "/agents/{agentId}": {
       "schema": "Agent",
       "description": "Registered agents list and configurations."
+    },
+    "/agent_stores/{agentId}": {
+      "schema": "AgentStorePublic",
+      "description": "Publicly readable non-PII agent storefront catalog (agent name, slug, prices)."
     },
     "/agent_orders/{orderId}": {
       "schema": "AgentOrder",
