@@ -180,6 +180,17 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       }
     },
+    "ChristmasSettings": {
+      "title": "Christmas Decorations Settings",
+      "description": "Global site-wide toggle controlling tasteful Christmas decorations on the customer storefront (stored at settings/christmas).",
+      "type": "object",
+      "properties": {
+        "christmasEnabled": { "type": "boolean", "description": "Whether Christmas decorations are enabled on the customer storefront. Defaults to false." },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string" }
+      },
+      "required": ["christmasEnabled"]
+    },
     "BookingCode": {
       "title": "Booking Code",
       "description": "Betting booking slip code with odds and price.",

@@ -21,9 +21,12 @@ import {
 import { toast } from 'sonner';
 import { useServiceStatus } from '@/src/hooks/useServiceStatus';
 import { ServiceId } from '@/src/lib/serviceStatus';
+import { useChristmasMode } from '@/src/hooks/useChristmasMode';
+import { ChristmasHomepageGarland } from './ChristmasDecorations';
 
 export default function Hero() {
   const { isOutOfStock, getServiceName } = useServiceStatus();
+  const { christmasEnabled } = useChristmasMode();
 
   const notifyIfOutOfStock = (serviceId: ServiceId) => {
     if (isOutOfStock(serviceId)) {
@@ -202,6 +205,8 @@ export default function Hero() {
 
           </div>
         </motion.div>
+
+        <ChristmasHomepageGarland enabled={christmasEnabled} />
 
         {/* SECTION 3: PLACE NEW ORDER • SELECT SERVICE (Exactly 7 Active Service Cards, NO Streaming) */}
         <motion.div

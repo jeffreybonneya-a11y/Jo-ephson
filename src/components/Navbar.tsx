@@ -11,6 +11,8 @@ import { isOrderSuccessfullyPaid } from '@/src/lib/orderDeduplication';
 import AuthModal from './AuthModal';
 import SupportModal from './SupportModal';
 import BrandWordmark from './BrandWordmark';
+import { useChristmasMode } from '@/src/hooks/useChristmasMode';
+import { ChristmasHeaderLights } from './ChristmasDecorations';
 
 interface NavbarProps {
   onAdminView: (isAdmin: boolean) => void;
@@ -46,6 +48,7 @@ export default function Navbar({
   agentContext = null
 }: NavbarProps) {
   const { branding } = useBranding();
+  const { christmasEnabled } = useChristmasMode();
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [isSupportOpen, setIsSupportOpen] = useState(false);
   const [supportPrefill, setSupportPrefill] = useState<{ orderRef?: string; phone?: string }>({});
@@ -307,6 +310,7 @@ export default function Navbar({
             </div>
           </div>
         </div>
+        <ChristmasHeaderLights enabled={christmasEnabled && !isAdminView} />
       </nav>
 
       {/* Slide-out Drawer Navigation (Triggered by Hamburger Menu) */}

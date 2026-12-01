@@ -106,6 +106,7 @@ import AdminBookingCodesManager from "./AdminBookingCodesManager";
 import AdminDownloadsManager from "./AdminDownloadsManager";
 import AdminEFootballTab from "./AdminEFootballTab";
 import AdminServiceStatusManager from "./AdminServiceStatusManager";
+import AdminChristmasManager from "./AdminChristmasManager";
 import { CloudinaryImageUploader } from "@/src/components/CloudinaryImageUploader";
 
 const parseDataAmountToMB = (amountStr: string): number => {
@@ -2690,6 +2691,13 @@ export default function AdminDashboard() {
                   {complaints.filter((c) => c.status === "open" || c.status === "in_progress").length}
                 </span>
               )}
+            </TabsTrigger>
+            <TabsTrigger
+              value="christmas"
+              className="h-9 px-4 rounded-lg font-black text-[10px] uppercase tracking-widest data-[state=active]:bg-emerald-700 data-[state=active]:text-amber-300 data-[state=active]:shadow-sm transition-all focus-visible:ring-0 flex items-center gap-1.5"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              CHRISTMAS 🎄
             </TabsTrigger>
           </TabsList>
         </div>
@@ -6884,6 +6892,10 @@ export default function AdminDashboard() {
 
         <TabsContent value="service_status" className="mt-0 outline-none">
           <AdminServiceStatusManager />
+        </TabsContent>
+
+        <TabsContent value="christmas" className="mt-0 outline-none">
+          <AdminChristmasManager />
         </TabsContent>
       </Tabs>
     </div>

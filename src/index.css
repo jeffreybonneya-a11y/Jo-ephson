@@ -191,4 +191,43 @@
   .custom-scrollbar::-webkit-scrollbar-thumb {
     @apply bg-slate-300 dark:bg-slate-700 rounded-full transition-colors hover:bg-primary;
   }
+
+  /* Subtle, non-flashing seasonal animations when Christmas mode is enabled */
+  @keyframes dgn-christmas-glow {
+    0%, 100% {
+      opacity: 0.72;
+    }
+    50% {
+      opacity: 1;
+    }
+  }
+
+  @keyframes dgn-christmas-float {
+    0%, 100% {
+      transform: translateY(0px);
+    }
+    50% {
+      transform: translateY(4px);
+    }
+  }
+
+  .christmas-soft-glow {
+    animation: dgn-christmas-glow 5s ease-in-out infinite;
+  }
+
+  .christmas-soft-glow-alt {
+    animation: dgn-christmas-glow 6.5s ease-in-out infinite 1.8s;
+  }
+
+  .christmas-soft-float {
+    animation: dgn-christmas-float 7s ease-in-out infinite;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .christmas-soft-glow,
+    .christmas-soft-glow-alt,
+    .christmas-soft-float {
+      animation: none !important;
+    }
+  }
 }

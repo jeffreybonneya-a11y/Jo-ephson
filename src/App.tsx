@@ -38,9 +38,12 @@ import { getSeoPageData, SeoPageData, SEO_PAGES } from './data/seoPages';
 import { getApiUrl, getOptionalAuthHeaders } from './lib/api';
 import { cleanupMonetagInPagePush } from './lib/monetag';
 import { useServiceStatus } from './hooks/useServiceStatus';
+import { useChristmasMode } from './hooks/useChristmasMode';
+import { ChristmasAmbientAccents } from './components/ChristmasDecorations';
 
 export default function App() {
   const { branding } = useBranding();
+  const { christmasEnabled } = useChristmasMode();
   const { isProductOutOfStock, getServiceIdForProduct, getServiceName } = useServiceStatus();
   const [currentSeoPage, setCurrentSeoPage] = useState<SeoPageData | null>(() => {
     if (typeof window !== 'undefined') {
@@ -684,6 +687,7 @@ export default function App() {
     return (
       <>
         <Toaster position="top-center" richColors />
+        <ChristmasAmbientAccents enabled={christmasEnabled} />
         <SeoPageLayout 
           data={currentSeoPage} 
           onNavigateToStore={handleNavigateToStore} 
@@ -697,6 +701,7 @@ export default function App() {
   return (
     <div className="min-h-screen bg-background font-sans antialiased">
       <Toaster position="top-center" richColors />
+      <ChristmasAmbientAccents enabled={christmasEnabled && !(isAdminView && isAdmin)} />
       
       {announcement?.active && (
         <motion.div 

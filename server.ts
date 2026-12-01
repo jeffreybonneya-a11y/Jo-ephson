@@ -2595,6 +2595,183 @@ async function patchAdminFirestoreDoc(
     };
 }
 
+async function upsertAdminFirestoreDoc(
+    collectionName: string,
+    docId: string,
+    updates: Record<string, any>,
+    idToken: string
+): Promise<{ id: string; data: Record<string, any>; updateTime?: string }> {
+    const fieldKeys = Object.keys(updates).filter((k) => updates[k] !== undefined);
+    if (admin.apps.length > 0 && process.env.FIREBASE_SERVICE_ACCOUNT) {
+        const { getFirestore: getAdminFirestore, Timestamp: AdminTimestamp } = await import('firebase-admin/firestore');
+        const adminDb =
+            fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
+                ? getAdminFirestore(admin.app(), fbClientConfig.firestoreDatabaseId)
+                : getAdminFirestore(admin.app());
+        const docRef = adminDb.collection(collectionName).doc(docId);
+        const payload: Record<string, any> = {};
+        for (const k of fieldKeys) {
+            const v = updates[k];
+            if (v && typeof v === 'object' && v.__firestoreTimestamp) {
+                payload[k] = AdminTimestamp.fromDate(new Date(String(v.__firestoreTimestamp)));
+            } else {
+                payload[k] = v;
+            }
+        }
+        await docRef.set(payload, { merge: true });
+        const refreshed = await docRef.get();
+        return {
+            id: refreshed.id,
+            data: refreshed.data() || {},
+            updateTime: refreshed.updateTime ? refreshed.updateTime.toDate().toISOString() : undefined,
+        };
+    }
+
+    const { baseDocsUrl } = getFirestoreRestBaseUrl();
+    const params = new URLSearchParams();
+    for (const k of fieldKeys) {
+        params.append('updateMask.fieldPaths', k);
+    }
+
+    const fields: Record<string, any> = {};
+    for (const k of fieldKeys) {
+        const encoded = encodeFirestoreRestValue(updates[k]);
+        if (encoded !== undefined) fields[k] = encoded;
+    }
+
+    const url = `${baseDocsUrl}/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}?${params.toString()}`;
+    const resp = await axios.patch(
+        url,
+        { fields },
+        {
+            headers: {
+                Authorization: `Bearer ${idToken}`,
+                'Content-Type': 'application/json',
+            },
+            timeout: 12000,
+            validateStatus: () => true,
+        }
+    );
+
+    if (resp.status !== 200 || !resp.data) {
+        const errMsg = resp.data?.error?.message || `Firestore upsert failed with status ${resp.status}`;
+        const err: any = new Error(errMsg);
+        err.httpStatus = resp.status;
+        err.firestoreStatus = resp.data?.error?.status;
+        throw err;
+    }
+
+    const parsed = parseFirestoreRestDocument(resp.data);
+    return {
+        id: parsed?.id || docId,
+        data: parsed?.data || {},
+        updateTime: resp.data.updateTime,
+    };
+}
+
+const serverChristmasOps = {
+    getSettings: async (): Promise<{ exists: boolean; christmasEnabled: boolean; updatedAt?: any; updatedBy?: string }> => {
+        const docSnap = await serverFirestoreOps.getDoc('settings', 'christmas');
+        if (!docSnap) {
+            throw new Error('Failed to read Christmas settings from Firestore');
+        }
+        if (!docSnap.exists) {
+            return { exists: false, christmasEnabled: false };
+        }
+        const data = docSnap.data() || {};
+        return {
+            exists: true,
+            christmasEnabled: data.christmasEnabled === true,
+            updatedAt: data.updatedAt || null,
+            updatedBy: data.updatedBy || undefined,
+        };
+    },
+    saveSettings: async (
+        christmasEnabled: boolean,
+        updatedBy: string,
+        idToken: string
+    ): Promise<{ christmasEnabled: boolean; updatedAt: string; updatedBy: string }> => {
+        const nowIso = new Date().toISOString();
+        const saved = await upsertAdminFirestoreDoc(
+            'settings',
+            'christmas',
+            {
+                christmasEnabled: Boolean(christmasEnabled),
+                updatedAt: { __firestoreTimestamp: nowIso },
+                updatedBy,
+            },
+            idToken
+        );
+        return {
+            christmasEnabled: saved.data?.christmasEnabled === true,
+            updatedAt: typeof saved.data?.updatedAt === 'string' ? saved.data.updatedAt : nowIso,
+            updatedBy: String(saved.data?.updatedBy || updatedBy),
+        };
+    },
+};
+
+// Public read endpoint for storefront Christmas decorations configuration
+app.get('/api/settings/christmas', async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    try {
+        const state = await serverChristmasOps.getSettings();
+        return res.json({
+            success: true,
+            christmasEnabled: state.christmasEnabled === true,
+            exists: state.exists,
+            updatedAt: state.updatedAt || null,
+        });
+    } catch (err: any) {
+        console.warn('[Christmas Settings Get Notice]:', err?.message || err);
+        return res.json({
+            success: true,
+            christmasEnabled: false,
+            fallback: true,
+        });
+    }
+});
+
+async function handleAdminUpdateChristmasSettings(req: express.Request, res: express.Response) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    try {
+        const authUser = await verifyRequestUser(req);
+        if (!authUser) {
+            return res.status(401).json({ success: false, error: 'Authentication required' });
+        }
+        if (!ADMIN_EMAILS_LIST.includes(authUser.email.toLowerCase().trim())) {
+            return res.status(403).json({ success: false, error: 'Admin authorization required' });
+        }
+
+        if (typeof req.body?.christmasEnabled !== 'boolean') {
+            return res.status(400).json({
+                success: false,
+                error: 'Invalid payload: christmasEnabled must be a boolean',
+            });
+        }
+
+        const idToken = String(req.headers['authorization'] || '').slice(7).trim();
+        const requestedEnabled = req.body.christmasEnabled;
+        const confirmed = await serverChristmasOps.saveSettings(requestedEnabled, authUser.email, idToken);
+
+        return res.json({
+            success: true,
+            christmasEnabled: confirmed.christmasEnabled === true,
+            updatedAt: confirmed.updatedAt,
+            updatedBy: confirmed.updatedBy,
+        });
+    } catch (err: any) {
+        console.error('[Admin Christmas Settings Update Error]:', err?.message || err);
+        const statusCode = err?.httpStatus === 401 || err?.httpStatus === 403 ? err.httpStatus : 500;
+        return res.status(statusCode).json({
+            success: false,
+            error: err?.message || 'Failed to update Christmas decorations setting in database',
+        });
+    }
+}
+
+app.post('/api/admin/settings/christmas', handleAdminUpdateChristmasSettings);
+app.patch('/api/admin/settings/christmas', handleAdminUpdateChristmasSettings);
+
 async function incrementAdminAgentProfitBalance(
     agentId: string,
     deltaAmount: number,
@@ -4752,5 +4929,6 @@ export {
   localVerifiedPayments,
   recordLocalOrder,
   recordVerifiedPayment,
-  recordAdminOrderStatusInLedger
+  recordAdminOrderStatusInLedger,
+  serverChristmasOps
 };
