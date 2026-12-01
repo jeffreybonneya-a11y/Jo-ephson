@@ -1,9 +1,11 @@
 import React from 'react';
+import { ChristmasSantaHatOverlay } from './ChristmasDecorations';
 
 interface BrandWordmarkProps {
   className?: string;
   size?: 'sm' | 'md' | 'lg' | 'xl';
   showTagline?: boolean;
+  showSantaHat?: boolean;
   onClick?: () => void;
 }
 
@@ -11,6 +13,7 @@ export default function BrandWordmark({
   className = '',
   size = 'md',
   showTagline = false,
+  showSantaHat = false,
   onClick
 }: BrandWordmarkProps) {
   const sizeStyles = {
@@ -26,11 +29,14 @@ export default function BrandWordmark({
       className={`inline-flex flex-col items-center justify-center select-none ${onClick ? 'cursor-pointer' : ''} ${className}`}
       aria-label="DataGhanaNow"
     >
-      <img 
-        src="/dataghananow-logo.png" 
-        alt="DataGhanaNow" 
-        className={`${sizeStyles.height} w-auto object-contain transition-transform duration-200 group-hover:scale-[1.02] transform-gpu drop-shadow-[0_2px_6px_rgba(0,0,0,0.5)]`}
-      />
+      <div className="relative inline-flex items-center">
+        <ChristmasSantaHatOverlay enabled={showSantaHat} size={size} />
+        <img 
+          src="/dataghananow-logo.png" 
+          alt="DataGhanaNow" 
+          className={`${sizeStyles.height} w-auto object-contain transition-transform duration-200 group-hover:scale-[1.02] transform-gpu drop-shadow-[0_2px_6px_rgba(0,0,0,0.5)]`}
+        />
+      </div>
 
       {showTagline && (
         <span className={`font-bold text-amber-300/90 ${sizeStyles.tagline} tracking-[0.2em] uppercase mt-1 text-center opacity-90 drop-shadow-sm`}>

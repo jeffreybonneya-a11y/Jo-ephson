@@ -19,7 +19,9 @@ async function runTests() {
     ChristmasHeaderLights,
     ChristmasHomepageGarland,
     ChristmasAmbientAccents,
+    ChristmasSantaHatOverlay,
   } = await import('../src/components/ChristmasDecorations');
+  const { default: BrandWordmark } = await import('../src/components/BrandWordmark');
 
   // Simulated authoritative Firestore settings store
   let storedChristmasDoc: { christmasEnabled: boolean; updatedAt: string; updatedBy: string } | null = null;
@@ -234,7 +236,41 @@ async function runTests() {
       results.push('8. Verified single Firestore source of truth (no localStorage/date auto-toggle), prefers-reduced-motion CSS, and Admin switch lock');
     }
 
-    console.log(`\nALL ${passed}/8 VERIFICATION CHECKS PASSED:`);
+    // 9. Santa Hat overlay rendering contract: OFF emits zero hat DOM; ON emits pointer-events-none Santa hat over BrandWordmark preserving img src and size classes
+    {
+      const offHat = renderToStaticMarkup(React.createElement(ChristmasSantaHatOverlay, { enabled: false, size: 'md' }));
+      assert.strictEqual(offHat, '');
+
+      const wordmarkOff = renderToStaticMarkup(React.createElement(BrandWordmark, { size: 'md', showSantaHat: false }));
+      assert(!wordmarkOff.includes('data-christmas-element="logo-santa-hat"'));
+      assert(wordmarkOff.includes('/dataghananow-logo.png'));
+      assert(wordmarkOff.includes('h-9 sm:h-11 md:h-12'));
+
+      for (const sz of ['sm', 'md', 'lg', 'xl'] as const) {
+        const wordmarkOn = renderToStaticMarkup(React.createElement(BrandWordmark, { size: sz, showSantaHat: true }));
+        assert(wordmarkOn.includes('data-christmas-element="logo-santa-hat"'));
+        assert(wordmarkOn.includes('pointer-events-none'));
+        assert(wordmarkOn.includes('aria-hidden="true"'));
+        assert(wordmarkOn.includes('/dataghananow-logo.png'));
+      }
+      passed++;
+      results.push('9. Santa Hat overlay emits 0 DOM elements when OFF and non-blocking overlay over BrandWordmark when ON');
+    }
+
+    // 10. Header wiring & single Admin toggle check
+    {
+      const navbarSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/Navbar.tsx'), 'utf8');
+      const seoLayoutSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/SeoPageLayout.tsx'), 'utf8');
+      const adminMgrSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/AdminChristmasManager.tsx'), 'utf8');
+      assert(navbarSrc.includes('ChristmasSantaHatOverlay'));
+      assert(navbarSrc.includes('showSantaHat={christmasEnabled && !isAdminView}'));
+      assert(seoLayoutSrc.includes('showSantaHat={christmasEnabled}'));
+      assert.strictEqual((adminMgrSrc.match(/<Switch/g) || []).length, 1);
+      passed++;
+      results.push('10. Verified Navbar (default + custom logoUrl) and SeoPageLayout header logo Santa hat wiring controlled by single Admin toggle');
+    }
+
+    console.log(`\nALL ${passed}/10 VERIFICATION CHECKS PASSED:`);
     for (const r of results) {
       console.log(`  PASS: ${r}`);
     }

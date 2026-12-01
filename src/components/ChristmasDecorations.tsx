@@ -203,3 +203,104 @@ export function ChristmasAmbientAccents({ enabled }: ChristmasDecorationProps) {
     </div>
   );
 }
+
+interface ChristmasSantaHatProps {
+  enabled: boolean;
+  size?: 'sm' | 'md' | 'lg' | 'xl';
+}
+
+/**
+ * Realistic, lightweight SVG Santa hat overlay positioned on the upper-left crown of the header logo.
+ * Preserves logo dimensions, leaves DG / wordmark letters unobstructed, never blocks clicks,
+ * and returns null cleanly when Christmas mode is disabled.
+ */
+export function ChristmasSantaHatOverlay({ enabled, size = 'md' }: ChristmasSantaHatProps) {
+  if (!enabled) return null;
+
+  const sizeClasses = {
+    sm: 'w-6 h-5 -top-[6px] -left-[3px]',
+    md: 'w-8 h-6 sm:w-9 sm:h-7 -top-[7px] sm:-top-[10px] -left-[2px] sm:-left-[3px]',
+    lg: 'w-11 h-8 sm:w-12 sm:h-9 -top-[10px] sm:-top-[12px] -left-[4px]',
+    xl: 'w-14 h-11 sm:w-16 sm:h-12 -top-[12px] sm:-top-[15px] -left-[5px]',
+  }[size];
+
+  return (
+    <span
+      aria-hidden="true"
+      data-christmas-element="logo-santa-hat"
+      className={`pointer-events-none select-none absolute z-20 -rotate-[12deg] origin-bottom-center drop-shadow-[0_3px_5px_rgba(0,0,0,0.45)] ${sizeClasses}`}
+    >
+      <svg
+        viewBox="0 0 64 50"
+        fill="none"
+        xmlns="http://www.w3.org/2000/svg"
+        className="w-full h-full overflow-visible"
+      >
+        <defs>
+          <linearGradient id="dgnSantaHatRed" x1="12" y1="6" x2="48" y2="36" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#EF4444" />
+            <stop offset="52%" stopColor="#DC2626" />
+            <stop offset="100%" stopColor="#991B1B" />
+          </linearGradient>
+          <linearGradient id="dgnSantaHatShade" x1="22" y1="18" x2="54" y2="34" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#7F1D1D" stopOpacity="0" />
+            <stop offset="100%" stopColor="#450A0A" stopOpacity="0.55" />
+          </linearGradient>
+          <linearGradient id="dgnSantaFur" x1="8" y1="30" x2="46" y2="46" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#FFFFFF" />
+            <stop offset="65%" stopColor="#F8FAFC" />
+            <stop offset="100%" stopColor="#CBD5E1" />
+          </linearGradient>
+          <radialGradient id="dgnSantaPom" cx="0.38" cy="0.35" r="0.65">
+            <stop offset="0%" stopColor="#FFFFFF" />
+            <stop offset="70%" stopColor="#F1F5F9" />
+            <stop offset="100%" stopColor="#94A3B8" />
+          </radialGradient>
+        </defs>
+
+        {/* Main red felt crown draping gently to the right */}
+        <path
+          d="M11 33C13 18 22 6 35 6C44 6 50 12 52 21C53 24 51 27 48 27C44 27 42 22 39 20C38 25 39 30 40 34L11 33Z"
+          fill="url(#dgnSantaHatRed)"
+          stroke="#7F1D1D"
+          strokeWidth="0.9"
+          strokeLinejoin="round"
+        />
+
+        {/* Soft fabric crease & shadow along the fold */}
+        <path
+          d="M27 12C33 13 38 17 41 24C44 25 48 25 51 22C50 14 44 7 35 7C31 7 29 9 27 12Z"
+          fill="url(#dgnSantaHatShade)"
+        />
+
+        {/* Subtle warm fabric highlight */}
+        <path
+          d="M16 29C18 19 24 11 32 9"
+          stroke="#FCA5A5"
+          strokeWidth="1.6"
+          strokeLinecap="round"
+          opacity="0.45"
+        />
+
+        {/* Fluffy white fur pom-pom at drooping tip */}
+        <circle
+          cx="52.5"
+          cy="24.5"
+          r="5.6"
+          fill="url(#dgnSantaPom)"
+          stroke="#CBD5E1"
+          strokeWidth="0.7"
+        />
+
+        {/* Fluffy scalloped white fur trim */}
+        <path
+          d="M9 36C7.2 36 6 34.4 6.6 32.8C7.2 31.3 8.9 30.7 10.6 31.2C12 29.6 14.8 29.4 16.6 30.6C18.6 29.2 21.8 29.2 23.8 30.6C25.8 29.2 29 29.2 31 30.6C32.8 29.4 35.6 29.6 37 31.2C38.8 30.8 40.5 31.6 41 33.2C41.5 34.8 40.3 36.4 38.6 36.5C37.2 38 34.5 38.2 32.7 37.2C30.7 38.5 27.6 38.6 25.5 37.3C23.4 38.6 20.3 38.6 18.2 37.3C16.2 38.3 13.4 38.1 12 36.7C10.9 36.6 9.8 36.4 9 36Z"
+          fill="url(#dgnSantaFur)"
+          stroke="#CBD5E1"
+          strokeWidth="0.8"
+          strokeLinejoin="round"
+        />
+      </svg>
+    </span>
+  );
+}

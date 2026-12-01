@@ -12,7 +12,7 @@ import AuthModal from './AuthModal';
 import SupportModal from './SupportModal';
 import BrandWordmark from './BrandWordmark';
 import { useChristmasMode } from '@/src/hooks/useChristmasMode';
-import { ChristmasHeaderLights } from './ChristmasDecorations';
+import { ChristmasHeaderLights, ChristmasSantaHatOverlay } from './ChristmasDecorations';
 
 interface NavbarProps {
   onAdminView: (isAdmin: boolean) => void;
@@ -243,19 +243,22 @@ export default function Navbar({
                 ) : (
                   <div className="flex items-center gap-2 py-0.5 group-hover:opacity-95 transition-all">
                     {(!branding.logoUrl || branding.logoUrl === '/dataghananow-logo.png' || branding.logoUrl === '/dataghananow-logo.svg') ? (
-                      <BrandWordmark size="md" />
+                      <BrandWordmark size="md" showSantaHat={christmasEnabled && !isAdminView} />
                     ) : (
-                      <img
-                        src={branding.logoUrl}
-                        alt={branding.brandName || "DATAGHANAnow"}
-                        decoding="async"
-                        style={{ 
-                          height: `${Math.max(branding.logoHeight || 44, 38)}px`, 
-                          maxHeight: '56px',
-                          maxWidth: '240px'
-                        }}
-                        className="w-auto object-contain shrink-0 transition-transform duration-200 group-hover:scale-[1.02] select-none transform-gpu"
-                      />
+                      <div className="relative inline-flex items-center">
+                        <ChristmasSantaHatOverlay enabled={christmasEnabled && !isAdminView} size="md" />
+                        <img
+                          src={branding.logoUrl}
+                          alt={branding.brandName || "DATAGHANAnow"}
+                          decoding="async"
+                          style={{ 
+                            height: `${Math.max(branding.logoHeight || 44, 38)}px`, 
+                            maxHeight: '56px',
+                            maxWidth: '240px'
+                          }}
+                          className="w-auto object-contain shrink-0 transition-transform duration-200 group-hover:scale-[1.02] select-none transform-gpu"
+                        />
+                      </div>
                     )}
                   </div>
                 )}
@@ -321,7 +324,7 @@ export default function Navbar({
             <div className="space-y-6">
               <div className="flex items-center justify-between pb-4 border-b border-slate-800">
                 <div className="flex items-center gap-2">
-                  <BrandWordmark size="sm" />
+                  <BrandWordmark size="sm" showSantaHat={christmasEnabled && !isAdminView} />
                 </div>
                 <button onClick={() => setIsMobileMenuOpen(false)} className="p-2 rounded-lg bg-slate-800 text-slate-300">
                   <X className="w-5 h-5" />

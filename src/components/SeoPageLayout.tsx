@@ -17,6 +17,8 @@ import {
 import Footer from './Footer';
 import BrandWordmark from './BrandWordmark';
 import NetworkPriceTable from './NetworkPriceTable';
+import { useChristmasMode } from '@/src/hooks/useChristmasMode';
+import { ChristmasHeaderLights } from './ChristmasDecorations';
 
 interface SeoPageLayoutProps {
   data: SeoPageData;
@@ -25,6 +27,7 @@ interface SeoPageLayoutProps {
 }
 
 export default function SeoPageLayout({ data, onNavigateToStore, user }: SeoPageLayoutProps) {
+  const { christmasEnabled } = useChristmasMode();
   const [openFaqIndex, setOpenFaqIndex] = useState<number | null>(0);
 
   const toggleFaq = (idx: number) => {
@@ -130,7 +133,7 @@ export default function SeoPageLayout({ data, onNavigateToStore, user }: SeoPage
             }}
             className="flex items-center gap-2 group transition-opacity hover:opacity-95"
           >
-            <BrandWordmark size="md" />
+            <BrandWordmark size="md" showSantaHat={christmasEnabled} />
           </a>
 
           <nav className="hidden md:flex items-center gap-6 text-sm font-semibold text-slate-300">
@@ -150,6 +153,7 @@ export default function SeoPageLayout({ data, onNavigateToStore, user }: SeoPage
             <span>Open Store</span>
           </button>
         </div>
+        <ChristmasHeaderLights enabled={christmasEnabled} />
       </header>
 
       {/* Breadcrumb Bar */}
