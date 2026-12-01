@@ -246,29 +246,90 @@ function recordLocalOrder(orderId: string, orderData: any, agentOrderData?: any)
 function recordVerifiedPayment(orderId: string, verifiedUpdate: Record<string, any>) {
     if (!orderId || !verifiedUpdate) return;
     const existing = localVerifiedPayments.get(orderId) || {};
+    const ledgerEntry = localOrderLedger.get(orderId);
+    const existingLedgerStatus = String(ledgerEntry?.orderData?.status || '').toLowerCase().trim();
+    const existingFulfillment = String(ledgerEntry?.orderData?.fulfillmentStatus || ledgerEntry?.orderData?.adminStatus || '').toLowerCase().trim();
+    const hasActiveFulfillment =
+        ACTIVE_FULFILLMENT_STATUSES.has(existingLedgerStatus) ||
+        ACTIVE_FULFILLMENT_STATUSES.has(existingFulfillment);
+
     const merged = {
         ...existing,
         ...verifiedUpdate,
         orderId,
+        ...(hasActiveFulfillment
+            ? {
+                  status: ledgerEntry!.orderData.status,
+                  fulfillmentStatus: ledgerEntry!.orderData.fulfillmentStatus,
+                  adminStatus: ledgerEntry!.orderData.adminStatus,
+                  ...(ledgerEntry!.orderData.fulfillmentUpdatedAtMs != null
+                      ? { fulfillmentUpdatedAtMs: ledgerEntry!.orderData.fulfillmentUpdatedAtMs }
+                      : {}),
+              }
+            : {}),
         updatedAtIso: new Date().toISOString(),
         verifiedAtMs: existing.verifiedAtMs || Date.now()
     };
     localVerifiedPayments.set(orderId, merged);
 
-    const ledgerEntry = localOrderLedger.get(orderId);
     if (ledgerEntry?.orderData) {
         ledgerEntry.orderData = {
             ...ledgerEntry.orderData,
-            ...merged
+            ...merged,
+            ...(hasActiveFulfillment
+                ? {
+                      status: ledgerEntry.orderData.status,
+                      fulfillmentStatus: ledgerEntry.orderData.fulfillmentStatus,
+                      adminStatus: ledgerEntry.orderData.adminStatus,
+                  }
+                : {}),
         };
         if (ledgerEntry.agentOrderData && merged.paymentStatus === 'success') {
+            const agentStatus = String(ledgerEntry.agentOrderData.status || '').toLowerCase().trim();
             ledgerEntry.agentOrderData = {
                 ...ledgerEntry.agentOrderData,
-                status: 'success',
+                status: ACTIVE_FULFILLMENT_STATUSES.has(agentStatus) ? ledgerEntry.agentOrderData.status : 'success',
                 paymentStatus: 'success',
                 paymentReference: merged.paymentReference || orderId
             };
         }
+    }
+    persistLocalLedgerToDisk();
+}
+
+function recordAdminOrderStatusInLedger(orderId: string, statusFields: Record<string, any>) {
+    if (!orderId || !statusFields) return;
+    const nowIso = new Date().toISOString();
+    const ledgerEntry = localOrderLedger.get(orderId);
+    if (ledgerEntry?.orderData) {
+        ledgerEntry.orderData = {
+            ...ledgerEntry.orderData,
+            ...statusFields,
+            updatedAtIso: nowIso,
+        };
+        if (ledgerEntry.agentOrderData) {
+            ledgerEntry.agentOrderData = {
+                ...ledgerEntry.agentOrderData,
+                status: statusFields.status ?? ledgerEntry.agentOrderData.status,
+                fulfillmentStatus: statusFields.fulfillmentStatus ?? ledgerEntry.agentOrderData.fulfillmentStatus,
+                adminStatus: statusFields.adminStatus ?? ledgerEntry.agentOrderData.adminStatus,
+                ...(statusFields.fulfillmentUpdatedAtMs != null ? { fulfillmentUpdatedAtMs: statusFields.fulfillmentUpdatedAtMs } : {}),
+                ...(statusFields.profit_credited !== undefined ? { profit_credited: statusFields.profit_credited } : {}),
+            };
+        }
+        ledgerEntry.savedAtMs = Date.now();
+    }
+
+    const existingVerified = localVerifiedPayments.get(orderId);
+    if (existingVerified) {
+        localVerifiedPayments.set(orderId, {
+            ...existingVerified,
+            status: statusFields.status ?? existingVerified.status,
+            fulfillmentStatus: statusFields.fulfillmentStatus ?? existingVerified.fulfillmentStatus,
+            adminStatus: statusFields.adminStatus ?? existingVerified.adminStatus,
+            ...(statusFields.fulfillmentUpdatedAtMs != null ? { fulfillmentUpdatedAtMs: statusFields.fulfillmentUpdatedAtMs } : {}),
+            updatedAtIso: nowIso,
+        });
     }
     persistLocalLedgerToDisk();
 }
@@ -300,12 +361,25 @@ function getMergedOrderData(orderId: string, firestoreData?: any) {
     const verified = localVerifiedPayments.get(orderId) || (baseData.paymentReference ? localVerifiedPayments.get(String(baseData.paymentReference)) : null);
     if (!verified) return baseData;
     const currentStatus = String(baseData.status || '').toLowerCase().trim();
-    const mergedStatus = ACTIVE_FULFILLMENT_STATUSES.has(currentStatus) ? baseData.status : (verified.status || baseData.status);
-    const { status: _, ...cleanVerified } = verified;
+    const currentFulfill = String(baseData.fulfillmentStatus || baseData.adminStatus || '').toLowerCase().trim();
+    const preserveBase =
+        ACTIVE_FULFILLMENT_STATUSES.has(currentStatus) ||
+        ACTIVE_FULFILLMENT_STATUSES.has(currentFulfill);
+    const mergedStatus = preserveBase ? baseData.status : (verified.status || baseData.status);
+    const {
+        status: _s,
+        fulfillmentStatus: _fs,
+        adminStatus: _as,
+        fulfillmentUpdatedAtMs: _fms,
+        ...cleanVerified
+    } = verified;
     return {
         ...baseData,
         ...cleanVerified,
-        status: mergedStatus
+        status: mergedStatus,
+        ...(baseData.fulfillmentStatus ? { fulfillmentStatus: baseData.fulfillmentStatus } : {}),
+        ...(baseData.adminStatus ? { adminStatus: baseData.adminStatus } : {}),
+        ...(baseData.fulfillmentUpdatedAtMs != null ? { fulfillmentUpdatedAtMs: baseData.fulfillmentUpdatedAtMs } : {}),
     };
 }
 
@@ -929,6 +1003,7 @@ app.post('/api/orders/create', async (req, res) => {
         const generatedRef = 'DGN_' + Date.now() + '_' + crypto.randomBytes(4).toString('hex').toUpperCase();
         const orderAccessToken = crypto.randomBytes(32).toString('hex');
         const orderId = clientDoc(clientCollection(serverClientDb, 'orders')).id;
+        const effectivePaymentRef = paymentMethod === 'paystack' ? orderId : generatedRef;
 
         const customerEmail = (providedEmail && providedEmail.includes('@')) 
             ? providedEmail 
@@ -941,7 +1016,7 @@ app.post('/api/orders/create', async (req, res) => {
         const serializableOrderData: any = {
             id: orderId,
             reference: orderId,
-            paymentReference: generatedRef,
+            paymentReference: effectivePaymentRef,
             orderAccessToken: orderAccessToken,
             email: customerEmail,
             phone: cleanPhone || "",
@@ -1028,7 +1103,7 @@ app.post('/api/orders/create', async (req, res) => {
             orderId,
             orderAccessToken,
             reference: orderId,
-            paymentReference: generatedRef,
+            paymentReference: effectivePaymentRef,
             amount: pricing.finalAmount,
             customerEmail,
             customerPhone: cleanPhone,
@@ -2205,9 +2280,14 @@ app.post('/api/admin/sync-payments', async (req, res) => {
                 (payRef ? localVerifiedPayments.get(payRef) : null);
 
             if (cached && cached.paymentStatus === 'success') {
+                const ledgerStatus = String(localOrderLedger.get(orderId)?.orderData?.status || '').toLowerCase().trim();
+                const cachedStatus = String(cached.status || '').toLowerCase().trim();
+                const preservedStatus = ACTIVE_FULFILLMENT_STATUSES.has(ledgerStatus)
+                    ? localOrderLedger.get(orderId)!.orderData.status
+                    : (ACTIVE_FULFILLMENT_STATUSES.has(cachedStatus) ? cached.status : 'paid');
                 verifiedUpdates.push({
                     orderId,
-                    status: 'paid',
+                    status: preservedStatus,
                     paymentStatus: 'success',
                     paymentMethod: cached.paymentMethod || 'Paystack',
                     payment_provider: 'paystack',
@@ -2219,9 +2299,9 @@ app.post('/api/admin/sync-payments', async (req, res) => {
                 continue;
             }
 
-            // Skip manual MoMo direct orders unless they also have a Paystack ref
-            const methodLower = String(item?.paymentMethod || '').toLowerCase();
-            if (methodLower === 'momo_direct' && item?.momoSentClicked) {
+            // Skip manual MoMo direct orders (they are confirmed manually, not via Paystack gateway)
+            const methodLower = String(item?.paymentMethod || '').toLowerCase().trim();
+            if (methodLower === 'momo_direct' || methodLower === 'momo' || methodLower === 'manual_momo') {
                 continue;
             }
 
@@ -2249,9 +2329,14 @@ app.post('/api/admin/sync-payments', async (req, res) => {
                     continue;
                 }
 
+                const ledgerStatus = String(localOrderLedger.get(orderId)?.orderData?.status || '').toLowerCase().trim();
+                const preservedStatus = ACTIVE_FULFILLMENT_STATUSES.has(ledgerStatus)
+                    ? localOrderLedger.get(orderId)!.orderData.status
+                    : 'paid';
+
                 const updatePayload = {
                     orderId,
-                    status: 'paid',
+                    status: preservedStatus,
                     paymentStatus: 'success',
                     paymentMethod: 'Paystack',
                     payment_provider: 'paystack',
@@ -2289,6 +2374,508 @@ app.post('/api/admin/sync-payments', async (req, res) => {
         return res.status(500).json({ success: false, error: 'Failed to sync pending payments' });
     }
 });
+
+// ============================================================================
+// AUTHORITATIVE ADMIN ORDER STATUS PERSISTENCE (Database-First + Concurrency Safe)
+// ============================================================================
+const ALLOWED_ADMIN_ORDER_STATUSES = new Set([
+    'pending',
+    'processing',
+    'accepted',
+    'delivered',
+    'completed',
+    'declined',
+    'cancelled',
+    'failed',
+]);
+
+const ORDER_FULFILLMENT_STATUS_MAP: Record<string, string> = {
+    pending: 'AWAITING_FULFILLMENT',
+    processing: 'PROCESSING',
+    accepted: 'ACCEPTED',
+    delivered: 'DELIVERED',
+    completed: 'COMPLETED',
+    declined: 'DECLINED',
+    cancelled: 'CANCELLED',
+    failed: 'FAILED',
+};
+
+const orderStatusLocks = new Map<string, Promise<void>>();
+
+async function withOrderUpdateLock<T>(orderId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = orderStatusLocks.get(orderId) || Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+        release = resolve;
+    });
+    const chained = prev.then(() => current, () => current);
+    orderStatusLocks.set(orderId, chained);
+    try {
+        await prev.catch(() => {});
+        return await fn();
+    } finally {
+        release();
+        if (orderStatusLocks.get(orderId) === chained) {
+            orderStatusLocks.delete(orderId);
+        }
+    }
+}
+
+function encodeFirestoreRestValue(val: any): any {
+    if (val === null) return { nullValue: null };
+    if (val === undefined) return undefined;
+    if (val instanceof Date) return { timestampValue: val.toISOString() };
+    if (typeof val === 'object' && val.__firestoreTimestamp) {
+        return { timestampValue: String(val.__firestoreTimestamp) };
+    }
+    if (typeof val === 'string') return { stringValue: val };
+    if (typeof val === 'boolean') return { booleanValue: val };
+    if (typeof val === 'number') {
+        if (!Number.isFinite(val)) return { doubleValue: 0 };
+        return Number.isInteger(val) ? { integerValue: String(val) } : { doubleValue: val };
+    }
+    if (Array.isArray(val)) {
+        return {
+            arrayValue: {
+                values: val.map((item) => encodeFirestoreRestValue(item)).filter((v) => v !== undefined),
+            },
+        };
+    }
+    if (typeof val === 'object') {
+        const fields: Record<string, any> = {};
+        for (const k of Object.keys(val)) {
+            const encoded = encodeFirestoreRestValue(val[k]);
+            if (encoded !== undefined) fields[k] = encoded;
+        }
+        return { mapValue: { fields } };
+    }
+    return { stringValue: String(val) };
+}
+
+function getFirestoreRestBaseUrl() {
+    const projectId = fbClientConfig.projectId;
+    const databaseId = fbClientConfig.firestoreDatabaseId || '(default)';
+    return {
+        projectId,
+        databaseId,
+        baseDocsUrl: `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents`,
+        documentPrefix: `projects/${projectId}/databases/${databaseId}/documents`,
+    };
+}
+
+async function getAdminFirestoreDoc(
+    collectionName: string,
+    docId: string,
+    idToken: string
+): Promise<{ exists: boolean; id: string; data: Record<string, any>; updateTime?: string }> {
+    if (admin.apps.length > 0 && process.env.FIREBASE_SERVICE_ACCOUNT) {
+        const { getFirestore: getAdminFirestore } = await import('firebase-admin/firestore');
+        const adminDb =
+            fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
+                ? getAdminFirestore(admin.app(), fbClientConfig.firestoreDatabaseId)
+                : getAdminFirestore(admin.app());
+        const snap = await adminDb.collection(collectionName).doc(docId).get();
+        if (!snap.exists) {
+            return { exists: false, id: docId, data: {} };
+        }
+        return {
+            exists: true,
+            id: snap.id,
+            data: snap.data() || {},
+            updateTime: snap.updateTime ? snap.updateTime.toDate().toISOString() : undefined,
+        };
+    }
+
+    const { baseDocsUrl } = getFirestoreRestBaseUrl();
+    const resp = await axios.get(`${baseDocsUrl}/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}`, {
+        headers: { Authorization: `Bearer ${idToken}` },
+        timeout: 12000,
+        validateStatus: () => true,
+    });
+
+    if (resp.status === 404) {
+        return { exists: false, id: docId, data: {} };
+    }
+    if (resp.status !== 200 || !resp.data) {
+        const errMsg = resp.data?.error?.message || `Firestore read failed with status ${resp.status}`;
+        const err: any = new Error(errMsg);
+        err.httpStatus = resp.status;
+        throw err;
+    }
+    const parsed = parseFirestoreRestDocument(resp.data);
+    return {
+        exists: true,
+        id: parsed?.id || docId,
+        data: parsed?.data || {},
+        updateTime: resp.data.updateTime,
+    };
+}
+
+async function patchAdminFirestoreDoc(
+    collectionName: string,
+    docId: string,
+    updates: Record<string, any>,
+    idToken: string,
+    expectedUpdateTime?: string
+): Promise<{ id: string; data: Record<string, any>; updateTime?: string }> {
+    const fieldKeys = Object.keys(updates).filter((k) => updates[k] !== undefined);
+    if (admin.apps.length > 0 && process.env.FIREBASE_SERVICE_ACCOUNT) {
+        const { getFirestore: getAdminFirestore, Timestamp: AdminTimestamp } = await import('firebase-admin/firestore');
+        const adminDb =
+            fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
+                ? getAdminFirestore(admin.app(), fbClientConfig.firestoreDatabaseId)
+                : getAdminFirestore(admin.app());
+        const docRef = adminDb.collection(collectionName).doc(docId);
+        const payload: Record<string, any> = {};
+        for (const k of fieldKeys) {
+            const v = updates[k];
+            if (v && typeof v === 'object' && v.__firestoreTimestamp) {
+                payload[k] = AdminTimestamp.fromDate(new Date(String(v.__firestoreTimestamp)));
+            } else {
+                payload[k] = v;
+            }
+        }
+        if (expectedUpdateTime) {
+            await docRef.update(payload, { lastUpdateTime: AdminTimestamp.fromDate(new Date(expectedUpdateTime)) });
+        } else {
+            await docRef.update(payload);
+        }
+        const refreshed = await docRef.get();
+        return {
+            id: refreshed.id,
+            data: refreshed.data() || {},
+            updateTime: refreshed.updateTime ? refreshed.updateTime.toDate().toISOString() : undefined,
+        };
+    }
+
+    const { baseDocsUrl } = getFirestoreRestBaseUrl();
+    const params = new URLSearchParams();
+    for (const k of fieldKeys) {
+        params.append('updateMask.fieldPaths', k);
+    }
+    if (expectedUpdateTime) {
+        params.set('currentDocument.updateTime', expectedUpdateTime);
+    } else {
+        params.set('currentDocument.exists', 'true');
+    }
+
+    const fields: Record<string, any> = {};
+    for (const k of fieldKeys) {
+        const encoded = encodeFirestoreRestValue(updates[k]);
+        if (encoded !== undefined) fields[k] = encoded;
+    }
+
+    const url = `${baseDocsUrl}/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}?${params.toString()}`;
+    const resp = await axios.patch(
+        url,
+        { fields },
+        {
+            headers: {
+                Authorization: `Bearer ${idToken}`,
+                'Content-Type': 'application/json',
+            },
+            timeout: 12000,
+            validateStatus: () => true,
+        }
+    );
+
+    if (resp.status !== 200 || !resp.data) {
+        const errMsg = resp.data?.error?.message || `Firestore update failed with status ${resp.status}`;
+        const err: any = new Error(errMsg);
+        err.httpStatus = resp.status;
+        err.firestoreStatus = resp.data?.error?.status;
+        throw err;
+    }
+
+    const parsed = parseFirestoreRestDocument(resp.data);
+    return {
+        id: parsed?.id || docId,
+        data: parsed?.data || {},
+        updateTime: resp.data.updateTime,
+    };
+}
+
+async function incrementAdminAgentProfitBalance(
+    agentId: string,
+    deltaAmount: number,
+    idToken: string
+): Promise<void> {
+    if (!agentId || !Number.isFinite(deltaAmount) || deltaAmount === 0) return;
+
+    if (admin.apps.length > 0 && process.env.FIREBASE_SERVICE_ACCOUNT) {
+        const { getFirestore: getAdminFirestore, FieldValue } = await import('firebase-admin/firestore');
+        const adminDb =
+            fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
+                ? getAdminFirestore(admin.app(), fbClientConfig.firestoreDatabaseId)
+                : getAdminFirestore(admin.app());
+        await adminDb.collection('agents').doc(agentId).update({
+            profit_balance: FieldValue.increment(deltaAmount),
+        });
+        return;
+    }
+
+    const { baseDocsUrl, documentPrefix } = getFirestoreRestBaseUrl();
+    const resp = await axios.post(
+        `${baseDocsUrl}:commit`,
+        {
+            writes: [
+                {
+                    transform: {
+                        document: `${documentPrefix}/agents/${agentId}`,
+                        fieldTransforms: [
+                            {
+                                fieldPath: 'profit_balance',
+                                increment: { doubleValue: Number(deltaAmount) },
+                            },
+                        ],
+                    },
+                },
+            ],
+        },
+        {
+            headers: {
+                Authorization: `Bearer ${idToken}`,
+                'Content-Type': 'application/json',
+            },
+            timeout: 12000,
+            validateStatus: () => true,
+        }
+    );
+
+    if (resp.status !== 200) {
+        const errMsg = resp.data?.error?.message || `Agent balance update failed with status ${resp.status}`;
+        const err: any = new Error(errMsg);
+        err.httpStatus = resp.status;
+        throw err;
+    }
+}
+
+const serverAdminOrderOps = {
+    getDoc: getAdminFirestoreDoc,
+    patchDoc: patchAdminFirestoreDoc,
+    incrementAgentProfit: incrementAdminAgentProfitBalance,
+};
+
+async function handleAdminUpdateOrderStatus(req: express.Request, res: express.Response) {
+    try {
+        const authUser = await verifyRequestUser(req);
+        if (!authUser) {
+            return res.status(401).json({ success: false, error: 'Authentication required' });
+        }
+        if (!ADMIN_EMAILS_LIST.includes(authUser.email.toLowerCase().trim())) {
+            return res.status(403).json({ success: false, error: 'Admin authorization required' });
+        }
+
+        const idToken = String(req.headers['authorization'] || '').slice(7).trim();
+        const orderId = String(req.params.orderId || '').trim();
+        if (!orderId || !/^[a-zA-Z0-9_-]{1,128}$/.test(orderId)) {
+            return res.status(400).json({ success: false, error: 'Invalid orderId format' });
+        }
+
+        const requestedStatus = String(req.body?.status || '').toLowerCase().trim();
+        if (!ALLOWED_ADMIN_ORDER_STATUSES.has(requestedStatus)) {
+            return res.status(400).json({
+                success: false,
+                error: `Invalid order status "${requestedStatus}". Allowed: ${Array.from(ALLOWED_ADMIN_ORDER_STATUSES).join(', ')}`,
+            });
+        }
+
+        const baseFulfillmentUpdatedAtMs = Number(req.body?.baseFulfillmentUpdatedAtMs || 0);
+        const agentUnlockAction = req.body?.agentUnlockAction as 'grant' | 'relock' | undefined;
+        const revertAgentProfit = Boolean(req.body?.revertAgentProfit);
+
+        const result = await withOrderUpdateLock(orderId, async () => {
+            const existingSnap = await serverAdminOrderOps.getDoc('orders', orderId, idToken);
+            if (!existingSnap.exists) {
+                return { statusCode: 404, body: { success: false, error: `Order ${orderId} not found in Firestore` } };
+            }
+
+            const existingData = existingSnap.data || {};
+            const existingFulfillUpdatedMs = Number(existingData.fulfillmentUpdatedAtMs || 0);
+            if (
+                baseFulfillmentUpdatedAtMs > 0 &&
+                existingFulfillUpdatedMs > baseFulfillmentUpdatedAtMs &&
+                String(existingData.status || '').toLowerCase().trim() !== requestedStatus
+            ) {
+                return {
+                    statusCode: 409,
+                    body: {
+                        success: false,
+                        conflict: true,
+                        error: 'Order was updated more recently in the database. Latest status preserved.',
+                        order: { id: orderId, ...existingData },
+                    },
+                };
+            }
+
+            const fulfillmentStatus = ORDER_FULFILLMENT_STATUS_MAP[requestedStatus] || requestedStatus.toUpperCase();
+            const nowIso = new Date().toISOString();
+            const nextFulfillmentUpdatedAtMs = Math.max(Date.now(), existingFulfillUpdatedMs + 1);
+
+            // Preserve paymentStatus separately from fulfillment status
+            const existingRawStatus = String(existingData.status || '').toLowerCase().trim();
+            const existingPayStatus = String(existingData.paymentStatus || '').toLowerCase().trim();
+            const preservedPaymentStatus =
+                existingPayStatus ||
+                (existingRawStatus === 'paid' || existingRawStatus === 'success' || existingRawStatus === 'successful'
+                    ? 'success'
+                    : undefined);
+
+            const orderUpdates: Record<string, any> = {
+                status: requestedStatus,
+                fulfillmentStatus,
+                adminStatus: fulfillmentStatus,
+                fulfillmentUpdatedAtMs: nextFulfillmentUpdatedAtMs,
+                updatedAt: { __firestoreTimestamp: nowIso },
+                updatedBy: authUser.email,
+                ...(preservedPaymentStatus && !existingData.paymentStatus ? { paymentStatus: preservedPaymentStatus } : {}),
+            };
+
+            if (revertAgentProfit) {
+                orderUpdates.profit_credited = false;
+                orderUpdates.profitAwarded = false;
+            }
+
+            const patchedOrder = await serverAdminOrderOps.patchDoc(
+                'orders',
+                orderId,
+                orderUpdates,
+                idToken,
+                existingSnap.updateTime
+            );
+
+            let confirmedOrderData: Record<string, any> = {
+                id: patchedOrder.id,
+                ...patchedOrder.data,
+            };
+
+            // Sync agent_orders if document exists
+            try {
+                const agentOrderSnap = await serverAdminOrderOps.getDoc('agent_orders', orderId, idToken);
+                if (agentOrderSnap.exists) {
+                    const agentOrderUpdates: Record<string, any> = {
+                        status: requestedStatus,
+                        fulfillmentStatus,
+                        adminStatus: fulfillmentStatus,
+                        fulfillmentUpdatedAtMs: nextFulfillmentUpdatedAtMs,
+                        ...(revertAgentProfit ? { profit_credited: false } : {}),
+                    };
+                    await serverAdminOrderOps.patchDoc(
+                        'agent_orders',
+                        orderId,
+                        agentOrderUpdates,
+                        idToken,
+                        agentOrderSnap.updateTime
+                    );
+                }
+            } catch (agentOrderErr: any) {
+                console.warn(`[Admin Order Status] agent_orders sync notice for ${orderId}:`, agentOrderErr?.message || agentOrderErr);
+            }
+
+            // Sync efootballOrders if document exists
+            try {
+                const efOrderSnap = await serverAdminOrderOps.getDoc('efootballOrders', orderId, idToken);
+                if (efOrderSnap.exists) {
+                    await serverAdminOrderOps.patchDoc(
+                        'efootballOrders',
+                        orderId,
+                        {
+                            status: requestedStatus,
+                            fulfillmentStatus,
+                            adminStatus: fulfillmentStatus,
+                            fulfillmentUpdatedAtMs: nextFulfillmentUpdatedAtMs,
+                            updatedAt: { __firestoreTimestamp: nowIso },
+                        },
+                        idToken,
+                        efOrderSnap.updateTime
+                    );
+                }
+            } catch (efErr: any) {
+                console.warn(`[Admin Order Status] efootballOrders sync notice for ${orderId}:`, efErr?.message || efErr);
+            }
+
+            // Handle Agent Access Unlock / Relock
+            let agentUnlocked = false;
+            let agentRelocked = false;
+            const targetUserId = String(existingData.userId || '').trim();
+            if (targetUserId && (agentUnlockAction === 'grant' || (requestedStatus === 'delivered' && existingData.bundle === 'AGENT ACCESS UNLOCK'))) {
+                await serverAdminOrderOps.patchDoc('users', targetUserId, { isAgent: true }, idToken);
+                agentUnlocked = true;
+            } else if (targetUserId && agentUnlockAction === 'relock') {
+                await serverAdminOrderOps.patchDoc('users', targetUserId, { isAgent: false }, idToken);
+                agentRelocked = true;
+            }
+
+            // Handle Agent profit crediting or reverting atomically
+            let profitCredited = 0;
+            let profitReverted = 0;
+            const agentIdVal = String(existingData.agent_id || existingData.agentId || '').trim();
+            const agentProfitVal = Number(existingData.agent_profit || existingData.profit || 0);
+            const isAlreadyCredited = existingData.profit_credited === true || existingData.profitAwarded === true;
+
+            if (requestedStatus === 'delivered' && agentIdVal && agentProfitVal > 0 && !isAlreadyCredited) {
+                await serverAdminOrderOps.incrementAgentProfit(agentIdVal, agentProfitVal, idToken);
+                const profitPatched = await serverAdminOrderOps.patchDoc(
+                    'orders',
+                    orderId,
+                    { profit_credited: true, profitAwarded: true },
+                    idToken
+                );
+                confirmedOrderData = { id: profitPatched.id, ...profitPatched.data };
+                try {
+                    const agentOrderSnap = await serverAdminOrderOps.getDoc('agent_orders', orderId, idToken);
+                    if (agentOrderSnap.exists) {
+                        await serverAdminOrderOps.patchDoc('agent_orders', orderId, { profit_credited: true }, idToken);
+                    }
+                } catch {}
+                profitCredited = agentProfitVal;
+            } else if (revertAgentProfit && agentIdVal && agentProfitVal > 0) {
+                await serverAdminOrderOps.incrementAgentProfit(agentIdVal, -agentProfitVal, idToken);
+                profitReverted = agentProfitVal;
+            }
+
+            // Keep server-side localOrderLedger & localVerifiedPayments in sync so background sync never reverts status
+            recordAdminOrderStatusInLedger(orderId, {
+                status: confirmedOrderData.status || requestedStatus,
+                fulfillmentStatus: confirmedOrderData.fulfillmentStatus || fulfillmentStatus,
+                adminStatus: confirmedOrderData.adminStatus || fulfillmentStatus,
+                fulfillmentUpdatedAtMs: confirmedOrderData.fulfillmentUpdatedAtMs || nextFulfillmentUpdatedAtMs,
+                ...(confirmedOrderData.paymentStatus ? { paymentStatus: confirmedOrderData.paymentStatus } : {}),
+                ...(confirmedOrderData.profit_credited !== undefined ? { profit_credited: confirmedOrderData.profit_credited } : {}),
+                ...(confirmedOrderData.profitAwarded !== undefined ? { profitAwarded: confirmedOrderData.profitAwarded } : {}),
+            });
+
+            return {
+                statusCode: 200,
+                body: {
+                    success: true,
+                    confirmed: true,
+                    orderId,
+                    order: confirmedOrderData,
+                    agentUnlocked,
+                    agentRelocked,
+                    profitCredited,
+                    profitReverted,
+                },
+            };
+        });
+
+        return res.status(result.statusCode).json(result.body);
+    } catch (err: any) {
+        const httpStatus = Number(err?.httpStatus || 500);
+        const safeStatus = httpStatus === 409 || httpStatus === 412 ? 409 : httpStatus >= 400 && httpStatus < 500 ? httpStatus : 500;
+        console.error(`[Admin Order Status Update Error] orderId=${req.params?.orderId}:`, err?.message || err);
+        return res.status(safeStatus).json({
+            success: false,
+            error: safeStatus === 409
+                ? 'Concurrent order modification detected. Please retry.'
+                : (err?.message || 'Failed to persist order status update to database'),
+        });
+    }
+}
+
+app.post('/api/admin/orders/:orderId/status', handleAdminUpdateOrderStatus);
+app.patch('/api/admin/orders/:orderId/status', handleAdminUpdateOrderStatus);
 
 // Endpoint to initialize a Paystack transaction and get a direct redirect URL
 async function handlePaystackInitialize(req: express.Request, res: express.Response) {
@@ -2863,11 +3450,16 @@ async function updateFirestoreOrderPaymentStatus(
                  agentData.profit_credited === true)
             );
             if (!(agentAlreadyPaid && (paymentStatus === "failed" || paymentStatus === "cancelled" || paymentStatus === "pending"))) {
+                const currentAgentStatus = String(agentData?.status || '').toLowerCase().trim();
+                const preservedAgentStatus =
+                    paymentStatus === "success"
+                        ? (ACTIVE_FULFILLMENT_STATUSES.has(currentAgentStatus) ? agentData?.status : "success")
+                        : paymentStatus;
                 await updateFirestoreDoc('agent_orders', targetId, {
-                    status: paymentStatus === "success" ? "success" : paymentStatus,
+                    status: preservedAgentStatus,
                     paymentStatus: paymentStatus
                 });
-                console.log(`[Server Firestore] Successfully updated agent_orders document ${targetId} to status: ${paymentStatus}`);
+                console.log(`[Server Firestore] Successfully updated agent_orders document ${targetId} to status: ${preservedAgentStatus}`);
             }
         }
 
@@ -2965,9 +3557,15 @@ async function verifyPaystackReference(reference: string): Promise<{
             (typeof httpStatus === 'number' && httpStatus >= 500);
         const gatewayNotFound = !err.response?.data?.data?.status && (httpStatus === 400 || httpStatus === 404);
 
-        console.warn(
-            `[Paystack Backend Error] Paystack verify API call error for reference ${reference} (httpStatus=${httpStatus || 'network'}, transient=${isNetworkOrRateLimitOrServer}): ${errorMsg}`
-        );
+        if (gatewayNotFound) {
+            console.info(
+                `[Paystack Backend] Transaction reference ${reference} not found on gateway yet (httpStatus=${httpStatus}): ${errorMsg}`
+            );
+        } else {
+            console.warn(
+                `[Paystack Backend Error] Paystack verify API call error for reference ${reference} (httpStatus=${httpStatus || 'network'}, transient=${isNetworkOrRateLimitOrServer}): ${errorMsg}`
+            );
+        }
         return {
             status: false,
             transientError: isNetworkOrRateLimitOrServer,
@@ -3026,7 +3624,13 @@ async function handlePaystackVerificationRequest(req: express.Request, res: expr
             });
         }
 
-        const verifyResult = await verifyPaystackReference(reference);
+        let verifyResult = await verifyPaystackReference(reference);
+        if (verifyResult?.gatewayNotFound && resolvedOrder?.docId && resolvedOrder.docId !== reference) {
+            const fallbackResult = await verifyPaystackReference(resolvedOrder.docId);
+            if (fallbackResult.status || !fallbackResult.gatewayNotFound) {
+                verifyResult = fallbackResult;
+            }
+        }
         const paystackData = verifyResult?.data || {};
         const paystackStatus = String(paystackData?.status || '').toLowerCase().trim();
 
@@ -3341,8 +3945,12 @@ async function handlePaystackVerificationRequest(req: express.Request, res: expr
             const agentOrderSnap = await getFirestoreDoc('agent_orders', resolvedId);
             if (agentOrderSnap && agentOrderSnap.exists) {
                 const agentData = agentOrderSnap.data();
+                const currentAgentStatus = String(agentData?.status || '').toLowerCase().trim();
+                const preservedAgentStatus = ACTIVE_FULFILLMENT_STATUSES.has(currentAgentStatus)
+                    ? agentData.status
+                    : "success";
                 await updateFirestoreDoc('agent_orders', resolvedId, {
-                    status: "success",
+                    status: preservedAgentStatus,
                     paymentStatus: "success",
                     paymentMethod: "Paystack",
                     payment_provider: "paystack",
@@ -4133,10 +4741,16 @@ if (process.env.DATAGHANA_DISABLE_AUTOSTART !== '1') {
 export {
   app,
   serverFirestoreOps,
+  serverAdminOrderOps,
   serverAuthOps,
   gatewayHttpClient,
   isProtectedPaidOrFulfilledState,
   resetRateLimits,
   sanitizeOrderForCustomerHistory,
-  deriveSeparatedOrderStatuses
+  deriveSeparatedOrderStatuses,
+  localOrderLedger,
+  localVerifiedPayments,
+  recordLocalOrder,
+  recordVerifiedPayment,
+  recordAdminOrderStatusInLedger
 };

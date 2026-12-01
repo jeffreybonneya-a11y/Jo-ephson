@@ -97,6 +97,7 @@ function getOrderRank(order: any): number {
   if (status === "delivered" || status === "completed") score += 1000;
   else if (status === "processing" || status === "accepted") score += 700;
   else if (payStatus === "success" || status === "paid") score += 500;
+  else if (status === "declined" || status === "cancelled" || status === "failed") score += 200;
   else if (status === "pending" || payStatus === "pending") score += 100;
   else score += 10;
 

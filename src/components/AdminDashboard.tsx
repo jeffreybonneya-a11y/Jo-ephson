@@ -255,6 +255,12 @@ export default function AdminDashboard() {
 
   // Customer Management States
   const [rawAllOrders, setRawAllOrders] = useState<any[]>([]);
+  const [updatingOrderIds, setUpdatingOrderIds] = useState<Record<string, boolean>>({});
+  const rawOrdersRef = React.useRef<any[]>([]);
+  rawOrdersRef.current = rawAllOrders;
+  const hasLoadedOrdersSnapshotRef = React.useRef(false);
+  const didInitialPaymentSyncRef = React.useRef(false);
+  const syncPendingPaymentsRef = React.useRef<((force?: boolean) => Promise<void>) | null>(null);
   const [customerSearchQuery, setCustomerSearchQuery] = useState("");
   const [customerRoleFilter, setCustomerRoleFilter] = useState<'all' | 'user' | 'agent' | 'admin'>('all');
   const [customerProviderFilter, setCustomerProviderFilter] = useState<'all' | 'google' | 'password' | 'gmail' | 'guest'>('all');
@@ -411,6 +417,8 @@ export default function AdminDashboard() {
       collection(db, "orders"),
       (snapshot) => {
         const allOrders = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() as any }));
+        rawOrdersRef.current = allOrders;
+        hasLoadedOrdersSnapshotRef.current = true;
         setRawAllOrders(allOrders);
         const cleanOrders = deduplicateOrdersList(allOrders);
         
@@ -438,6 +446,11 @@ export default function AdminDashboard() {
         
         setNotifierCount(unreadNewOrders);
         setOrders(cleanOrders);
+
+        if (!didInitialPaymentSyncRef.current) {
+          didInitialPaymentSyncRef.current = true;
+          syncPendingPaymentsRef.current?.(true).catch(() => {});
+        }
       },
       (err) => {
         console.error("Orders listener error:", err);
@@ -736,13 +749,14 @@ export default function AdminDashboard() {
 
   const syncPendingPaymentsWithBackend = React.useCallback(async (force = false) => {
     const currentUser = auth.currentUser;
-    if (!currentUser || paymentSyncInFlightRef.current) return;
+    if (!currentUser || paymentSyncInFlightRef.current || !hasLoadedOrdersSnapshotRef.current) return;
 
     const now = Date.now();
     if (!force && now - lastPaymentSyncAtRef.current < 2500) return;
 
     const currentOrders = ordersRef.current || [];
-    const knownOrderIds = currentOrders.map((o) => String(o.id)).filter(Boolean);
+    const allKnownOrders = rawOrdersRef.current && rawOrdersRef.current.length > 0 ? rawOrdersRef.current : currentOrders;
+    const knownOrderIds = allKnownOrders.map((o) => String(o.id)).filter(Boolean);
     const pendingOrders = currentOrders
       .filter((o) => {
         const s = String(o.status || "").toLowerCase().trim();
@@ -774,6 +788,16 @@ export default function AdminDashboard() {
     paymentSyncInFlightRef.current = true;
     lastPaymentSyncAtRef.current = now;
 
+    const ACTIVE_FULFILLMENT = new Set([
+      "processing",
+      "accepted",
+      "delivered",
+      "completed",
+      "declined",
+      "cancelled",
+      "failed",
+    ]);
+
     try {
       const token = await currentUser.getIdToken();
       const res = await fetch(getApiUrl("/api/admin/sync-payments"), {
@@ -792,19 +816,23 @@ export default function AdminDashboard() {
       const verifiedUpdates: any[] = Array.isArray(data.verifiedUpdates) ? data.verifiedUpdates : [];
       for (const u of verifiedUpdates) {
         if (!u?.orderId) continue;
-        const existing = currentOrders.find((o) => o.id === u.orderId);
+        // Re-read latest order snapshot state in case admin updated status while sync was in-flight
+        const existing = (rawOrdersRef.current || []).find((o) => o.id === u.orderId) || currentOrders.find((o) => o.id === u.orderId);
         const curStatus = String(existing?.status || "").toLowerCase().trim();
+        const curFulfill = String(existing?.fulfillmentStatus || existing?.adminStatus || "").toLowerCase().trim();
         const preservedFulfillment =
-          curStatus === "processing" ||
-          curStatus === "accepted" ||
-          curStatus === "delivered" ||
-          curStatus === "completed";
+          ACTIVE_FULFILLMENT.has(curStatus) || ACTIVE_FULFILLMENT.has(curFulfill);
+
+        if (preservedFulfillment && String(existing?.paymentStatus || "").toLowerCase().trim() === "success") {
+          continue;
+        }
+
         const nextStatus = preservedFulfillment ? existing.status : (u.status || "paid");
 
         await setDoc(
           doc(db, "orders", u.orderId),
           {
-            status: nextStatus,
+            ...(preservedFulfillment ? {} : { status: nextStatus }),
             paymentStatus: "success",
             paymentMethod: u.paymentMethod || existing?.paymentMethod || "Paystack",
             payment_provider: u.payment_provider || "paystack",
@@ -822,8 +850,9 @@ export default function AdminDashboard() {
             const agentRef = doc(db, "agent_orders", u.orderId);
             const agentSnap = await getDoc(agentRef);
             if (agentSnap.exists()) {
+              const agentStatus = String(agentSnap.data()?.status || "").toLowerCase().trim();
               await updateDoc(agentRef, {
-                status: "success",
+                ...(ACTIVE_FULFILLMENT.has(agentStatus) ? {} : { status: "success" }),
                 paymentStatus: "success",
                 paymentMethod: u.paymentMethod || "Paystack",
                 payment_provider: "paystack",
@@ -841,6 +870,10 @@ export default function AdminDashboard() {
       const missingOrders: any[] = Array.isArray(data.missingOrders) ? data.missingOrders : [];
       for (const m of missingOrders) {
         if (!m?.orderId || !m?.orderData) continue;
+        // CRITICAL: Never overwrite an existing Firestore order doc with cached server ledger data
+        const existingOrderDoc = await getDoc(doc(db, "orders", m.orderId)).catch(() => null);
+        if (existingOrderDoc && existingOrderDoc.exists()) continue;
+
         const { createdAt, updatedAt, ...restOrderData } = m.orderData;
         const createdMs = getCustomerTimestampMillis(createdAt);
         await setDoc(
@@ -854,16 +887,19 @@ export default function AdminDashboard() {
         );
 
         if (m.agentOrderData) {
-          const { created_at, ...restAgentData } = m.agentOrderData;
-          const agentCreatedMs = getCustomerTimestampMillis(created_at);
-          await setDoc(
-            doc(db, "agent_orders", m.orderId),
-            {
-              ...restAgentData,
-              created_at: agentCreatedMs > 0 ? Timestamp.fromMillis(agentCreatedMs) : serverTimestamp(),
-            },
-            { merge: true }
-          ).catch(() => {});
+          const existingAgentDoc = await getDoc(doc(db, "agent_orders", m.orderId)).catch(() => null);
+          if (!existingAgentDoc || !existingAgentDoc.exists()) {
+            const { created_at, ...restAgentData } = m.agentOrderData;
+            const agentCreatedMs = getCustomerTimestampMillis(created_at);
+            await setDoc(
+              doc(db, "agent_orders", m.orderId),
+              {
+                ...restAgentData,
+                created_at: agentCreatedMs > 0 ? Timestamp.fromMillis(agentCreatedMs) : serverTimestamp(),
+              },
+              { merge: true }
+            ).catch(() => {});
+          }
         }
       }
     } catch (syncErr) {
@@ -873,8 +909,9 @@ export default function AdminDashboard() {
     }
   }, []);
 
+  syncPendingPaymentsRef.current = syncPendingPaymentsWithBackend;
+
   useEffect(() => {
-    syncPendingPaymentsWithBackend(true);
     const interval = setInterval(() => {
       syncPendingPaymentsWithBackend(false);
     }, 8000);
@@ -1178,10 +1215,16 @@ export default function AdminDashboard() {
   const handleSaveBundle = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
+      const parsedPrice = Number(bundleForm.price);
+      if (isNaN(parsedPrice) || parsedPrice <= 0) {
+        toast.error("Please enter a valid retail price greater than 0.");
+        return;
+      }
+
       const data: any = {
         name: bundleForm.name,
         dataAmount: bundleForm.dataAmount,
-        price: Number(bundleForm.price),
+        price: parsedPrice,
         wholesalePrice: bundleForm.wholesalePrice !== "" ? Number(bundleForm.wholesalePrice) : null,
         retailHiddenFee: bundleForm.retailHiddenFee !== "" ? Number(bundleForm.retailHiddenFee) : null,
         wholesaleHiddenFee: bundleForm.wholesaleHiddenFee !== "" ? Number(bundleForm.wholesaleHiddenFee) : null,
@@ -1527,71 +1570,81 @@ export default function AdminDashboard() {
     }
   };
 
+  const applyConfirmedOrderToLocalState = React.useCallback((orderId: string, confirmedOrder: Record<string, any>) => {
+    const patchItem = (item: any) => {
+      if (!item || item.id !== orderId) return item;
+      return {
+        ...item,
+        ...confirmedOrder,
+        id: orderId,
+        createdAt: item.createdAt ?? confirmedOrder.createdAt,
+      };
+    };
+    setRawAllOrders((prev) => {
+      const next = prev.map(patchItem);
+      rawOrdersRef.current = next;
+      return next;
+    });
+    setOrders((prev) => prev.map(patchItem));
+  }, []);
+
+  const persistOrderStatusViaBackend = React.useCallback(
+    async (
+      orderId: string,
+      status: string,
+      orderData?: any,
+      options?: { agentUnlockAction?: "grant" | "relock"; revertAgentProfit?: boolean }
+    ) => {
+      const currentUser = auth.currentUser;
+      if (!currentUser) {
+        throw new Error("Admin authentication required. Please sign in again.");
+      }
+      const token = await currentUser.getIdToken();
+      const res = await fetch(getApiUrl(`/api/admin/orders/${encodeURIComponent(orderId)}/status`), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          status,
+          baseFulfillmentUpdatedAtMs: Number(orderData?.fulfillmentUpdatedAtMs || 0),
+          ...(options?.agentUnlockAction ? { agentUnlockAction: options.agentUnlockAction } : {}),
+          ...(options?.revertAgentProfit ? { revertAgentProfit: true } : {}),
+        }),
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 409 && data?.order) {
+        applyConfirmedOrderToLocalState(orderId, data.order);
+      }
+      if (!res.ok || !data?.success || !data?.confirmed || !data?.order) {
+        throw new Error(data?.error || `Failed to save status update (${res.status})`);
+      }
+
+      applyConfirmedOrderToLocalState(orderId, data.order);
+      return data;
+    },
+    [applyConfirmedOrderToLocalState]
+  );
+
   const handleUpdateOrderStatus = async (
     orderId: string,
     status: string,
     orderData?: any,
   ) => {
+    if (updatingOrderIds[orderId]) return;
+    setUpdatingOrderIds((prev) => ({ ...prev, [orderId]: true }));
     try {
-      const fulfillmentStatusMap: Record<string, string> = {
-        processing: "PROCESSING",
-        accepted: "ACCEPTED",
-        delivered: "DELIVERED",
-        completed: "COMPLETED",
-        declined: "DECLINED",
-        cancelled: "CANCELLED",
-        failed: "FAILED"
-      };
-      const fulfillmentStatus = fulfillmentStatusMap[status.toLowerCase()] || status.toUpperCase();
-      const payload = { status, fulfillmentStatus, adminStatus: fulfillmentStatus };
+      const result = await persistOrderStatusViaBackend(orderId, status, orderData);
 
-      await updateDoc(doc(db, "orders", orderId), payload);
-
-      // Keep agent_orders synchronized if document exists
-      try {
-        const agentOrderRef = doc(db, "agent_orders", orderId);
-        const agentOrderSnap = await getDoc(agentOrderRef);
-        if (agentOrderSnap.exists()) {
-          await updateDoc(agentOrderRef, payload);
-        }
-      } catch (agentErr) {
-        console.warn("Notice: agent_orders sync:", agentErr);
+      if (result.agentUnlocked) {
+        toast.success(`Agent access granted to ${orderData?.email || result.order?.email || "user"}! 👑`);
       }
 
-      // If admin delivers an agent unlock order, automatically mark user as regular agent
-      if (
-        status === "delivered" &&
-        orderData?.bundle === "AGENT ACCESS UNLOCK" &&
-        orderData.userId
-      ) {
-        await updateDoc(doc(db, "users", orderData.userId), { isAgent: true });
-        toast.success(`Agent access granted to ${orderData.email}! 👑`);
-      }
-
-      // If status is 'delivered' and it is an agent order, increase agent's profit balance
-      const agentIdVal = orderData?.agent_id || orderData?.agentId;
-      const agentProfitVal = Number(
-        orderData?.agent_profit || orderData?.profit || 0,
-      );
-      const isProfitCredited =
-        orderData?.profit_credited === true ||
-        orderData?.profitAwarded === true;
-
-      if (
-        status === "delivered" &&
-        agentIdVal &&
-        agentProfitVal > 0 &&
-        !isProfitCredited
-      ) {
-        await updateDoc(doc(db, "agents", agentIdVal), {
-          profit_balance: increment(agentProfitVal),
-        });
-        await updateDoc(doc(db, "orders", orderId), {
-          profit_credited: true,
-          profitAwarded: true,
-        });
+      if (Number(result.profitCredited || 0) > 0) {
         toast.success(
-          `Agent profit GHS ${agentProfitVal.toFixed(2)} credited to agent store! 👑`,
+          `Agent profit GHS ${Number(result.profitCredited).toFixed(2)} credited to agent store! 👑`,
         );
       }
 
@@ -1605,7 +1658,13 @@ export default function AdminDashboard() {
         toast.success(`Order marked as ${status}!`);
       }
     } catch (error: any) {
-      toast.error(`Update failed: ${error.message}`);
+      toast.error(`Update failed: ${error.message || "Could not save status"}`);
+    } finally {
+      setUpdatingOrderIds((prev) => {
+        const next = { ...prev };
+        delete next[orderId];
+        return next;
+      });
     }
   };
 
@@ -1632,16 +1691,9 @@ export default function AdminDashboard() {
       );
       if (!confirmRevert) return;
 
-      // 1. Deduct profit from agent's balance
-      await updateDoc(doc(db, "agents", agentIdVal), {
-        profit_balance: increment(-agentProfitVal),
-      });
-
-      // 2. Mark the order profit as NOT credited/awarded and revert status to accepted
-      await updateDoc(doc(db, "orders", orderId), {
-        profit_credited: false,
-        profitAwarded: false,
-        status: "accepted",
+      setUpdatingOrderIds((prev) => ({ ...prev, [orderId]: true }));
+      await persistOrderStatusViaBackend(orderId, "accepted", orderData, {
+        revertAgentProfit: true,
       });
 
       toast.success(
@@ -1651,6 +1703,12 @@ export default function AdminDashboard() {
       );
     } catch (error: any) {
       toast.error(`Revert failed: ${error.message}`);
+    } finally {
+      setUpdatingOrderIds((prev) => {
+        const next = { ...prev };
+        delete next[orderId];
+        return next;
+      });
     }
   };
 
@@ -1707,9 +1765,12 @@ export default function AdminDashboard() {
 
   const handleRelockStore = async (userId: string, orderId?: string) => {
     try {
-      await updateDoc(doc(db, "users", userId), { isAgent: false });
       if (orderId) {
-        await updateDoc(doc(db, "orders", orderId), { status: "declined" });
+        await persistOrderStatusViaBackend(orderId, "declined", undefined, {
+          agentUnlockAction: "relock",
+        });
+      } else {
+        await updateDoc(doc(db, "users", userId), { isAgent: false });
       }
       toast.success("Agent store relocked successfully! 👑");
     } catch (e: any) {
@@ -1719,9 +1780,12 @@ export default function AdminDashboard() {
 
   const handleUnlockStore = async (userId: string, orderId?: string) => {
     try {
-      await updateDoc(doc(db, "users", userId), { isAgent: true });
       if (orderId) {
-        await updateDoc(doc(db, "orders", orderId), { status: "delivered" });
+        await persistOrderStatusViaBackend(orderId, "delivered", undefined, {
+          agentUnlockAction: "grant",
+        });
+      } else {
+        await updateDoc(doc(db, "users", userId), { isAgent: true });
       }
       toast.success("Agent store reopened successfully! 👑");
     } catch (e: any) {
@@ -1788,52 +1852,94 @@ export default function AdminDashboard() {
     }
   };
 
-  const getStatusBadge = (status: string, paymentStatus?: string) => {
+  const getStatusBadge = (status: string, paymentStatus?: string, fulfillmentStatus?: string) => {
     const s = (status || "").toLowerCase().trim();
     const ps = (paymentStatus || "").toLowerCase().trim();
+    const fs = (fulfillmentStatus || "").toLowerCase().trim();
 
-    // Check if successfully paid / completed
+    const effectiveFulfillment =
+      (s === "delivered" || fs === "delivered") ? "delivered" :
+      (s === "completed" || fs === "completed") ? "completed" :
+      (s === "processing" || fs === "processing") ? "processing" :
+      (s === "accepted" || fs === "accepted") ? "accepted" :
+      (s === "declined" || fs === "declined") ? "declined" :
+      (s === "cancelled" || fs === "cancelled") ? "cancelled" :
+      (s === "failed" || fs === "failed") ? "failed" :
+      "";
+
+    if (effectiveFulfillment === "delivered") {
+      return (
+        <Badge
+          variant="outline"
+          className="bg-green-50 text-green-700 border-green-200 dark:bg-green-900/20 dark:text-green-400 dark:border-green-900/50 font-bold"
+        >
+          DELIVERED ✅
+        </Badge>
+      );
+    }
+    if (effectiveFulfillment === "completed") {
+      return (
+        <Badge
+          variant="outline"
+          className="bg-purple-50 text-purple-700 border-purple-200 dark:bg-purple-900/20 dark:text-purple-400 dark:border-purple-900/50 font-black tracking-widest"
+        >
+          COMPLETED ✅
+        </Badge>
+      );
+    }
+    if (effectiveFulfillment === "processing") {
+      return (
+        <Badge
+          variant="outline"
+          className="bg-blue-50 text-blue-700 border-blue-200 font-black dark:bg-blue-900/20 dark:text-blue-400 dark:border-blue-900/50"
+        >
+          PROCESSING ⚡
+        </Badge>
+      );
+    }
+    if (effectiveFulfillment === "accepted") {
+      return (
+        <Badge
+          variant="outline"
+          className="bg-indigo-50 text-indigo-700 border-indigo-200 font-bold dark:bg-indigo-900/20 dark:text-indigo-400 dark:border-indigo-900/50"
+        >
+          ACCEPTED ✅
+        </Badge>
+      );
+    }
+    if (effectiveFulfillment === "declined") {
+      return (
+        <Badge
+          variant="outline"
+          className="bg-red-50 text-red-700 border-red-200 font-black dark:bg-red-900/20 dark:text-red-400 dark:border-red-900/50"
+        >
+          DECLINED ❌
+        </Badge>
+      );
+    }
+    if (effectiveFulfillment === "cancelled") {
+      return (
+        <Badge
+          variant="outline"
+          className="bg-red-50 text-red-700 border-red-200 font-bold dark:bg-red-900/20 dark:text-red-400 dark:border-red-900/50"
+        >
+          CANCELLED ❌
+        </Badge>
+      );
+    }
+    if (effectiveFulfillment === "failed") {
+      return (
+        <Badge
+          variant="outline"
+          className="bg-red-50 text-red-700 border-red-200 font-bold dark:bg-red-900/20 dark:text-red-400 dark:border-red-900/50"
+        >
+          FAILED ❌
+        </Badge>
+      );
+    }
+
+    // Paid / successful awaiting fulfillment
     if (s === "paid" || s === "success" || s === "successful" || ps === "success" || ps === "paid") {
-      if (s === "delivered") {
-        return (
-          <Badge
-            variant="outline"
-            className="bg-green-50 text-green-700 border-green-200 dark:bg-green-900/20 dark:text-green-400 dark:border-green-900/50 font-bold"
-          >
-            DELIVERED ✅
-          </Badge>
-        );
-      }
-      if (s === "completed") {
-        return (
-          <Badge
-            variant="outline"
-            className="bg-purple-50 text-purple-700 border-purple-200 dark:bg-purple-900/20 dark:text-purple-400 dark:border-purple-900/50 font-black tracking-widest"
-          >
-            COMPLETED ✅
-          </Badge>
-        );
-      }
-      if (s === "processing") {
-        return (
-          <Badge
-            variant="outline"
-            className="bg-blue-50 text-blue-700 border-blue-200 font-black dark:bg-blue-900/20 dark:text-blue-400 dark:border-blue-900/50"
-          >
-            PROCESSING ⚡
-          </Badge>
-        );
-      }
-      if (s === "accepted") {
-        return (
-          <Badge
-            variant="outline"
-            className="bg-indigo-50 text-indigo-700 border-indigo-200 font-bold dark:bg-indigo-900/20 dark:text-indigo-400 dark:border-indigo-900/50"
-          >
-            ACCEPTED ✅
-          </Badge>
-        );
-      }
       return (
         <Badge
           variant="outline"
@@ -2954,7 +3060,7 @@ export default function AdminDashboard() {
                           </TableCell>
                           <TableCell>
                             <div className="flex flex-col gap-1">
-                              {getStatusBadge(order.status, order.paymentStatus)}
+                              {getStatusBadge(order.status, order.paymentStatus, order.fulfillmentStatus)}
                               {order.createdAt && (
                                 <span className="text-[9px] font-mono text-slate-400 dark:text-slate-500">
                                   {formatCustomerDateTime(order.createdAt)}
@@ -3004,7 +3110,8 @@ export default function AdminDashboard() {
                                     <div className="flex flex-wrap items-center justify-end gap-1.5">
                                       <Button
                                         size="sm"
-                                        className="h-8 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-black uppercase text-[10px] shadow-sm flex items-center gap-1.5 cursor-pointer"
+                                        disabled={Boolean(updatingOrderIds[order.id])}
+                                        className="h-8 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-black uppercase text-[10px] shadow-sm flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
                                         onClick={() =>
                                           handleUpdateOrderStatus(
                                             order.id,
@@ -3013,12 +3120,13 @@ export default function AdminDashboard() {
                                           )
                                         }
                                       >
-                                        <Check className="w-3 h-3" />
+                                        {updatingOrderIds[order.id] ? <Loader2 className="w-3 h-3 animate-spin" /> : <Check className="w-3 h-3" />}
                                         Accept ✅
                                       </Button>
                                       <Button
                                         size="sm"
-                                        className="h-8 px-3 rounded-xl bg-green-600 hover:bg-green-700 text-white font-black uppercase text-[10px] shadow-sm flex items-center gap-1.5 cursor-pointer"
+                                        disabled={Boolean(updatingOrderIds[order.id])}
+                                        className="h-8 px-3 rounded-xl bg-green-600 hover:bg-green-700 text-white font-black uppercase text-[10px] shadow-sm flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
                                         onClick={() => {
                                           if (window.confirm("Deliver this order now? 🚚")) {
                                             handleUpdateOrderStatus(
@@ -3029,13 +3137,14 @@ export default function AdminDashboard() {
                                           }
                                         }}
                                       >
-                                        <CheckCircle className="w-3 h-3" />
+                                        {updatingOrderIds[order.id] ? <Loader2 className="w-3 h-3 animate-spin" /> : <CheckCircle className="w-3 h-3" />}
                                         Deliver 🚚
                                       </Button>
                                       <Button
                                         size="sm"
                                         variant="destructive"
-                                        className="h-8 px-3 rounded-xl font-black uppercase text-[10px] shadow-sm flex items-center gap-1.5 cursor-pointer"
+                                        disabled={Boolean(updatingOrderIds[order.id])}
+                                        className="h-8 px-3 rounded-xl font-black uppercase text-[10px] shadow-sm flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
                                         onClick={() =>
                                           handleUpdateOrderStatus(
                                             order.id,
@@ -3044,7 +3153,7 @@ export default function AdminDashboard() {
                                           )
                                         }
                                       >
-                                        <XCircle className="w-3 h-3" />
+                                        {updatingOrderIds[order.id] ? <Loader2 className="w-3 h-3 animate-spin" /> : <XCircle className="w-3 h-3" />}
                                         Decline ❌
                                       </Button>
                                     </div>
@@ -3052,7 +3161,8 @@ export default function AdminDashboard() {
                                   {(order.status === "accepted" || order.status === "processing") && (
                                     <Button
                                       size="sm"
-                                      className="h-9 px-4 rounded-xl bg-green-600 hover:bg-green-700 text-white font-black uppercase text-[10px] shadow-sm flex items-center gap-2 cursor-pointer"
+                                      disabled={Boolean(updatingOrderIds[order.id])}
+                                      className="h-9 px-4 rounded-xl bg-green-600 hover:bg-green-700 text-white font-black uppercase text-[10px] shadow-sm flex items-center gap-2 cursor-pointer disabled:opacity-60"
                                       onClick={() => {
                                         if (window.confirm("Deliver this order? 🚚")) {
                                           handleUpdateOrderStatus(
@@ -3063,7 +3173,7 @@ export default function AdminDashboard() {
                                         }
                                       }}
                                     >
-                                      <CheckCircle className="w-3 h-3" />
+                                      {updatingOrderIds[order.id] ? <Loader2 className="w-3 h-3 animate-spin" /> : <CheckCircle className="w-3 h-3" />}
                                       Deliver 🚚
                                     </Button>
                                   )}
@@ -3445,7 +3555,7 @@ export default function AdminDashboard() {
                             </Badge>
                           </TableCell>
                           <TableCell className="text-right font-black text-secondary font-mono">
-                            GHS {b.price.toFixed(2)}
+                            GHS {Number(b.price || 0).toFixed(2)}
                           </TableCell>
                           <TableCell className="text-right p-6">
                             <div className="flex justify-end gap-2">
@@ -6153,7 +6263,7 @@ export default function AdminDashboard() {
                                   ).toFixed(2)}
                                 </TableCell>
                                 <TableCell className="text-right p-4">
-                                  {getStatusBadge(o.status, o.paymentStatus)}
+                                  {getStatusBadge(o.status, o.paymentStatus, o.fulfillmentStatus)}
                                 </TableCell>
                                 <TableCell className="text-right p-4">
                                   <div className="flex justify-end gap-2">
@@ -6161,7 +6271,8 @@ export default function AdminDashboard() {
                                       <>
                                         <Button
                                           size="sm"
-                                          className="h-8 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-black uppercase text-[9px] shadow-sm flex items-center gap-1 cursor-pointer"
+                                          disabled={Boolean(updatingOrderIds[o.id])}
+                                          className="h-8 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-black uppercase text-[9px] shadow-sm flex items-center gap-1 cursor-pointer disabled:opacity-60"
                                           onClick={() =>
                                             handleUpdateOrderStatus(
                                               o.id,
@@ -6170,12 +6281,13 @@ export default function AdminDashboard() {
                                             )
                                           }
                                         >
-                                          <Check className="w-3 h-3" />
+                                          {updatingOrderIds[o.id] ? <Loader2 className="w-3 h-3 animate-spin" /> : <Check className="w-3 h-3" />}
                                           Accept ✅
                                         </Button>
                                         <Button
                                           size="sm"
-                                          className="h-8 px-3 rounded-lg bg-green-600 hover:bg-green-700 text-white font-black uppercase text-[9px] shadow-sm flex items-center gap-1 cursor-pointer"
+                                          disabled={Boolean(updatingOrderIds[o.id])}
+                                          className="h-8 px-3 rounded-lg bg-green-600 hover:bg-green-700 text-white font-black uppercase text-[9px] shadow-sm flex items-center gap-1 cursor-pointer disabled:opacity-60"
                                           onClick={() => {
                                             if (window.confirm("Deliver this agent order now? 🚚")) {
                                               handleUpdateOrderStatus(
@@ -6186,13 +6298,14 @@ export default function AdminDashboard() {
                                             }
                                           }}
                                         >
-                                          <CheckCircle className="w-3 h-3" />
+                                          {updatingOrderIds[o.id] ? <Loader2 className="w-3 h-3 animate-spin" /> : <CheckCircle className="w-3 h-3" />}
                                           Deliver 🚚
                                         </Button>
                                         <Button
                                           size="sm"
                                           variant="destructive"
-                                          className="h-8 px-3 rounded-lg font-black uppercase text-[9px] shadow-sm flex items-center gap-1 cursor-pointer"
+                                          disabled={Boolean(updatingOrderIds[o.id])}
+                                          className="h-8 px-3 rounded-lg font-black uppercase text-[9px] shadow-sm flex items-center gap-1 cursor-pointer disabled:opacity-60"
                                           onClick={() =>
                                             handleUpdateOrderStatus(
                                               o.id,
@@ -6201,7 +6314,7 @@ export default function AdminDashboard() {
                                             )
                                           }
                                         >
-                                          <XCircle className="w-3 h-3" />
+                                          {updatingOrderIds[o.id] ? <Loader2 className="w-3 h-3 animate-spin" /> : <XCircle className="w-3 h-3" />}
                                           Decline ❌
                                         </Button>
                                       </>
@@ -6209,7 +6322,8 @@ export default function AdminDashboard() {
                                     {(o.status === "accepted" || o.status === "processing") && (
                                       <Button
                                         size="sm"
-                                        className="h-8 px-3 rounded-lg bg-green-600 hover:bg-green-700 text-white font-black uppercase text-[9px] shadow-sm flex items-center gap-1 cursor-pointer"
+                                        disabled={Boolean(updatingOrderIds[o.id])}
+                                        className="h-8 px-3 rounded-lg bg-green-600 hover:bg-green-700 text-white font-black uppercase text-[9px] shadow-sm flex items-center gap-1 cursor-pointer disabled:opacity-60"
                                         onClick={() => {
                                           if (window.confirm("Deliver this order? 🚚")) {
                                             handleUpdateOrderStatus(
@@ -6220,7 +6334,7 @@ export default function AdminDashboard() {
                                           }
                                         }}
                                       >
-                                        <CheckCircle className="w-3 h-3" />
+                                        {updatingOrderIds[o.id] ? <Loader2 className="w-3 h-3 animate-spin" /> : <CheckCircle className="w-3 h-3" />}
                                         Deliver 🚚
                                       </Button>
                                     )}
@@ -6433,7 +6547,7 @@ export default function AdminDashboard() {
                                   ).toFixed(2)}
                                 </TableCell>
                                 <TableCell>
-                                  {getStatusBadge(o.status, o.paymentStatus)}
+                                  {getStatusBadge(o.status, o.paymentStatus, o.fulfillmentStatus)}
                                 </TableCell>
                                 <TableCell className="text-right p-4">
                                   <div className="flex justify-end gap-2 items-center">

@@ -235,21 +235,34 @@ export default function App() {
                     ) {
                         const vp = resData.verifiedPayment;
                         const targetOrderId = vp.orderId || reference;
-                        setDoc(
-                            doc(db, 'orders', targetOrderId),
-                            {
-                                status: vp.status || 'paid',
-                                paymentStatus: 'success',
-                                paymentMethod: vp.paymentMethod || 'Paystack',
-                                payment_provider: 'paystack',
-                                paymentReference: vp.paymentReference || reference,
-                                ...(vp.amountPaid != null ? { amountPaid: Number(vp.amountPaid) } : {}),
-                                ...(vp.paymentTimestamp ? { paymentTimestamp: vp.paymentTimestamp } : {}),
-                                verifiedByBackend: true,
-                                updatedAt: serverTimestamp(),
-                            },
-                            { merge: true }
-                        ).catch(() => {});
+                        const orderRef = doc(db, 'orders', targetOrderId);
+                        getDoc(orderRef)
+                            .then((existingSnap) => {
+                                const existingData = existingSnap.exists() ? existingSnap.data() : null;
+                                const existingStatus = String(existingData?.status || '').toLowerCase().trim();
+                                const activeFulfillment = new Set([
+                                    'processing', 'accepted', 'delivered', 'completed', 'declined', 'cancelled', 'failed'
+                                ]);
+                                const nextStatus = activeFulfillment.has(existingStatus)
+                                    ? existingData!.status
+                                    : (vp.status || 'paid');
+                                return setDoc(
+                                    orderRef,
+                                    {
+                                        status: nextStatus,
+                                        paymentStatus: 'success',
+                                        paymentMethod: vp.paymentMethod || existingData?.paymentMethod || 'Paystack',
+                                        payment_provider: 'paystack',
+                                        paymentReference: vp.paymentReference || reference,
+                                        ...(vp.amountPaid != null ? { amountPaid: Number(vp.amountPaid) } : {}),
+                                        ...(vp.paymentTimestamp ? { paymentTimestamp: vp.paymentTimestamp } : {}),
+                                        verifiedByBackend: true,
+                                        updatedAt: serverTimestamp(),
+                                    },
+                                    { merge: true }
+                                );
+                            })
+                            .catch(() => {});
                     }
 
                     if (resData.unlockedAgent) {

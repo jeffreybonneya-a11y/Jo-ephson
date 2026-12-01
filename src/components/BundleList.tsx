@@ -24,6 +24,7 @@ import {
 import { toast } from "sonner";
 import { useServiceStatus } from "@/src/hooks/useServiceStatus";
 import { getServiceIdForProduct, ServiceId } from "@/src/lib/serviceStatus";
+import { resolveBundleDisplayPricing } from "@/src/lib/bundlePricing";
 import { Skeleton } from "@/components/ui/skeleton";
 import StreamingTab from "./StreamingTab";
 import ResultCheckerSection from "./ResultCheckerSection";
@@ -473,67 +474,14 @@ export default function BundleList({
     announcement?.active &&
     (announcement?.type === "discount" || announcement?.type === "alert");
 
-  const processedBundles = bundles.map((b) => {
-    let originalPrice = b.price;
-    const isFCPackage =
-      b.category === "FC Mobile Points" ||
-      b.category === "FC Mobile Silver" ||
-      b.network === "FC Mobile Points" ||
-      b.network === "FC Mobile Silver";
-    const amountStr = String(b.dataAmount || b.name || "");
-    const gbMatch = amountStr.match(/(\d+(?:\.\d+)?)\s*GB/i);
-    const gbValue = gbMatch ? parseFloat(gbMatch[1]) : 0;
-    const isTelecelReduced = b.network === "Telecel" && ((gbValue >= 1 && gbValue <= 5) || (gbValue >= 10 && gbValue <= 100));
-    const wholesaleDeduction = isFCPackage ? 1.0 : (isTelecelReduced ? 1.0 : 2.0);
-    let wholesalePrice = Math.max(0, originalPrice - wholesaleDeduction);
-    
-    // Add +2Ghc to the wholesale prices of MTN (from 1gb-6gb) in the agent store
-    if (b.network === "MTN" && gbValue >= 1 && gbValue <= 6) {
-      wholesalePrice += 2.0;
-      originalPrice += 2.0;
-    }
-
-    // Deduct 0.30 Ghc from agent wholesale prices for MTN
-    if (b.network === "MTN") {
-      wholesalePrice = Math.max(0, wholesalePrice - 0.30);
-    }
-
-    // Manual wholesale price override if set in Admin Dashboard
-    if (b.wholesalePrice != null && typeof b.wholesalePrice === "number" && b.wholesalePrice > 0) {
-      wholesalePrice = b.wholesalePrice;
-    }
-
-    let discountedPrice = originalPrice;
-
-    if (agentContext) {
-      discountedPrice =
-        agentContext.prices?.[b.id] != null
-          ? Number(agentContext.prices[b.id])
-          : wholesalePrice; // Actually, if they haven't set a price, maybe default is wholesalePrice or originalPrice
-    } else if (isAgentMode || isAgentUser) {
-      discountedPrice = wholesalePrice;
-    } else if (isDiscountActive) {
-      const deduction = originalPrice < 10 ? 1 : 2;
-      discountedPrice = Math.max(0, originalPrice - deduction);
-    }
-
-    // Deduct 2ghc from MTN prices for standard site visitors
-    if (b.network === "MTN" && !agentContext && !isAgentMode && !isAgentUser) {
-      discountedPrice = Math.max(0, discountedPrice - 2.0);
-      originalPrice = Math.max(0, originalPrice - 2.0);
-    }
-
-    return {
-      ...b,
-      originalPrice,
-      wholesalePrice,
-      price: discountedPrice,
-      isDiscounted:
-        !agentContext &&
-        (isAgentMode || isAgentUser || isDiscountActive) &&
-        discountedPrice < originalPrice,
-    };
-  });
+  const processedBundles = bundles.map((b) =>
+    resolveBundleDisplayPricing(b, {
+      agentContext,
+      isAgentMode,
+      isAgentUser,
+      isDiscountActive: Boolean(isDiscountActive),
+    }),
+  );
 
   const filteredBundles = processedBundles
     .filter((b) => b.network === activeTab)
