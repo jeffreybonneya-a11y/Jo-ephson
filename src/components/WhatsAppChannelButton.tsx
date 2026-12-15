@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import { motion, AnimatePresence } from 'motion/react';
 import { WHATSAPP_CHANNEL_URL } from '@/src/constants/links';
 
@@ -225,7 +226,7 @@ export default function WhatsAppChannelButton() {
 
   if (!position) return null;
 
-  return (
+  const buttonNode = (
     <motion.div
       ref={buttonRef}
       role="button"
@@ -302,4 +303,8 @@ export default function WhatsAppChannelButton() {
       </AnimatePresence>
     </motion.div>
   );
+
+  return typeof document !== 'undefined'
+    ? createPortal(buttonNode, document.body)
+    : buttonNode;
 }

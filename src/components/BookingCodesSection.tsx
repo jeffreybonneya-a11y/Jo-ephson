@@ -44,6 +44,7 @@ import { toast } from "sonner";
 import { motion, AnimatePresence } from "motion/react";
 import { getApiUrl, getOptionalAuthHeaders, getRequiredAuthHeaders } from "@/src/lib/api";
 import { openPaystackPopup } from "@/src/lib/paystack";
+import { notifyPostPurchasePaymentVerified } from "@/src/lib/postPurchaseWhatsApp";
 import { useServiceStatus } from "@/src/hooks/useServiceStatus";
 import {
   PlatformLogo,
@@ -94,6 +95,7 @@ export default function BookingCodesSection({
   } | null>(null);
 
   const [isVerifyingPayment, setIsVerifyingPayment] = useState<boolean>(false);
+  const [isWhatsAppModalOpen, setIsWhatsAppModalOpen] = useState<boolean>(false);
 
   // Current time state for live countdowns
   const [now, setNow] = useState<number>(Date.now());
@@ -103,6 +105,15 @@ export default function BookingCodesSection({
       setNow(Date.now());
     }, 1000);
     return () => clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    const handleVisibility = (event: Event) => {
+      const custom = event as CustomEvent<{ open?: boolean }>;
+      setIsWhatsAppModalOpen(Boolean(custom?.detail?.open));
+    };
+    window.addEventListener("DGN_POST_PURCHASE_WHATSAPP_VISIBILITY", handleVisibility);
+    return () => window.removeEventListener("DGN_POST_PURCHASE_WHATSAPP_VISIBILITY", handleVisibility);
   }, []);
 
   // Pre-fill user details if logged in
@@ -136,6 +147,7 @@ export default function BookingCodesSection({
           if (res.ok && data.success && data.verified && data.bookingCode) {
             toast.dismiss(toastId);
             toast.success("Payment Confirmed! Your Booking Code is ready");
+            notifyPostPurchasePaymentVerified(ref);
             const pCfg = getPlatformConfig(data.bookingCode.bookmaker || "SportyBet");
             setRevealedCodeData({
               code: data.bookingCode.code,
@@ -531,7 +543,8 @@ export default function BookingCodesSection({
               body: JSON.stringify({ reference: finalRef, orderId: finalRef }),
             });
             const data = await res.json();
-            if (res.ok && data.success && data.bookingCode) {
+            if (res.ok && data.success && data.verified !== false && data.bookingCode) {
+              notifyPostPurchasePaymentVerified(finalRef);
               const pCfg = getPlatformConfig(data.bookingCode.bookmaker || checkoutCode.bookmaker || "SportyBet");
               setRevealedCodeData({
                 code: data.bookingCode.code,
@@ -1180,7 +1193,7 @@ export default function BookingCodesSection({
 
       {/* 5. CHECKOUT & PAYMENT MODAL */}
       <Dialog open={!!checkoutCode} onOpenChange={(open) => !open && setCheckoutCode(null)}>
-        <DialogContent className="max-w-md w-[95vw] rounded-3xl bg-[#0F172A] border border-slate-700 text-white p-5 sm:p-8 max-h-[90vh] overflow-y-auto">
+        <DialogContent className="sm:max-w-md w-full rounded-3xl bg-[#0F172A] border border-slate-700 text-white p-5 sm:p-8 max-h-full overflow-y-auto overflow-x-hidden overscroll-contain">
           <DialogHeader className="space-y-2 text-left">
             <div className={`inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-black uppercase w-fit ${
               Number(checkoutCode?.price) === 0
@@ -1359,8 +1372,16 @@ export default function BookingCodesSection({
       </Dialog>
 
       {/* 6. REVEALED CODE SUCCESS MODAL */}
-      <Dialog open={!!revealedCodeData} onOpenChange={(open) => !open && setRevealedCodeData(null)}>
-        <DialogContent className="max-w-md w-[95vw] rounded-3xl bg-[#0B132B] border-2 border-amber-400/50 text-white p-5 sm:p-8 shadow-[0_0_50px_rgba(245,158,11,0.3)] max-h-[90vh] overflow-y-auto">
+      <Dialog
+        open={!!revealedCodeData}
+        modal={!isWhatsAppModalOpen}
+        onOpenChange={(open) => {
+          if (!open && !isWhatsAppModalOpen && !document.getElementById("post-purchase-whatsapp-overlay")) {
+            setRevealedCodeData(null);
+          }
+        }}
+      >
+        <DialogContent className="sm:max-w-md w-full rounded-3xl bg-[#0B132B] border-2 border-amber-400/50 text-white p-5 sm:p-8 shadow-[0_0_50px_rgba(245,158,11,0.3)] max-h-full overflow-y-auto overflow-x-hidden overscroll-contain">
           <DialogHeader className="space-y-2 text-center">
             <div className={`w-14 h-14 sm:w-16 sm:h-16 rounded-full text-slate-950 flex items-center justify-center mx-auto shadow-lg ${
               revealedCodeData?.price === 0
@@ -1456,7 +1477,7 @@ export default function BookingCodesSection({
 
       {/* 7. SLIP PREVIEW MODAL */}
       <Dialog open={!!previewSlipCode} onOpenChange={(open) => !open && setPreviewSlipCode(null)}>
-        <DialogContent className="max-w-lg w-[95vw] rounded-3xl bg-[#0F172A] border border-slate-700 text-white p-5 sm:p-6 max-h-[90vh] overflow-y-auto">
+        <DialogContent className="sm:max-w-lg w-full rounded-3xl bg-[#0F172A] border border-slate-700 text-white p-5 sm:p-6 max-h-full overflow-y-auto overflow-x-hidden overscroll-contain">
           <DialogHeader className="space-y-1 text-left">
             <div className="flex items-center gap-2">
               <PlatformLogo platform={previewSlipCode?.bookmaker || ""} className="h-5 w-auto" />

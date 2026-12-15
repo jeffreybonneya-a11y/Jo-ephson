@@ -40,6 +40,8 @@ import { cleanupMonetagInPagePush } from './lib/monetag';
 import { useServiceStatus } from './hooks/useServiceStatus';
 import { useChristmasMode } from './hooks/useChristmasMode';
 import { ChristmasAmbientAccents } from './components/ChristmasDecorations';
+import PostPurchaseWhatsAppModal from './components/PostPurchaseWhatsAppModal';
+import { notifyPostPurchasePaymentVerified } from './lib/postPurchaseWhatsApp';
 
 export default function App() {
   const { branding } = useBranding();
@@ -273,6 +275,7 @@ export default function App() {
                     }
 
                     toast.success("Payment Successful ✅");
+                    notifyPostPurchasePaymentVerified(trimmedReference);
                     if (resData.bookingCode) {
                         window.dispatchEvent(new CustomEvent("BOOKING_CODE_REVEALED", { detail: resData.bookingCode }));
                     }
@@ -694,6 +697,7 @@ export default function App() {
           user={user} 
         />
         <WhatsAppChannelAdModal />
+        <PostPurchaseWhatsAppModal />
       </>
     );
   }
@@ -846,6 +850,9 @@ export default function App() {
 
       {/* Official Referral & Share Promo Modal */}
       <ReferralPromoModal user={user} profile={profile} />
+
+      {/* Post-Purchase WhatsApp Channel Follow Dialogue */}
+      <PostPurchaseWhatsAppModal />
     </div>
   );
 }

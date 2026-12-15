@@ -32,7 +32,7 @@ export default function KonamiIdGuideModal({
 
   return (
     <Dialog open={isOpen} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="max-w-xl max-h-[90vh] overflow-y-auto bg-[#0B1A3D] text-white border-2 border-blue-500/30 rounded-3xl p-6 sm:p-8 shadow-2xl">
+      <DialogContent className="sm:max-w-xl max-h-full overflow-y-auto overflow-x-hidden overscroll-contain bg-[#0B1A3D] text-white border-2 border-blue-500/30 rounded-3xl p-6 sm:p-8 shadow-2xl">
         <DialogHeader className="space-y-2 text-left">
           <div className="flex items-center gap-2 text-yellow-400 font-black text-xs uppercase tracking-widest">
             <HelpCircle className="w-4 h-4" />

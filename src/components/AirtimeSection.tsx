@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import { getApiUrl, getOptionalAuthHeaders, getRequiredAuthHeaders } from "@/src/lib/api";
 import { openPaystackPopup } from "@/src/lib/paystack";
+import { notifyPostPurchasePaymentVerified } from "@/src/lib/postPurchaseWhatsApp";
 
 interface AirtimeSectionProps {
   profile?: any;
@@ -239,6 +240,10 @@ export default function AirtimeSection({ profile, agentContext }: AirtimeSection
                   body: JSON.stringify({ reference: verifiedRef || generatedRef }),
                 });
                 const vData = await vRes.json().catch(() => ({}));
+                if (vRes.ok && vData.success && vData.verified !== false) {
+                  notifyPostPurchasePaymentVerified(verifiedRef || generatedRef);
+                  return;
+                }
                 if ((vRes.status === 202 || vRes.status === 503 || vData.retryable || vData.pending) && attempt < 3) {
                   setTimeout(() => verifyAirtimePayment(attempt + 1), 2000);
                 }

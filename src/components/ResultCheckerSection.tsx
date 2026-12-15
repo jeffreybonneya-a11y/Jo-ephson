@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { db, auth } from '../lib/firebase';
 import { doc, onSnapshot } from 'firebase/firestore';
-import { motion, AnimatePresence } from 'motion/react';
+import { motion } from 'motion/react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -27,6 +27,7 @@ import waecBannerBg from '../assets/images/waec_banner_bg_1782934507804.jpg';
 import { getApiUrl, getOptionalAuthHeaders, getRequiredAuthHeaders } from '../lib/api';
 import { openPaystackPopup } from "../lib/paystack";
 import { useServiceStatus } from "../hooks/useServiceStatus";
+import ViewportModal from './ViewportModal';
 
 interface ResultCheckerSectionProps {
   agentContext?: any;
@@ -604,26 +605,18 @@ export default function ResultCheckerSection({ agentContext, isAgentUser }: Resu
         </div>
       </div>
 
-      {/* ONE-TAP INSTRUCTIONS & RECIPIENT DETAILS MODAL (NO SCROLLING) */}
-      <AnimatePresence>
-        {isModalOpen && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4">
-            {/* Backdrop */}
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              onClick={() => !isSubmitting && !showSuccessScreen && setIsModalOpen(false)}
-              className="absolute inset-0 bg-black/60 backdrop-blur-sm"
-            />
-
-            {/* Modal Card - Single Screen Compact Layout */}
-            <motion.div
-              initial={{ opacity: 0, scale: 0.95, y: 10 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.95, y: 10 }}
-              className="relative w-full max-w-lg bg-white dark:bg-[#0B132B] rounded-3xl border-2 border-slate-100 dark:border-slate-800 shadow-2xl z-10 p-5 sm:p-6 space-y-4 max-h-[95vh] overflow-y-auto"
-            >
+      {/* ONE-TAP INSTRUCTIONS & RECIPIENT DETAILS MODAL */}
+      <ViewportModal
+        isOpen={isModalOpen}
+        onClose={() => !isSubmitting && !showSuccessScreen && setIsModalOpen(false)}
+        closeOnBackdrop={!isSubmitting && !showSuccessScreen}
+        closeOnEscape={!isSubmitting && !showSuccessScreen}
+        id="result-checker-modal-overlay"
+        zIndexClass="z-[105]"
+        overlayClassName="bg-black/60 backdrop-blur-sm"
+        ariaLabel="WAEC Results Checker Order"
+        cardClassName="sm:max-w-lg bg-white dark:bg-[#0B132B] rounded-3xl border-2 border-slate-100 dark:border-slate-800 shadow-2xl p-5 sm:p-6 space-y-4"
+      >
               {/* Success Screen Overlay */}
               {showSuccessScreen ? (
                 <div className="p-6 sm:p-8 text-center flex flex-col items-center justify-center min-h-[300px]">
@@ -1081,10 +1074,7 @@ export default function ResultCheckerSection({ agentContext, isAgentUser }: Resu
                       </div>
                     </div>
                   )}
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
+      </ViewportModal>
     </div>
   );
 }

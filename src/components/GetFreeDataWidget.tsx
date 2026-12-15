@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
+import { createPortal } from 'react-dom';
+import { motion } from 'motion/react';
 import { Sparkles, Gift, X, Loader2, Trophy, Frown, CheckCircle2, ChevronRight, Crown, Clock } from 'lucide-react';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { onAuthStateChanged, User } from 'firebase/auth';
@@ -7,6 +8,7 @@ import { db, auth } from '../lib/firebase';
 import { openPaystackPopup } from '../lib/paystack';
 import { getApiUrl, getOptionalAuthHeaders } from '../lib/api';
 import { toast } from 'sonner';
+import ViewportModal from './ViewportModal';
 
 // Helper for local date string (YYYY-MM-DD)
 const getTodayKey = () => {
@@ -364,9 +366,7 @@ export const GetFreeDataWidget: React.FC = () => {
     }
   };
 
-  return (
-    <>
-      {/* Floating Draggable Widget Button */}
+  const floatingPill = (
       <motion.div
         drag
         dragMomentum={false}
@@ -391,7 +391,7 @@ export const GetFreeDataWidget: React.FC = () => {
         }}
         whileHover={{ scale: 1.08 }}
         whileTap={{ scale: 0.95 }}
-        className="fixed bottom-28 right-4 md:bottom-32 md:right-8 z-[999] cursor-grab active:cursor-grabbing select-none touch-none"
+        className="fixed bottom-28 right-4 md:bottom-32 md:right-8 z-[90] cursor-grab active:cursor-grabbing select-none touch-none"
       >
         <div className="relative group">
           {/* Main button pill */}
@@ -411,17 +411,21 @@ export const GetFreeDataWidget: React.FC = () => {
           </div>
         </div>
       </motion.div>
+  );
+
+  return (
+    <>
+      {typeof document !== 'undefined' ? createPortal(floatingPill, document.body) : floatingPill}
 
       {/* Modal Overlay */}
-      <AnimatePresence>
-        {isOpen && (
-          <div className="fixed inset-0 z-[99999] flex items-center justify-center p-3 sm:p-4 bg-slate-950/85 backdrop-blur-md">
-            <motion.div
-              initial={{ scale: 0.92, opacity: 0, y: 15 }}
-              animate={{ scale: 1, opacity: 1, y: 0 }}
-              exit={{ scale: 0.92, opacity: 0, y: 15 }}
-              className="relative w-full max-w-sm bg-[#0B132B] border-2 border-amber-400 rounded-3xl p-4 sm:p-5 text-white shadow-[0_25px_60px_rgba(0,0,0,0.9),0_0_35px_rgba(251,191,36,0.25)] my-auto max-h-[95vh] flex flex-col"
-            >
+      <ViewportModal
+        isOpen={isOpen}
+        onClose={resetModalState}
+        id="get-free-data-modal-overlay"
+        zIndexClass="z-[150]"
+        ariaLabel="Get Free Data Promo"
+        cardClassName="sm:max-w-sm bg-[#0B132B] border-2 border-amber-400 rounded-3xl p-4 sm:p-5 text-white shadow-[0_25px_60px_rgba(0,0,0,0.9),0_0_35px_rgba(251,191,36,0.25)] flex flex-col"
+      >
               {/* Top ambient gold glow */}
               <div className="absolute top-0 right-0 w-32 h-32 bg-amber-400/10 blur-2xl rounded-full pointer-events-none -translate-y-1/2 translate-x-1/3" />
 
@@ -429,13 +433,14 @@ export const GetFreeDataWidget: React.FC = () => {
               <button
                 type="button"
                 onClick={resetModalState}
-                className="absolute top-3 right-3 p-1.5 rounded-full bg-slate-800/80 hover:bg-slate-700 text-slate-300 hover:text-white transition-all z-10 cursor-pointer"
+                className="absolute top-3 right-3 w-8 h-8 rounded-full bg-slate-800/90 hover:bg-slate-700 text-slate-300 hover:text-white flex items-center justify-center transition-all z-20 cursor-pointer"
                 title="Close"
+                aria-label="Close Free Data modal"
               >
                 <X className="w-4 h-4" />
               </button>
 
-              <div className="overflow-y-auto overflow-x-hidden scrollbar-hide flex-1">
+              <div className="overflow-y-auto overflow-x-hidden overscroll-contain scrollbar-hide flex-1">
                 {/* Stage: Daily Limit Reached (Customer already spun today) */}
                 {stage === 'daily_limit' && (
                   <div className="flex flex-col items-center text-center space-y-4 py-3">
@@ -762,10 +767,7 @@ export const GetFreeDataWidget: React.FC = () => {
                 </div>
               )}
               </div>
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
+      </ViewportModal>
     </>
   );
 };

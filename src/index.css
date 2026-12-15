@@ -129,11 +129,24 @@
     background-attachment: fixed;
   }
 
+  html {
+    box-sizing: border-box;
+  }
+
+  *, *::before, *::after {
+    box-sizing: inherit;
+  }
+
   #root {
-    /* Apply theme filters here instead of body */
-    /* This ensures portals/iframes appended to body (like Paystack) are NOT affected */
-    filter: var(--royal-filter, none);
     min-height: 100vh;
+    min-height: 100dvh;
+  }
+
+  /* Apply custom theme filters only to scrollable content surfaces rather than #root or body,
+     so neither fixed navbars nor body-portaled modals ever get trapped in a CSS filter containing block. */
+  #root main,
+  #root footer {
+    filter: var(--royal-filter, none);
   }
 
   html.dyslexic-font {

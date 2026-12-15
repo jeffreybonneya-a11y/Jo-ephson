@@ -13,7 +13,7 @@ export default function PolicyModal({ type, onClose }: PolicyModalProps) {
 
   return (
     <Dialog open={type !== null} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="sm:max-w-[650px] max-h-[85vh] overflow-y-auto bg-slate-950 text-slate-100 border-amber-500/30 p-6 md:p-8">
+      <DialogContent className="sm:max-w-[650px] max-h-full overflow-y-auto overflow-x-hidden overscroll-contain bg-slate-950 text-slate-100 border-amber-500/30 p-6 md:p-8">
         {type === 'about' && (
           <div className="space-y-4">
             <DialogHeader>

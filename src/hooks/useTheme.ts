@@ -132,16 +132,15 @@ export function useTheme() {
     // Filters - Use CSS variables instead of style.filter on root/body
     const b = Number(settings.brightness);
     const c = Number(settings.contrast);
-    let filterString = `brightness(${b}%) contrast(${c}%)`;
-    
+    const isDefaultFilter = b === 100 && c === 100 && !settings.highContrast;
+    let filterString = isDefaultFilter ? 'none' : `brightness(${b}%) contrast(${c}%)`;
+
     if (settings.highContrast) {
       filterString += ` contrast(1.1) saturate(1.1)`;
     }
-    
-    // Instead of style.filter which breaks stacking contexts for portals,
-    // we use a CSS variable that our main app wrapper can consume.
+
+    // Never apply filter to html/body/#root directly so fixed overlays remain viewport-anchored
     root.style.setProperty('--royal-filter', filterString);
-    // Ensure root has a stacking context that doesn't swallow fixed portals
     root.style.filter = 'none';
     document.body.style.filter = 'none';
 

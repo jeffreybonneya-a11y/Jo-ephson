@@ -213,7 +213,7 @@ export default function SupportModal({
 
   return (
     <Dialog open={isOpen} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="sm:max-w-[540px] p-0 overflow-hidden border-none bg-white dark:bg-slate-950 max-h-[92vh] overflow-y-auto">
+      <DialogContent className="sm:max-w-[540px] p-0 border-none bg-white dark:bg-slate-950 max-h-full overflow-y-auto overflow-x-hidden overscroll-contain">
         <div className="bg-secondary p-6 sm:p-8 text-white relative overflow-hidden">
           <div className="absolute top-0 right-0 w-32 h-32 bg-primary/20 blur-3xl rounded-full translate-x-1/2 -translate-y-1/2" />
           <DialogHeader className="relative z-10">

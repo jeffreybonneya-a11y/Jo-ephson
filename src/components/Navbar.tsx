@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { toast } from 'sonner';
 import { auth, db } from '@/src/lib/firebase';
 import { signOut } from 'firebase/auth';
@@ -8,6 +9,7 @@ import { onSnapshot, collection, query, where } from 'firebase/firestore';
 import { UserProfile } from '@/src/types';
 import { useBranding } from '@/src/hooks/useBranding';
 import { isOrderSuccessfullyPaid } from '@/src/lib/orderDeduplication';
+import { useViewportScrollLock } from '@/src/lib/modalLock';
 import AuthModal from './AuthModal';
 import SupportModal from './SupportModal';
 import BrandWordmark from './BrandWordmark';
@@ -54,6 +56,19 @@ export default function Navbar({
   const [supportPrefill, setSupportPrefill] = useState<{ orderRef?: string; phone?: string }>({});
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
+
+  useViewportScrollLock(isMobileMenuOpen);
+
+  useEffect(() => {
+    if (!isMobileMenuOpen || typeof window === 'undefined') return;
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsMobileMenuOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleEsc);
+    return () => window.removeEventListener('keydown', handleEsc);
+  }, [isMobileMenuOpen]);
 
   useEffect(() => {
     const handleTriggerAuth = () => setIsAuthModalOpen(true);
@@ -316,11 +331,11 @@ export default function Navbar({
         <ChristmasHeaderLights enabled={christmasEnabled && !isAdminView} />
       </nav>
 
-      {/* Slide-out Drawer Navigation (Triggered by Hamburger Menu) */}
-      {isMobileMenuOpen && (
-        <div className="fixed inset-0 z-50 flex">
+      {/* Slide-out Drawer Navigation (Portaled to document.body) */}
+      {isMobileMenuOpen && typeof document !== 'undefined' && createPortal(
+        <div className="fixed inset-0 z-[105] flex overflow-hidden" role="dialog" aria-modal="true" aria-label="Navigation Menu">
           <div className="fixed inset-0 bg-black/80 backdrop-blur-sm" onClick={() => setIsMobileMenuOpen(false)} />
-          <div className="relative w-4/5 max-w-xs bg-[#060A14] border-r border-amber-500/30 p-5 flex flex-col justify-between shadow-2xl z-10 overflow-y-auto">
+          <div className="relative w-4/5 max-w-xs h-[100dvh] bg-[#060A14] border-r border-amber-500/30 p-5 pt-[max(1.25rem,env(safe-area-inset-top))] pb-[max(1.25rem,env(safe-area-inset-bottom))] flex flex-col justify-between shadow-2xl z-10 overflow-y-auto overscroll-contain">
             <div className="space-y-6">
               <div className="flex items-center justify-between pb-4 border-b border-slate-800">
                 <div className="flex items-center gap-2">
@@ -411,7 +426,8 @@ export default function Navbar({
               DATAGHANAnow v3.0 • Premium Marketplace
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
       <AuthModal isOpen={isAuthModalOpen} onClose={() => setIsAuthModalOpen(false)} />

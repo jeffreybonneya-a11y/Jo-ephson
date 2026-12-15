@@ -824,7 +824,7 @@ export default function CheckoutForm({
 
   return (
     <Dialog open={!!bundle} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="sm:max-w-[550px] w-[95vw] max-h-[95vh] overflow-y-auto rounded-[2rem] sm:rounded-[2.5rem] border-2 sm:border-4 border-slate-100 dark:border-slate-800 bg-background shadow-2xl p-0">
+      <DialogContent className="sm:max-w-[550px] w-full max-h-full overflow-y-auto overflow-x-hidden overscroll-contain rounded-[2rem] sm:rounded-[2.5rem] border-2 sm:border-4 border-slate-100 dark:border-slate-800 bg-background shadow-2xl p-0">
         {bundle.network === "PC Games" && isSubmitting ? (
           <div className="py-16 sm:py-24 text-center space-y-6 sm:space-y-8 px-6 bg-slate-50/50 dark:bg-slate-900/50">
             <div className="w-20 h-20 sm:w-24 sm:h-24 bg-primary/10 text-primary rounded-full flex items-center justify-center mx-auto mb-4 border-4 border-primary/20">

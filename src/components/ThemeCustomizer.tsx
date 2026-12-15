@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
   Settings, X, Palette, Moon, Sun, Monitor, 
@@ -8,6 +9,7 @@ import {
   Volume2, VolumeX, Music, Waves
 } from 'lucide-react';
 import { useTheme, ThemeSettings, ThemeMode, Radius, Density, ContentWidth } from '../hooks/useTheme';
+import { useViewportScrollLock } from '@/src/lib/modalLock';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
 import { Slider } from '@/components/ui/slider';
@@ -42,6 +44,7 @@ export default function ThemeCustomizer() {
   const [activeTab, setActiveTab] = useState('appearance');
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const { settings, updateSetting, resetSettings } = useTheme();
+  useViewportScrollLock(isOpen);
 
   // Reset scroll when panel opens or tab changes with timeouts to bypass animation layout delays
   useEffect(() => {
@@ -68,7 +71,7 @@ export default function ThemeCustomizer() {
     </div>
   );
 
-  return (
+  const customizerContent = (
     <>
       {/* Floating Trigger Button - FIXED Position for better mobile reliability */}
       <motion.button
@@ -461,4 +464,8 @@ export default function ThemeCustomizer() {
       </AnimatePresence>
     </>
   );
+
+  return typeof document !== 'undefined'
+    ? createPortal(customizerContent, document.body)
+    : customizerContent;
 }

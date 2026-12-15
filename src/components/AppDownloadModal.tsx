@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
+import { motion } from 'motion/react';
 import { 
   Download, 
   Smartphone, 
@@ -15,6 +15,7 @@ import { Button } from '@/components/ui/button';
 import { toast } from 'sonner';
 import { logAppDownload } from '@/src/lib/downloadTracking';
 import BrandWordmark from './BrandWordmark';
+import ViewportModal from './ViewportModal';
 
 interface AppDownloadModalProps {
   isOpen: boolean;
@@ -99,34 +100,23 @@ export default function AppDownloadModal({ isOpen, onClose }: AppDownloadModalPr
     }, 1200);
   };
 
-  if (!isOpen) return null;
-
   return (
-    <AnimatePresence>
-      <div className="fixed inset-0 z-[100] flex items-center justify-center p-3 sm:p-4">
-        {/* Backdrop */}
-        <motion.div 
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          onClick={onClose}
-          className="fixed inset-0 bg-slate-950/85 backdrop-blur-md"
-        />
-
-        {/* Modal Window: Designed to fit 100% within initial phone viewport without scrolling */}
-        <motion.div
-          initial={{ opacity: 0, scale: 0.95, y: 10 }}
-          animate={{ opacity: 1, scale: 1, y: 0 }}
-          exit={{ opacity: 0, scale: 0.95, y: 10 }}
-          className="relative w-full max-w-sm sm:max-w-md bg-[#0F172A] border border-amber-500/30 rounded-3xl p-5 sm:p-6 shadow-[0_20px_50px_rgba(0,0,0,0.85),0_0_30px_rgba(245,158,11,0.2)] text-white z-10 overflow-hidden"
-        >
+    <ViewportModal
+      isOpen={isOpen}
+      onClose={onClose}
+      id="app-download-modal-overlay"
+      zIndexClass="z-[115]"
+      ariaLabel="Download DataGhanaNow App"
+      cardClassName="sm:max-w-md bg-[#0F172A] border border-amber-500/30 rounded-3xl p-4 sm:p-6 shadow-[0_20px_50px_rgba(0,0,0,0.85),0_0_30px_rgba(245,158,11,0.2)] text-white"
+    >
           {/* Top Gold Accent Line */}
-          <div className="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-amber-500 via-yellow-300 to-amber-500" />
+          <div className="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-amber-500 via-yellow-300 to-amber-500 rounded-t-3xl" />
           
           {/* Close Button */}
           <button 
+            type="button"
             onClick={onClose}
-            className="absolute top-3.5 right-3.5 w-8 h-8 rounded-full bg-slate-800/80 hover:bg-slate-700 text-slate-300 hover:text-white flex items-center justify-center transition-all border border-slate-700 cursor-pointer"
+            className="absolute top-3 right-3 sm:top-3.5 sm:right-3.5 w-8 h-8 rounded-full bg-slate-800/90 hover:bg-slate-700 text-slate-300 hover:text-white flex items-center justify-center transition-all border border-slate-700 cursor-pointer z-20"
             aria-label="Close download modal"
           >
             <X className="w-4 h-4" />
@@ -297,8 +287,6 @@ export default function AppDownloadModal({ isOpen, onClose }: AppDownloadModalPr
               </div>
             </div>
           )}
-        </motion.div>
-      </div>
-    </AnimatePresence>
+    </ViewportModal>
   );
 }

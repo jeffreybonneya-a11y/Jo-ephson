@@ -1,9 +1,9 @@
 import React, { useState, useEffect } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
 import { Crown, Sparkles, X, Gift, Zap, Bell, CheckCircle2, ArrowRight } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { toast } from 'sonner';
 import { WHATSAPP_CHANNEL_URL } from '@/src/constants/links';
+import ViewportModal from './ViewportModal';
 
 // Flag to control the display of the WhatsApp Channel announcement modal
 // Temporarily disabled per user request; set to true to bring back when needed
@@ -72,50 +72,31 @@ export default function WhatsAppChannelAdModal({ forceOpen, onClose }: WhatsAppC
     handleClose();
   };
 
-  if (!isOpen) return null;
-
   return (
-    <AnimatePresence>
-      <div 
-        id="whatsapp-channel-ad-overlay"
-        className="fixed inset-0 z-[110] flex items-center justify-center p-3.5 sm:p-4 overflow-y-auto"
-      >
-        {/* Backdrop */}
-        <motion.div
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          onClick={handleClose}
-          className="fixed inset-0 bg-slate-950/85 backdrop-blur-md cursor-pointer"
-        />
-
-        {/* Modal Window: Scaled to fit within initial mobile viewport without requiring scroll */}
-        <motion.div
-          initial={{ opacity: 0, scale: 0.92, y: 16 }}
-          animate={{ opacity: 1, scale: 1, y: 0 }}
-          exit={{ opacity: 0, scale: 0.92, y: 16 }}
-          transition={{ duration: 0.25, ease: 'easeOut' }}
-          className="relative w-full max-w-sm sm:max-w-md bg-[#0F172A] border border-amber-500/30 rounded-3xl p-5 sm:p-6 shadow-[0_20px_60px_rgba(0,0,0,0.85),0_0_35px_rgba(37,211,102,0.15)] text-white z-10 overflow-hidden"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="wa-ad-title"
-        >
+    <ViewportModal
+      isOpen={isOpen}
+      onClose={handleClose}
+      id="whatsapp-channel-ad-overlay"
+      zIndexClass="z-[110]"
+      ariaLabelledBy="wa-ad-title"
+      cardClassName="sm:max-w-md bg-[#0F172A] border border-amber-500/30 rounded-3xl p-4 sm:p-6 shadow-[0_20px_60px_rgba(0,0,0,0.85),0_0_35px_rgba(37,211,102,0.15)] text-white"
+    >
           {/* Top Royal & WhatsApp Dual Gradient Accent */}
-          <div className="absolute top-0 left-0 right-0 h-1.5 bg-gradient-to-r from-amber-400 via-[#25D366] to-yellow-400" />
+          <div className="absolute top-0 left-0 right-0 h-1.5 bg-gradient-to-r from-amber-400 via-[#25D366] to-yellow-400 rounded-t-3xl" />
 
           {/* Close Button */}
           <button
             id="btn-close-wa-ad"
             onClick={handleClose}
-            className="absolute top-3.5 right-3.5 w-8 h-8 rounded-full bg-slate-800/80 hover:bg-slate-700 text-slate-400 hover:text-white flex items-center justify-center transition-all border border-slate-700 cursor-pointer"
+            className="absolute top-3 right-3 w-8 h-8 rounded-full bg-slate-800/90 hover:bg-slate-700 text-slate-300 hover:text-white flex items-center justify-center transition-all border border-slate-700 cursor-pointer z-20"
             aria-label="Close WhatsApp Channel announcement"
           >
             <X className="w-4 h-4" />
           </button>
 
           {/* Royal Pill Badge */}
-          <div className="flex items-center justify-center mb-3">
-            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-[11px] font-black tracking-wide uppercase">
+          <div className="flex items-center justify-center mb-2.5">
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-[10px] sm:text-[11px] font-black tracking-wide uppercase">
               <Sparkles className="w-3.5 h-3.5 text-amber-400" />
               <span>EXCLUSIVE CHANNEL ANNOUNCEMENT</span>
               <Crown className="w-3.5 h-3.5 text-amber-400" />
@@ -123,14 +104,14 @@ export default function WhatsAppChannelAdModal({ forceOpen, onClose }: WhatsAppC
           </div>
 
           {/* WhatsApp Channel Icon with Royal Crown */}
-          <div className="relative flex justify-center items-center my-3">
+          <div className="relative flex justify-center items-center my-2">
             <div className="relative">
               {/* WhatsApp Circular Icon Container */}
-              <div className="relative w-16 h-16 rounded-2xl bg-gradient-to-br from-[#25D366] to-[#1EBE5D] flex items-center justify-center shadow-[0_8px_25px_rgba(37,211,102,0.45)] border-2 border-white/30">
+              <div className="relative w-14 h-14 sm:w-16 sm:h-16 rounded-2xl bg-gradient-to-br from-[#25D366] to-[#1EBE5D] flex items-center justify-center shadow-[0_8px_25px_rgba(37,211,102,0.45)] border-2 border-white/30">
                 {/* Official WhatsApp Logo SVG */}
                 <svg
                   viewBox="0 0 24 24"
-                  className="w-9 h-9 fill-white drop-shadow-[0_2px_4px_rgba(0,0,0,0.25)]"
+                  className="w-8 h-8 sm:w-9 sm:h-9 fill-white drop-shadow-[0_2px_4px_rgba(0,0,0,0.25)]"
                   aria-hidden="true"
                 >
                   <path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 01-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 01-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 012.893 6.994c-.003 5.45-4.437 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0012.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.882 11.882 0 005.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 00-3.48-8.413Z" />
@@ -145,20 +126,20 @@ export default function WhatsAppChannelAdModal({ forceOpen, onClose }: WhatsAppC
           </div>
 
           {/* Heading and Main Catchphrase */}
-          <div className="text-center space-y-1.5 mb-3.5">
+          <div className="text-center space-y-1 mb-3">
             <h2 
               id="wa-ad-title"
-              className="text-xl sm:text-2xl font-black bg-gradient-to-r from-amber-300 via-yellow-200 to-amber-400 bg-clip-text text-transparent tracking-tight leading-tight"
+              className="text-lg sm:text-2xl font-black bg-gradient-to-r from-amber-300 via-yellow-200 to-amber-400 bg-clip-text text-transparent tracking-tight leading-tight"
             >
               Join the DataGhanaNow WhatsApp Channel
             </h2>
-            <p className="text-xs sm:text-sm text-slate-300 font-medium leading-relaxed max-w-xs mx-auto">
+            <p className="text-xs sm:text-sm text-slate-300 font-medium leading-snug max-w-xs mx-auto">
               Get instant updates on <strong className="text-amber-300">discounts on prices</strong> and claim <strong className="text-emerald-300">more rewards at stake</strong>!
             </p>
           </div>
 
           {/* Feature Perks Box */}
-          <div className="bg-[#111C38] border border-amber-500/20 rounded-2xl p-3 sm:p-3.5 space-y-2 mb-4 text-left">
+          <div className="bg-[#111C38] border border-amber-500/20 rounded-2xl p-3 space-y-2 mb-3.5 text-left">
             <div className="flex items-start gap-2.5">
               <div className="w-6 h-6 rounded-lg bg-amber-500/15 border border-amber-500/30 flex items-center justify-center shrink-0 mt-0.5">
                 <Zap className="w-3.5 h-3.5 text-amber-400" />
@@ -193,7 +174,7 @@ export default function WhatsAppChannelAdModal({ forceOpen, onClose }: WhatsAppC
               id="btn-join-whatsapp-channel-ad"
               onClick={handleJoinChannel}
               size="lg"
-              className="w-full h-13 sm:h-14 rounded-2xl font-black text-sm sm:text-base bg-gradient-to-r from-emerald-500 via-[#25D366] to-emerald-600 hover:brightness-110 active:scale-[0.98] text-slate-950 shadow-[0_6px_25px_rgba(37,211,102,0.4)] transition-all flex items-center justify-center gap-2 border border-emerald-300/40 cursor-pointer"
+              className="w-full min-h-[48px] h-12 sm:h-13 rounded-2xl font-black text-sm sm:text-base bg-gradient-to-r from-emerald-500 via-[#25D366] to-emerald-600 hover:brightness-110 active:scale-[0.98] text-slate-950 shadow-[0_6px_25px_rgba(37,211,102,0.4)] transition-all flex items-center justify-center gap-2 border border-emerald-300/40 cursor-pointer"
             >
               <span>Join WhatsApp Channel</span>
               <ArrowRight className="w-4 h-4 stroke-[3px]" />
@@ -207,8 +188,6 @@ export default function WhatsAppChannelAdModal({ forceOpen, onClose }: WhatsAppC
               Maybe Later • Continue to DataGhanaNow
             </button>
           </div>
-        </motion.div>
-      </div>
-    </AnimatePresence>
+    </ViewportModal>
   );
 }

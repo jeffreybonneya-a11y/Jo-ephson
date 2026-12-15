@@ -1,9 +1,10 @@
 import React, { useState, useEffect } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
+import { motion } from 'motion/react';
 import { X, Copy, Check } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { toast } from 'sonner';
 import BrandWordmark from './BrandWordmark';
+import ViewportModal from './ViewportModal';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { db, auth } from '../lib/firebase';
 import { getApiUrl, getRequiredAuthHeaders } from '../lib/api';
@@ -300,94 +301,75 @@ export default function ReferralPromoModal({
     });
   };
 
-  if (!isOpen) return null;
-
   return (
-    <AnimatePresence>
-      <div
-        id="referral-promo-modal-overlay"
-        className="fixed inset-0 z-[120] flex items-center justify-center p-3 sm:p-4 overflow-y-auto"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="referral-promo-title"
-      >
-        {/* Backdrop */}
-        <motion.div
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          onClick={handleCloseX}
-          className="fixed inset-0 bg-slate-950/85 backdrop-blur-md cursor-pointer"
-        />
-
-        {/* Modal Window in DATAGHANAnow Royal Navy & Brushed Gold Design */}
-        <motion.div
-          initial={{ opacity: 0, scale: 0.95, y: 12 }}
-          animate={{ opacity: 1, scale: 1, y: 0 }}
-          exit={{ opacity: 0, scale: 0.95, y: 12 }}
-          transition={{ duration: 0.22, ease: 'easeOut' }}
-          className="relative w-full max-w-md bg-[#0B132B] border border-amber-500/30 rounded-2xl p-6 sm:p-7 shadow-2xl text-white z-10 overflow-hidden"
-        >
+    <ViewportModal
+      isOpen={isOpen}
+      onClose={handleCloseX}
+      id="referral-promo-modal-overlay"
+      zIndexClass="z-[120]"
+      ariaLabelledBy="referral-promo-title"
+      cardClassName="sm:max-w-md bg-[#0B132B] border border-amber-500/30 rounded-2xl p-4 sm:p-6 shadow-2xl text-white"
+    >
           {/* Top Subtle Brushed Gold Accent */}
-          <div className="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-amber-500/70 via-amber-400 to-amber-500/70" />
+          <div className="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-amber-500/70 via-amber-400 to-amber-500/70 rounded-t-2xl" />
 
           {/* Close "X" Button in top-right */}
           <button
             id="btn-close-referral-promo-x"
             type="button"
             onClick={handleCloseX}
-            className="absolute top-4 right-4 w-8 h-8 rounded-full bg-slate-800/80 hover:bg-slate-700 text-slate-400 hover:text-white flex items-center justify-center transition-colors border border-slate-700/60 cursor-pointer"
+            className="absolute top-3 right-3 sm:top-4 sm:right-4 w-8 h-8 rounded-full bg-slate-800/90 hover:bg-slate-700 text-slate-300 hover:text-white flex items-center justify-center transition-colors border border-slate-700/60 cursor-pointer z-20"
             aria-label="Close referral promotion"
           >
             <X className="w-4 h-4" />
           </button>
 
           {/* Official Referral Program Label & Logo */}
-          <div className="flex justify-center mb-3">
-            <BrandWordmark size="md" />
+          <div className="flex justify-center mb-1.5 sm:mb-2.5">
+            <BrandWordmark size="sm" />
           </div>
-          <div className="text-center mb-2.5">
-            <span className="text-[11px] font-semibold tracking-wider uppercase text-amber-400/90">
+          <div className="text-center mb-1.5 sm:mb-2">
+            <span className="text-[10px] sm:text-[11px] font-semibold tracking-wider uppercase text-amber-400/90">
               OFFICIAL REFERRAL PROGRAM
             </span>
           </div>
 
           {/* Main Title & Catchphrase */}
-          <div className="text-center space-y-1.5 mb-5">
+          <div className="text-center space-y-1 mb-3 sm:mb-4">
             <h2
               id="referral-promo-title"
-              className="text-2xl sm:text-3xl font-bold text-white tracking-tight leading-tight"
+              className="text-xl sm:text-2xl font-bold text-white tracking-tight leading-tight"
             >
               SHARE & WIN FREE DATA
             </h2>
-            <p className="text-sm font-medium text-slate-200 leading-snug max-w-sm mx-auto">
+            <p className="text-xs sm:text-sm font-medium text-slate-200 leading-snug max-w-sm mx-auto">
               Invite your friends to buy data from DATAGHANAnow and earn <span className="text-amber-400 font-bold uppercase">FREE DATA</span>.
             </p>
-            <p className="text-xs text-slate-400 leading-relaxed max-w-xs mx-auto">
-              The more friends you successfully bring to DATAGHANAnow, the more free data you can earn.
+            <p className="text-[11px] sm:text-xs text-slate-400 leading-snug max-w-xs mx-auto">
+              The more friends you bring to DATAGHANAnow, the more free data you earn.
             </p>
           </div>
 
           {/* Official Website & Explanation Card */}
-          <div className="bg-[#101C3D] border border-slate-800/90 rounded-2xl p-4 mb-5 space-y-3 text-left">
-            <div className="flex items-center justify-between text-xs pb-2 border-b border-white/5">
+          <div className="bg-[#101C3D] border border-slate-800/90 rounded-2xl p-3 sm:p-4 mb-3.5 sm:mb-4 space-y-2 sm:space-y-2.5 text-left">
+            <div className="flex items-center justify-between text-xs pb-1.5 border-b border-white/5">
               <span className="text-slate-400 font-medium text-[11px]">Official Website:</span>
               <span className="font-mono font-medium text-amber-300 text-xs">
                 {OFFICIAL_BASE_DOMAIN}
               </span>
             </div>
 
-            <p className="text-xs text-slate-300 leading-relaxed font-normal">
-              Copy your unique referral link below and share it with your friends. Whenever they purchase data on DATAGHANAnow through your link, you automatically earn bonus data rewards.
+            <p className="text-[11px] sm:text-xs text-slate-300 leading-snug font-normal">
+              Copy your referral link below and share it with friends to automatically earn bonus data rewards.
             </p>
 
             {/* Display Personal Referral Link & Code */}
-            <div className="space-y-1.5 pt-1">
+            <div className="space-y-1">
               <div className="flex items-center justify-between text-[11px]">
                 <span className="font-semibold text-slate-300">Your Personal Referral Link:</span>
                 <span className="text-slate-400 font-medium">Code: <strong className="text-white font-semibold">{referralCode}</strong></span>
               </div>
-              <div className="flex items-center bg-[#070D1F] border border-slate-700/70 rounded-xl px-3 py-2.5 text-slate-200 text-xs font-mono break-all select-all">
+              <div className="flex items-center bg-[#070D1F] border border-slate-700/70 rounded-xl px-2.5 py-2 text-slate-200 text-[11px] sm:text-xs font-mono break-all select-all">
                 <span className="text-amber-400/90 font-medium mr-1">https://{OFFICIAL_BASE_DOMAIN}/?ref=</span>
                 <span className="text-white font-semibold">{referralCode}</span>
               </div>
@@ -398,7 +380,7 @@ export default function ReferralPromoModal({
               <motion.div
                 initial={{ opacity: 0, y: -4 }}
                 animate={{ opacity: 1, y: 0 }}
-                className="text-center text-xs font-medium text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 py-2 px-3 rounded-lg flex items-center justify-center gap-2"
+                className="text-center text-xs font-medium text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 py-1.5 px-3 rounded-lg flex items-center justify-center gap-2"
               >
                 <Check className="w-3.5 h-3.5 stroke-[2.5]" />
                 <span>Link copied successfully. Now share it with your friends!</span>
@@ -407,14 +389,14 @@ export default function ReferralPromoModal({
           </div>
 
           {/* Prominent Action Buttons */}
-          <div className="space-y-3">
+          <div className="space-y-2 sm:space-y-2.5">
             {/* 1. Copy Link Button */}
             <Button
               id="btn-copy-referral-link"
               type="button"
               onClick={handleCopyLink}
               size="lg"
-              className={`w-full h-11 sm:h-12 rounded-xl font-bold text-sm transition-all flex items-center justify-center gap-2 border cursor-pointer ${
+              className={`w-full min-h-[44px] h-11 rounded-xl font-bold text-sm transition-all flex items-center justify-center gap-2 border cursor-pointer ${
                 copied
                   ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-500'
                   : 'bg-amber-400 hover:bg-amber-300 text-slate-950 border-amber-400 shadow-sm'
@@ -433,14 +415,13 @@ export default function ReferralPromoModal({
               )}
             </Button>
 
-            {/* 2. WhatsApp Share Button with Copy-Before-Share Enforcement */}
             {/* 2. WhatsApp Share Button - Enabled by default */}
             <Button
               id="btn-share-referral-whatsapp"
               type="button"
               onClick={handleWhatsAppShare}
               size="lg"
-              className="w-full h-11 sm:h-12 rounded-xl font-bold text-sm transition-all flex items-center justify-center gap-2 border bg-[#25D366] hover:bg-[#20ba5a] text-slate-950 border-[#25D366] shadow-sm cursor-pointer"
+              className="w-full min-h-[44px] h-11 rounded-xl font-bold text-sm transition-all flex items-center justify-center gap-2 border bg-[#25D366] hover:bg-[#20ba5a] text-slate-950 border-[#25D366] shadow-sm cursor-pointer"
             >
               <span>Share on WhatsApp</span>
             </Button>
@@ -455,8 +436,6 @@ export default function ReferralPromoModal({
               OK, I WILL DO THAT LATER
             </button>
           </div>
-        </motion.div>
-      </div>
-    </AnimatePresence>
+    </ViewportModal>
   );
 }

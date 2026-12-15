@@ -288,7 +288,7 @@ export default function EFootballOrderModal({
   return (
     <>
       <Dialog open={isOpen} onOpenChange={(open) => !open && !isSubmitting && onClose()}>
-        <DialogContent className="max-w-lg max-h-[95vh] overflow-y-auto bg-gradient-to-b from-[#091533] via-[#0B1A3D] to-[#060E24] text-white border-2 border-blue-500/30 rounded-3xl p-6 sm:p-7 shadow-2xl">
+        <DialogContent className="sm:max-w-lg max-h-full overflow-y-auto overflow-x-hidden overscroll-contain bg-gradient-to-b from-[#091533] via-[#0B1A3D] to-[#060E24] text-white border-2 border-blue-500/30 rounded-3xl p-6 sm:p-7 shadow-2xl">
           <DialogHeader className="space-y-1.5 text-left border-b border-blue-500/20 pb-4">
             <div className="flex items-center justify-between">
               <Badge className="bg-yellow-400 text-slate-950 font-black text-[10px] px-2.5 py-0.5 uppercase tracking-wider rounded-md">

@@ -1,10 +1,12 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
+import { createPortal } from 'react-dom';
+import { motion } from 'motion/react';
 import { Gift, Sparkles, X, Trophy, RefreshCw, CheckCircle2, Loader2, Crown, Zap, Clock } from 'lucide-react';
 import { toast } from 'sonner';
 import { auth } from '../lib/firebase';
 import { openPaystackPopup } from '../lib/paystack';
 import { getApiUrl, getOptionalAuthHeaders } from '../lib/api';
+import ViewportModal from './ViewportModal';
 
 const getTodayKey = () => {
   const d = new Date();
@@ -258,15 +260,13 @@ export default function FreeDataFloatingWidget(_props: FreeDataFloatingWidgetPro
     }, 300);
   };
 
-  return (
-    <>
-      {/* 1. Floating Draggable Widget */}
+  const floatingPill = (
       <motion.div
         drag
         dragElastic={0.1}
         dragMomentum={false}
         initial={{ right: 24, bottom: 24 }}
-        className="fixed z-[9999] touch-none select-none cursor-move"
+        className="fixed z-[90] touch-none select-none cursor-move"
         style={{ touchAction: 'none' }}
       >
         <div
@@ -288,19 +288,24 @@ export default function FreeDataFloatingWidget(_props: FreeDataFloatingWidgetPro
           </div>
         </div>
       </motion.div>
+  );
+
+  return (
+    <>
+      {typeof document !== 'undefined' ? createPortal(floatingPill, document.body) : floatingPill}
 
       {/* 2. Modal Popup */}
-      <AnimatePresence>
-        {isOpen && (
-          <div className="fixed inset-0 z-[10000] flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm animate-in fade-in">
-            <motion.div
-              initial={{ scale: 0.9, opacity: 0 }}
-              animate={{ scale: 1, opacity: 1 }}
-              exit={{ scale: 0.9, opacity: 0 }}
-              className="relative w-full max-w-md overflow-hidden rounded-3xl border-2 border-amber-400/40 bg-[#0B132B] text-white shadow-2xl"
-            >
+      <ViewportModal
+        isOpen={isOpen}
+        onClose={resetModal}
+        id="free-data-floating-modal-overlay"
+        zIndexClass="z-[150]"
+        overlayClassName="bg-slate-950/70 backdrop-blur-sm"
+        ariaLabel="Get Free Data"
+        cardClassName="sm:max-w-md flex flex-col rounded-3xl border-2 border-amber-400/40 bg-[#0B132B] text-white shadow-2xl"
+      >
               {/* Header bar */}
-              <div className="flex items-center justify-between p-5 border-b border-amber-400/20 bg-[#070D1E]">
+              <div className="flex items-center justify-between p-4 sm:p-5 border-b border-amber-400/20 bg-[#070D1E] shrink-0">
                 <div className="flex items-center gap-2.5">
                   <div className="p-2 rounded-xl bg-amber-400/20 text-amber-300">
                     <Gift className="w-5 h-5" />
@@ -315,15 +320,17 @@ export default function FreeDataFloatingWidget(_props: FreeDataFloatingWidgetPro
                   </div>
                 </div>
                 <button
+                  type="button"
                   onClick={resetModal}
-                  className="p-1.5 rounded-xl hover:bg-white/10 text-slate-400 hover:text-white transition-all"
+                  aria-label="Close Get Free Data modal"
+                  className="w-8 h-8 rounded-xl hover:bg-white/10 text-slate-300 hover:text-white flex items-center justify-center transition-all cursor-pointer"
                 >
                   <X className="w-5 h-5" />
                 </button>
               </div>
 
               {/* Modal Body */}
-              <div className="p-6">
+              <div className="p-4 sm:p-6 overflow-y-auto overscroll-contain flex-1">
                 {/* STEP 1: PAYMENT GATE */}
                 {step === 'payment' && (
                   <div className="flex flex-col items-center text-center space-y-5">
@@ -599,10 +606,7 @@ export default function FreeDataFloatingWidget(_props: FreeDataFloatingWidgetPro
                   </div>
                 )}
               </div>
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
+      </ViewportModal>
     </>
   );
 }
