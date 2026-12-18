@@ -6,6 +6,7 @@ import { Bundle, Network, UserProfile } from "@/src/types";
 import { auth, db } from "@/src/lib/firebase";
 import { getApiUrl, getOptionalAuthHeaders } from "@/src/lib/api";
 import { openPaystackPopup } from "@/src/lib/paystack";
+import { notifyPostPurchasePaymentVerified } from "@/src/lib/postPurchaseWhatsApp";
 import { useServiceStatus } from "@/src/hooks/useServiceStatus";
 import { getServiceIdForProduct } from "@/src/lib/serviceStatus";
 import {
@@ -48,8 +49,14 @@ import {
   Wallet,
   AlertTriangle,
   Zap,
+  RefreshCw,
+  XCircle,
+  Clock,
+  KeyRound,
 } from "lucide-react";
 import { toast } from "sonner";
+
+const ACTIVE_MOOLRE_SESSION_KEY = "dgn_active_moolre_payment";
 
 const MOMO_NUMBER = "0535884851";
 
@@ -122,9 +129,25 @@ export default function CheckoutForm({
 
   // MoMo & Payment Method Selection Step States
   const [checkoutStep, setCheckoutStep] = useState<
-    "form" | "select_method" | "momo_pay" | "momo_sent"
+    | "form"
+    | "select_method"
+    | "momo_pay"
+    | "momo_sent"
+    | "moolre_otp"
+    | "moolre_pending"
+    | "moolre_timeout"
+    | "moolre_failed"
   >("form");
-  const [selectedPaymentMethod, setSelectedPaymentMethod] = useState<'paystack'>('paystack');
+  const [selectedPaymentMethod, setSelectedPaymentMethod] = useState<'paystack' | 'moolre'>('paystack');
+  const [moolreChannel, setMoolreChannel] = useState<'MTN' | 'TELECEL' | 'AT'>('MTN');
+  const [moolrePayerPhone, setMoolrePayerPhone] = useState<string>("");
+  const [moolrePayerEdited, setMoolrePayerEdited] = useState<boolean>(false);
+  const [moolreExternalRef, setMoolreExternalRef] = useState<string>("");
+  const [moolreOtpCode, setMoolreOtpCode] = useState<string>("");
+  const [moolreStatusMessage, setMoolreStatusMessage] = useState<string>("");
+  const [moolreError, setMoolreError] = useState<string>("");
+  const [moolrePollSecondsLeft, setMoolrePollSecondsLeft] = useState<number>(180);
+  const [moolreCheckingStatus, setMoolreCheckingStatus] = useState<boolean>(false);
   const [savedFormData, setSavedFormData] = useState<z.infer<
     typeof formSchema
   > | null>(null);
@@ -257,6 +280,7 @@ export default function CheckoutForm({
   });
 
   const watchNetwork = watch("recipientNetwork");
+  const watchRecipientPhone = watch("recipientPhone");
   const { isOutOfStock, getServiceName } = useServiceStatus();
   const activeServiceId = bundle
     ? getServiceIdForProduct({
@@ -375,6 +399,56 @@ export default function CheckoutForm({
     }
   }, [profile, bundle, setValue]);
 
+  // Keep Moolre MoMo network & payer phone defaults synced until user customizes them
+  useEffect(() => {
+    if (!bundle) return;
+    if (bundle.network === "Telecel") {
+      setMoolreChannel("TELECEL");
+    } else if (bundle.network === "AirtelTigo") {
+      setMoolreChannel("AT");
+    } else {
+      setMoolreChannel("MTN");
+    }
+  }, [bundle]);
+
+  useEffect(() => {
+    if (!moolrePayerEdited && watchRecipientPhone) {
+      setMoolrePayerPhone(watchRecipientPhone);
+    }
+  }, [watchRecipientPhone, moolrePayerEdited]);
+
+  // Recover an active Moolre payment session after accidental browser refresh (15-min TTL)
+  useEffect(() => {
+    if (!bundle) return;
+    try {
+      const raw = sessionStorage.getItem(ACTIVE_MOOLRE_SESSION_KEY);
+      if (!raw) return;
+      const saved = JSON.parse(raw);
+      if (
+        saved?.bundleId === bundle.id &&
+        saved?.orderId &&
+        saved?.externalref &&
+        Date.now() - Number(saved.savedAt || 0) < 15 * 60 * 1000
+      ) {
+        setOrderId(saved.orderId);
+        setOrderAccessToken(saved.orderAccessToken || "");
+        setMoolreExternalRef(saved.externalref);
+        if (saved.channel === "MTN" || saved.channel === "TELECEL" || saved.channel === "AT") {
+          setMoolreChannel(saved.channel);
+        }
+        if (saved.payerPhone) {
+          setMoolrePayerPhone(saved.payerPhone);
+          setMoolrePayerEdited(true);
+        }
+        setSelectedPaymentMethod("moolre");
+        setMoolreStatusMessage("Resumed your pending Mobile Money payment verification.");
+        setCheckoutStep(saved.requiresOtp ? "moolre_otp" : "moolre_pending");
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+  }, [bundle]);
+
   useEffect(() => {
     if (
       bundle?.network === "PC Games" &&
@@ -458,7 +532,9 @@ export default function CheckoutForm({
       return;
     }
     setSavedFormData(data);
-    if (selectedPaymentMethod === "paystack") {
+    if (selectedPaymentMethod === "moolre") {
+      processMoolrePayment(data);
+    } else if (selectedPaymentMethod === "paystack") {
       processPaystackPayment(data);
     } else {
       processMoMoDirectPayment(data);
@@ -751,13 +827,372 @@ export default function CheckoutForm({
     }
   };
 
+  const clearActiveMoolreSession = () => {
+    try {
+      sessionStorage.removeItem(ACTIVE_MOOLRE_SESSION_KEY);
+    } catch {}
+  };
+
+  const saveActiveMoolreSession = (params: {
+    bundleId: string;
+    orderId: string;
+    orderAccessToken: string;
+    externalref: string;
+    channel: "MTN" | "TELECEL" | "AT";
+    payerPhone: string;
+    requiresOtp?: boolean;
+  }) => {
+    try {
+      sessionStorage.setItem(
+        ACTIVE_MOOLRE_SESSION_KEY,
+        JSON.stringify({ ...params, savedAt: Date.now() })
+      );
+    } catch {}
+  };
+
+  const initiateMoolreAttemptOnOrder = async (params: {
+    targetOrderId: string;
+    token: string;
+    channel: "MTN" | "TELECEL" | "AT";
+    payerPhone: string;
+    bundleId: string;
+    retryAfterTimeout?: boolean;
+  }) => {
+    setMoolreError("");
+    setMoolreOtpCode("");
+    setIsSubmitting(true);
+
+    try {
+      const authHeaders = await getOptionalAuthHeaders();
+      const initRes = await fetch(getApiUrl("/api/payments/moolre/initialize"), {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          orderId: params.targetOrderId,
+          orderAccessToken: params.token,
+          channel: params.channel,
+          payerPhone: params.payerPhone,
+          ...(params.retryAfterTimeout ? { retryAfterTimeout: true } : {}),
+        }),
+      });
+
+      const initData = await initRes.json().catch(() => ({}));
+      if (!initRes.ok || !initData.success) {
+        if (initData.externalref) setMoolreExternalRef(initData.externalref);
+        setMoolreError(initData.error || "Could not send Mobile Money prompt. Please try again.");
+        setCheckoutStep("moolre_failed");
+        setIsSubmitting(false);
+        return;
+      }
+
+      if (initData.verified && initData.alreadyPaid) {
+        clearActiveMoolreSession();
+        if (initData.paidAfterDeclined || initData.status === "declined") {
+          toast.warning("Payment received, but this order was previously declined. Admin has been notified.");
+          setMoolreError("Payment was received on a previously declined order and flagged for admin review.");
+          setCheckoutStep("moolre_failed");
+        } else {
+          toast.success("Payment Successful ✅");
+          notifyPostPurchasePaymentVerified(initData.externalref || params.targetOrderId);
+          setOrderStatus("success");
+        }
+        setIsSubmitting(false);
+        return;
+      }
+
+      const ref = String(initData.externalref || "");
+      setMoolreExternalRef(ref);
+      setMoolreStatusMessage(initData.message || "Payment prompt sent to your phone.");
+      saveActiveMoolreSession({
+        bundleId: params.bundleId,
+        orderId: params.targetOrderId,
+        orderAccessToken: params.token,
+        externalref: ref,
+        channel: params.channel,
+        payerPhone: params.payerPhone,
+        requiresOtp: Boolean(initData.requiresOtp),
+      });
+
+      if (initData.requiresOtp) {
+        toast.info("Enter the SMS verification code sent to your Mobile Money number.");
+        setCheckoutStep("moolre_otp");
+      } else {
+        toast.success("Mobile Money prompt sent! Approve with your PIN.");
+        setMoolrePollSecondsLeft(180);
+        setCheckoutStep("moolre_pending");
+      }
+      setIsSubmitting(false);
+    } catch (err: any) {
+      setMoolreError(err?.message || "Failed to initiate Moolre payment.");
+      setCheckoutStep("moolre_failed");
+      setIsSubmitting(false);
+    }
+  };
+
+  const processMoolrePayment = async (data: z.infer<typeof formSchema>) => {
+    if (!bundle) return;
+    if (isServiceUnavailable) {
+      toast.error(`${unavailableServiceName} is temporarily Out of Stock.`);
+      return;
+    }
+
+    const cleanPayer = (moolrePayerPhone || data.recipientPhone || "").replace(/[^0-9]/g, "").trim();
+    if (!/^0[0-9]{9}$/.test(cleanPayer)) {
+      toast.error("Please enter a valid 10-digit Mobile Money number (e.g., 05XXXXXXXX).");
+      return;
+    }
+
+    setIsSubmitting(true);
+    setMoolreError("");
+
+    try {
+      const activeUser = await ensureUser();
+      const cleanRecipient = (data.recipientPhone || cleanPayer).replace(/[^0-9]/g, "").trim();
+      const guestEmail = cleanRecipient ? `${cleanRecipient}@gmail.com` : "customer@gmail.com";
+      const currentEmail =
+        profile?.email && profile.email.includes("@")
+          ? profile.email
+          : activeUser?.email || guestEmail;
+      const currentName =
+        profile?.fullName ||
+        activeUser?.displayName ||
+        (cleanRecipient ? `Customer (${cleanRecipient})` : "Customer");
+
+      const capturedRefCode =
+        typeof window !== "undefined"
+          ? localStorage.getItem("dgn_referred_by") ||
+            sessionStorage.getItem("dgn_referred_by") ||
+            profile?.referredBy ||
+            ""
+          : profile?.referredBy || "";
+      const validRefCode = capturedRefCode ? capturedRefCode.trim().toUpperCase() : "";
+      const isFastDeliveryActive = Boolean(isFastDeliveryPermitted && isFastDelivery);
+
+      const authHeaders = await getOptionalAuthHeaders();
+      const createRes = await fetch(getApiUrl("/api/orders/create"), {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          bundleId: bundle.id,
+          recipientPhone: cleanRecipient,
+          recipientNetwork: data.recipientNetwork,
+          paymentMethod: "moolre",
+          fastDelivery: isFastDeliveryActive,
+          fcUserId: data.fcUserId,
+          fcUsername: data.fcUsername,
+          referredBy: validRefCode,
+          agentId: agentContext?.id || (isAgentUser ? profile?.uid : undefined),
+          customerEmail: currentEmail,
+          customerName: currentName,
+        }),
+      });
+
+      const orderResult = await createRes.json().catch(() => ({}));
+      if (!createRes.ok || !orderResult.success || !orderResult.orderId) {
+        throw new Error(orderResult.error || "Could not create order on server. Please try again.");
+      }
+
+      const finalOrderId = orderResult.orderId;
+      const token = orderResult.orderAccessToken || "";
+
+      if (!orderResult.persistedToFirestore && orderResult.orderDocData) {
+        try {
+          await setDoc(doc(db, "orders", finalOrderId), {
+            ...orderResult.orderDocData,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          if (orderResult.agentOrderDocData) {
+            await setDoc(doc(db, "agent_orders", finalOrderId), {
+              ...orderResult.agentOrderDocData,
+              created_at: serverTimestamp(),
+            }).catch(() => {});
+          }
+        } catch (fsErr) {
+          console.warn("Notice: direct Firestore pending order write skipped:", fsErr);
+        }
+      }
+
+      setOrderId(finalOrderId);
+      setOrderAccessToken(token);
+      if (cleanRecipient) {
+        try {
+          sessionStorage.setItem("dgn_guest_track_phone", cleanRecipient);
+        } catch {}
+      }
+
+      await initiateMoolreAttemptOnOrder({
+        targetOrderId: finalOrderId,
+        token,
+        channel: moolreChannel,
+        payerPhone: cleanPayer,
+        bundleId: bundle.id,
+      });
+    } catch (err: any) {
+      console.error("Moolre Checkout Error:", err);
+      setMoolreError(err?.message || "Failed to start Moolre Mobile Money payment.");
+      toast.error(err?.message || "Failed to start Moolre payment.");
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleVerifyMoolreOtp = async () => {
+    if (!orderId || !moolreExternalRef || !bundle) return;
+    const cleanOtp = moolreOtpCode.trim();
+    if (!/^[a-zA-Z0-9]{4,10}$/.test(cleanOtp)) {
+      toast.error("Enter a valid OTP code (4-10 digits/characters).");
+      return;
+    }
+
+    setIsSubmitting(true);
+    setMoolreError("");
+
+    try {
+      const authHeaders = await getOptionalAuthHeaders();
+      const otpRes = await fetch(getApiUrl("/api/payments/moolre/verify-otp"), {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          orderId,
+          orderAccessToken,
+          externalref: moolreExternalRef,
+          otpcode: cleanOtp,
+        }),
+      });
+
+      const otpData = await otpRes.json().catch(() => ({}));
+      if (!otpRes.ok || !otpData.success) {
+        const errMsg = otpData.error || "Invalid OTP code. Please check and try again.";
+        setMoolreError(errMsg);
+        toast.error(errMsg);
+        setIsSubmitting(false);
+        return;
+      }
+
+      if (otpData.verified) {
+        clearActiveMoolreSession();
+        if (otpData.paidAfterDeclined || otpData.status === "declined") {
+          toast.warning("Payment received, but this order was already declined by admin. Support has been alerted.");
+          setMoolreError("Payment was received on a declined order. Admin has been notified for review.");
+          setCheckoutStep("moolre_failed");
+        } else {
+          toast.success("Payment Successful ✅");
+          notifyPostPurchasePaymentVerified(moolreExternalRef || orderId);
+          setOrderStatus("success");
+        }
+        setIsSubmitting(false);
+        return;
+      }
+
+      setMoolreStatusMessage(otpData.message || "OTP verified! Approve the MoMo prompt on your phone.");
+      saveActiveMoolreSession({
+        bundleId: bundle.id,
+        orderId,
+        orderAccessToken,
+        externalref: moolreExternalRef,
+        channel: moolreChannel,
+        payerPhone: moolrePayerPhone,
+        requiresOtp: false,
+      });
+      setMoolrePollSecondsLeft(180);
+      setCheckoutStep("moolre_pending");
+      toast.success("Phone verified! Approve the Mobile Money prompt on your phone.");
+      setIsSubmitting(false);
+    } catch (err: any) {
+      setMoolreError(err?.message || "Could not verify OTP.");
+      setIsSubmitting(false);
+    }
+  };
+
+  const checkMoolreStatusOnce = async (isManual = false) => {
+    if (!orderId || !moolreExternalRef) return;
+    if (isManual) setMoolreCheckingStatus(true);
+
+    try {
+      const authHeaders = await getOptionalAuthHeaders();
+      const res = await fetch(getApiUrl("/api/payments/moolre/verify"), {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          orderId,
+          orderAccessToken,
+          externalref: moolreExternalRef,
+        }),
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (data.verified) {
+        clearActiveMoolreSession();
+        if (data.paidAfterDeclined || data.status === "declined") {
+          toast.warning("Payment received, but this order was already declined by admin. Support has been alerted.");
+          setMoolreError("Payment was received on a declined order. Admin has been notified for review.");
+          setCheckoutStep("moolre_failed");
+          setMoolreCheckingStatus(false);
+          return;
+        }
+        toast.success("Payment Successful ✅");
+        notifyPostPurchasePaymentVerified(moolreExternalRef || orderId);
+        setOrderStatus("success");
+        setMoolreCheckingStatus(false);
+        return;
+      }
+
+      if (data.status === "failed" || data.status === "underpaid" || data.txstatus === 2) {
+        clearActiveMoolreSession();
+        setMoolreError(data.error || "Mobile Money payment was declined or failed.");
+        setCheckoutStep("moolre_failed");
+        setMoolreCheckingStatus(false);
+        return;
+      }
+
+      if (isManual) {
+        toast.info(data.message || "Still awaiting your Mobile Money approval on phone.");
+      }
+      setMoolreCheckingStatus(false);
+    } catch {
+      if (isManual) {
+        toast.error("Could not reach server to check status. Please try again.");
+      }
+      setMoolreCheckingStatus(false);
+    }
+  };
+
+  useEffect(() => {
+    if (checkoutStep !== "moolre_pending" || !orderId || !moolreExternalRef || orderStatus !== "idle") {
+      return;
+    }
+
+    const pollInterval = setInterval(() => {
+      checkMoolreStatusOnce(false);
+    }, 3500);
+
+    const countdownInterval = setInterval(() => {
+      setMoolrePollSecondsLeft((prev) => {
+        if (prev <= 1) {
+          setCheckoutStep("moolre_timeout");
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+
+    return () => {
+      clearInterval(pollInterval);
+      clearInterval(countdownInterval);
+    };
+  }, [checkoutStep, orderId, moolreExternalRef, orderStatus]);
+
   const handleProceedPayment = async () => {
     if (!savedFormData) return;
     if (isServiceUnavailable) {
       toast.error(`${unavailableServiceName} is temporarily Out of Stock.`);
       return;
     }
-    processPaystackPayment(savedFormData);
+    if (selectedPaymentMethod === "moolre") {
+      processMoolrePayment(savedFormData);
+    } else {
+      processPaystackPayment(savedFormData);
+    }
   };
 
   const handleSentPayment = async () => {
@@ -1197,6 +1632,254 @@ export default function CheckoutForm({
               </Button>
             </div>
           </div>
+        ) : checkoutStep === "moolre_otp" ? (
+          <div className="p-5 sm:p-10 space-y-5">
+            <div className="flex items-center gap-2">
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  clearActiveMoolreSession();
+                  setCheckoutStep("form");
+                }}
+                className="h-8 px-2 font-black text-xs text-slate-500 hover:text-foreground"
+              >
+                <ArrowLeft className="w-4 h-4 mr-1" /> BACK
+              </Button>
+            </div>
+
+            <DialogHeader className="text-center">
+              <div className="mx-auto w-14 h-14 bg-amber-400/20 text-amber-600 dark:text-amber-400 rounded-2xl flex items-center justify-center shadow-md mb-2">
+                <KeyRound className="w-7 h-7" />
+              </div>
+              <DialogTitle className="text-xl sm:text-2xl font-black tracking-tighter text-foreground dark:text-white uppercase">
+                VERIFY MOBILE MONEY OTP
+              </DialogTitle>
+              <DialogDescription className="text-slate-500 dark:text-slate-400 font-medium text-xs sm:text-sm">
+                Enter the SMS verification code sent to{" "}
+                <span className="font-mono font-black text-foreground">{moolrePayerPhone}</span> ({moolreChannel})
+              </DialogDescription>
+            </DialogHeader>
+
+            <div className="bg-slate-50 dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-800 rounded-2xl p-4 space-y-3">
+              <div className="flex items-center justify-between text-xs font-bold">
+                <span className="text-slate-500 uppercase">Amount</span>
+                <span className="font-mono font-black text-primary text-base">GH₵ {finalAmountToCharge.toFixed(2)}</span>
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="moolreOtpInput" className="text-[10px] font-black uppercase tracking-widest text-slate-500">
+                  SMS OTP Code
+                </Label>
+                <Input
+                  id="moolreOtpInput"
+                  type="text"
+                  inputMode="numeric"
+                  placeholder="Enter 6-digit OTP code"
+                  value={moolreOtpCode}
+                  onChange={(e) => setMoolreOtpCode(e.target.value)}
+                  className="h-12 text-center font-mono font-black text-lg tracking-[0.25em] rounded-xl bg-white dark:bg-slate-950 border-2"
+                />
+              </div>
+              {moolreError && (
+                <p className="text-xs font-bold text-red-500 text-center">{moolreError}</p>
+              )}
+            </div>
+
+            <Button
+              onClick={handleVerifyMoolreOtp}
+              disabled={isSubmitting || !moolreOtpCode.trim()}
+              className="w-full h-12 sm:h-14 text-sm sm:text-base font-black rounded-2xl bg-primary text-secondary shadow-xl"
+            >
+              {isSubmitting ? (
+                <div className="flex items-center gap-2">
+                  <Loader2 className="w-5 h-5 animate-spin" />
+                  <span>VERIFYING OTP...</span>
+                </div>
+              ) : (
+                "VERIFY OTP & SEND MOMO PROMPT"
+              )}
+            </Button>
+          </div>
+        ) : checkoutStep === "moolre_pending" ? (
+          <div className="p-5 sm:p-10 space-y-5 text-center">
+            <div className="mx-auto w-16 h-16 bg-amber-400/20 text-amber-500 rounded-3xl flex items-center justify-center shadow-lg">
+              <Loader2 className="w-8 h-8 animate-spin" />
+            </div>
+
+            <div className="space-y-2">
+              <h2 className="text-xl sm:text-2xl font-black tracking-tight text-foreground dark:text-white uppercase">
+                APPROVE MOMO PROMPT
+              </h2>
+              <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 font-semibold max-w-sm mx-auto leading-relaxed">
+                Check your phone (<span className="font-mono font-black text-foreground">{moolrePayerPhone}</span>) and enter your Mobile Money PIN to approve{" "}
+                <span className="font-mono font-black text-primary">GH₵ {finalAmountToCharge.toFixed(2)}</span>.
+              </p>
+            </div>
+
+            <div className="bg-slate-50 dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-800 rounded-2xl p-4 text-left space-y-2.5 text-xs">
+              <div className="flex justify-between items-center">
+                <span className="text-slate-500 font-bold uppercase text-[10px]">Network</span>
+                <span className="font-black">{moolreChannel === "AT" ? "AT Money" : moolreChannel}</span>
+              </div>
+              <div className="flex justify-between items-center">
+                <span className="text-slate-500 font-bold uppercase text-[10px]">Reference</span>
+                <span className="font-mono font-bold text-[11px] truncate max-w-[200px]">{moolreExternalRef}</span>
+              </div>
+              <div className="flex justify-between items-center">
+                <span className="text-slate-500 font-bold uppercase text-[10px]">Status</span>
+                <span className="bg-amber-100 text-amber-800 font-black px-2 py-0.5 rounded uppercase text-[10px]">
+                  Waiting ({moolrePollSecondsLeft}s)
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 pt-1 border-t border-slate-200 dark:border-slate-800">
+                Didn&apos;t see the popup? Check Approvals on{" "}
+                <span className="font-mono font-bold">
+                  {moolreChannel === "TELECEL" ? "*110#" : moolreChannel === "AT" ? "*500#" : "*170#"}
+                </span>.
+              </p>
+            </div>
+
+            <div className="space-y-2.5">
+              <Button
+                onClick={() => checkMoolreStatusOnce(true)}
+                disabled={moolreCheckingStatus}
+                className="w-full h-12 text-sm font-black rounded-xl bg-primary text-secondary shadow-lg gap-2"
+              >
+                {moolreCheckingStatus ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" /> CHECKING PAYMENT...
+                  </>
+                ) : (
+                  <>
+                    <RefreshCw className="w-4 h-4" /> I&apos;VE APPROVED — CHECK STATUS
+                  </>
+                )}
+              </Button>
+              <Button
+                variant="outline"
+                onClick={() => {
+                  clearActiveMoolreSession();
+                  setCheckoutStep("form");
+                }}
+                className="w-full h-10 text-xs font-black rounded-xl"
+              >
+                CANCEL / SWITCH TO PAYSTACK
+              </Button>
+            </div>
+          </div>
+        ) : checkoutStep === "moolre_timeout" ? (
+          <div className="p-5 sm:p-10 space-y-5 text-center">
+            <div className="mx-auto w-16 h-16 bg-amber-500/15 text-amber-600 rounded-3xl flex items-center justify-center shadow-lg">
+              <Clock className="w-8 h-8" />
+            </div>
+
+            <div className="space-y-2">
+              <h2 className="text-xl sm:text-2xl font-black tracking-tight text-foreground dark:text-white uppercase">
+                APPROVAL TIMED OUT
+              </h2>
+              <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 font-medium max-w-sm mx-auto">
+                We haven&apos;t received confirmation for <span className="font-mono font-bold">{moolrePayerPhone}</span> yet. If you just approved, tap Check Status below.
+              </p>
+            </div>
+
+            <div className="space-y-2.5">
+              <Button
+                onClick={() => checkMoolreStatusOnce(true)}
+                disabled={moolreCheckingStatus}
+                className="w-full h-12 text-sm font-black rounded-xl bg-primary text-secondary shadow-lg gap-2"
+              >
+                {moolreCheckingStatus ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" /> CHECKING...
+                  </>
+                ) : (
+                  <>
+                    <RefreshCw className="w-4 h-4" /> CHECK PAYMENT STATUS AGAIN
+                  </>
+                )}
+              </Button>
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  if (orderId && orderAccessToken && bundle) {
+                    initiateMoolreAttemptOnOrder({
+                      targetOrderId: orderId,
+                      token: orderAccessToken,
+                      channel: moolreChannel,
+                      payerPhone: moolrePayerPhone,
+                      bundleId: bundle.id,
+                      retryAfterTimeout: true,
+                    });
+                  } else {
+                    setCheckoutStep("form");
+                  }
+                }}
+                disabled={isSubmitting}
+                className="w-full h-11 text-xs font-black rounded-xl"
+              >
+                RETRY MOOLRE MOMO PROMPT
+              </Button>
+              <Button
+                variant="outline"
+                onClick={() => {
+                  clearActiveMoolreSession();
+                  setSelectedPaymentMethod("paystack");
+                  setCheckoutStep("form");
+                }}
+                className="w-full h-10 text-xs font-black rounded-xl"
+              >
+                PAY WITH PAYSTACK INSTEAD
+              </Button>
+            </div>
+          </div>
+        ) : checkoutStep === "moolre_failed" ? (
+          <div className="p-5 sm:p-10 space-y-5 text-center">
+            <div className="mx-auto w-16 h-16 bg-red-500/15 text-red-500 rounded-3xl flex items-center justify-center shadow-lg">
+              <XCircle className="w-8 h-8" />
+            </div>
+
+            <div className="space-y-2">
+              <h2 className="text-xl sm:text-2xl font-black tracking-tight text-foreground dark:text-white uppercase">
+                PAYMENT NOT COMPLETED
+              </h2>
+              <p className="text-xs sm:text-sm text-red-600 dark:text-red-400 font-semibold max-w-sm mx-auto">
+                {moolreError || "Your Mobile Money payment failed or was declined."}
+              </p>
+            </div>
+
+            <div className="space-y-2.5">
+              <Button
+                onClick={() => {
+                  if (orderId && orderAccessToken && bundle && moolrePayerPhone) {
+                    initiateMoolreAttemptOnOrder({
+                      targetOrderId: orderId,
+                      token: orderAccessToken,
+                      channel: moolreChannel,
+                      payerPhone: moolrePayerPhone,
+                      bundleId: bundle.id,
+                    });
+                  } else {
+                    setCheckoutStep("form");
+                  }
+                }}
+                disabled={isSubmitting}
+                className="w-full h-12 text-sm font-black rounded-xl bg-primary text-secondary shadow-lg gap-2"
+              >
+                <RefreshCw className="w-4 h-4" /> RETRY MOOLRE PAYMENT
+              </Button>
+              <Button
+                variant="outline"
+                onClick={() => {
+                  clearActiveMoolreSession();
+                  setSelectedPaymentMethod("paystack");
+                  setCheckoutStep("form");
+                }}
+                className="w-full h-11 text-xs font-black rounded-xl"
+              >
+                SWITCH TO PAYSTACK
+              </Button>
+            </div>
+          </div>
         ) : orderStatus === "idle" ? (
           <div className="p-4 sm:p-10 space-y-4 sm:space-y-8">
             <DialogHeader className="text-center">
@@ -1218,7 +1901,9 @@ export default function CheckoutForm({
                 SECURE TRANSACTION
               </h3>
               <p className="text-[10px] sm:text-xs text-slate-500 dark:text-slate-400 leading-relaxed font-bold lowercase opacity-70 relative z-10">
-                You will be redirected to paystack for payment.
+                {selectedPaymentMethod === "moolre"
+                  ? "You will approve a Mobile Money prompt directly on your phone via Moolre."
+                  : "You will be redirected to paystack for payment."}
               </p>
             </div>
 
@@ -1470,25 +2155,130 @@ export default function CheckoutForm({
                   )}
                 </div>
 
-                {/* Payment Method Selector (Fixed to Paystack) */}
-                <div className="space-y-2 pt-2">
+                {/* Payment Method Selector: Paystack & Moolre Mobile Money */}
+                <div className="space-y-2.5 pt-2">
                   <Label className="text-[8px] sm:text-[10px] font-black uppercase tracking-[0.2em] text-slate-400 dark:text-slate-500 ml-1">
                     Payment Method
                   </Label>
-                  <div
-                    className={`p-2.5 sm:p-3 rounded-xl border-2 transition-all flex items-center justify-between gap-1.5 border-amber-500 bg-amber-500/10 dark:bg-amber-500/20 shadow-sm ring-1 ring-amber-500`}
-                  >
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <CreditCard className={`w-3.5 h-3.5 shrink-0 text-amber-500`} />
-                      <div className="min-w-0">
-                        <p className="font-black text-[11px] text-foreground truncate uppercase">Paystack</p>
-                        <p className="text-[8px] text-slate-500 dark:text-slate-400 font-bold truncate">Card / MoMo</p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      data-testid="payment-method-paystack"
+                      onClick={() => setSelectedPaymentMethod("paystack")}
+                      className={`p-3 rounded-xl border-2 transition-all flex items-center justify-between gap-2 text-left cursor-pointer ${
+                        selectedPaymentMethod === "paystack"
+                          ? "border-amber-500 bg-amber-500/10 dark:bg-amber-500/20 shadow-sm ring-1 ring-amber-500"
+                          : "border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 hover:border-slate-300 dark:hover:border-slate-700"
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <CreditCard
+                          className={`w-4 h-4 shrink-0 ${
+                            selectedPaymentMethod === "paystack" ? "text-amber-500" : "text-slate-400"
+                          }`}
+                        />
+                        <div className="min-w-0">
+                          <p className="font-black text-xs text-foreground truncate uppercase">Paystack</p>
+                          <p className="text-[10px] text-slate-500 dark:text-slate-400 font-bold truncate">
+                            Card / MoMo
+                          </p>
+                        </div>
+                      </div>
+                      <span className="bg-amber-400 text-slate-950 text-[8px] font-black px-1.5 py-0.5 rounded shrink-0 uppercase tracking-wider">
+                        MAIN ⚡
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="payment-method-moolre"
+                      onClick={() => setSelectedPaymentMethod("moolre")}
+                      className={`p-3 rounded-xl border-2 transition-all flex items-center justify-between gap-2 text-left cursor-pointer ${
+                        selectedPaymentMethod === "moolre"
+                          ? "border-emerald-500 bg-emerald-500/10 dark:bg-emerald-500/20 shadow-sm ring-1 ring-emerald-500"
+                          : "border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 hover:border-slate-300 dark:hover:border-slate-700"
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Smartphone
+                          className={`w-4 h-4 shrink-0 ${
+                            selectedPaymentMethod === "moolre" ? "text-emerald-500" : "text-slate-400"
+                          }`}
+                        />
+                        <div className="min-w-0">
+                          <p className="font-black text-xs text-foreground truncate uppercase">Moolre MoMo</p>
+                          <p className="text-[10px] text-slate-500 dark:text-slate-400 font-bold truncate">
+                            Direct Prompt
+                          </p>
+                        </div>
+                      </div>
+                      <span className="bg-emerald-500 text-white text-[8px] font-black px-1.5 py-0.5 rounded shrink-0 uppercase tracking-wider">
+                        MOMO
+                      </span>
+                    </button>
+                  </div>
+
+                  {selectedPaymentMethod === "moolre" && (
+                    <div className="p-3.5 rounded-2xl border-2 border-emerald-500/30 bg-emerald-500/5 space-y-3 mt-1">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[10px] font-black uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+                          Mobile Money Wallet Details
+                        </span>
+                        <span className="font-mono font-black text-xs text-foreground">
+                          GHS {finalAmountToCharge.toFixed(2)}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-2">
+                        {(
+                          [
+                            { id: "MTN", label: "MTN" },
+                            { id: "TELECEL", label: "Telecel" },
+                            { id: "AT", label: "AT Money" },
+                          ] as const
+                        ).map((net) => (
+                          <button
+                            key={net.id}
+                            type="button"
+                            onClick={() => setMoolreChannel(net.id)}
+                            className={`h-9 rounded-lg border-2 text-xs font-black uppercase transition-all cursor-pointer ${
+                              moolreChannel === net.id
+                                ? "border-emerald-500 bg-emerald-500 text-white shadow-sm"
+                                : "border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-foreground hover:border-emerald-500/40"
+                            }`}
+                          >
+                            {net.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="space-y-1">
+                        <Label
+                          htmlFor="moolrePayerPhone"
+                          className="text-[9px] font-black uppercase tracking-wider text-slate-500 ml-0.5"
+                        >
+                          MoMo Number to Debit
+                        </Label>
+                        <div className="relative">
+                          <Smartphone className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-emerald-500" />
+                          <Input
+                            id="moolrePayerPhone"
+                            type="tel"
+                            placeholder="05XXXXXXXX"
+                            value={moolrePayerPhone}
+                            onChange={(e) => {
+                              setMoolrePayerEdited(true);
+                              setMoolrePayerPhone(e.target.value);
+                            }}
+                            className="h-11 pl-10 rounded-xl bg-white dark:bg-slate-950 border-2 border-slate-200 dark:border-slate-800 font-black tracking-wider text-sm"
+                          />
+                        </div>
+                        <p className="text-[10px] text-slate-500 dark:text-slate-400 font-medium">
+                          You will receive a Mobile Money approval prompt for GH₵ {finalAmountToCharge.toFixed(2)}.
+                        </p>
                       </div>
                     </div>
-                    <span className="bg-amber-400 text-slate-950 text-[7px] font-black px-1 py-0.5 rounded shrink-0 uppercase tracking-wider">
-                      MAIN ⚡
-                    </span>
-                  </div>
+                  )}
                 </div>
               </div>
 

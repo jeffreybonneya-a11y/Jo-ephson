@@ -259,7 +259,7 @@ export default function App() {
                                         status: nextStatus,
                                         paymentStatus: 'success',
                                         paymentMethod: vp.paymentMethod || existingData?.paymentMethod || 'Paystack',
-                                        payment_provider: 'paystack',
+                                        payment_provider: vp.payment_provider || existingData?.payment_provider || 'paystack',
                                         paymentReference: vp.paymentReference || reference,
                                         ...(vp.amountPaid != null ? { amountPaid: Number(vp.amountPaid) } : {}),
                                         ...(vp.paymentTimestamp ? { paymentTimestamp: vp.paymentTimestamp } : {}),
