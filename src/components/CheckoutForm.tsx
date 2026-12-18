@@ -57,6 +57,9 @@ import {
 import { toast } from "sonner";
 
 const ACTIVE_MOOLRE_SESSION_KEY = "dgn_active_moolre_payment";
+// Temporary production shutdown: keep Paystack as the only customer-facing payment method.
+// Re-enable only after production/staging Firebase isolation correction and full verification.
+const MOOLRE_CUSTOMER_CHECKOUT_ENABLED = false;
 
 const MOMO_NUMBER = "0535884851";
 
@@ -419,6 +422,15 @@ export default function CheckoutForm({
 
   // Recover an active Moolre payment session after accidental browser refresh (15-min TTL)
   useEffect(() => {
+    if (!MOOLRE_CUSTOMER_CHECKOUT_ENABLED) {
+      try {
+        sessionStorage.removeItem(ACTIVE_MOOLRE_SESSION_KEY);
+      } catch {
+        // Ignore storage cleanup errors
+      }
+      setSelectedPaymentMethod("paystack");
+      return;
+    }
     if (!bundle) return;
     try {
       const raw = sessionStorage.getItem(ACTIVE_MOOLRE_SESSION_KEY);
@@ -532,9 +544,9 @@ export default function CheckoutForm({
       return;
     }
     setSavedFormData(data);
-    if (selectedPaymentMethod === "moolre") {
+    if (MOOLRE_CUSTOMER_CHECKOUT_ENABLED && selectedPaymentMethod === "moolre") {
       processMoolrePayment(data);
-    } else if (selectedPaymentMethod === "paystack") {
+    } else if (selectedPaymentMethod === "paystack" || !MOOLRE_CUSTOMER_CHECKOUT_ENABLED) {
       processPaystackPayment(data);
     } else {
       processMoMoDirectPayment(data);
@@ -1158,7 +1170,13 @@ export default function CheckoutForm({
   };
 
   useEffect(() => {
-    if (checkoutStep !== "moolre_pending" || !orderId || !moolreExternalRef || orderStatus !== "idle") {
+    if (
+      !MOOLRE_CUSTOMER_CHECKOUT_ENABLED ||
+      checkoutStep !== "moolre_pending" ||
+      !orderId ||
+      !moolreExternalRef ||
+      orderStatus !== "idle"
+    ) {
       return;
     }
 
@@ -1188,7 +1206,7 @@ export default function CheckoutForm({
       toast.error(`${unavailableServiceName} is temporarily Out of Stock.`);
       return;
     }
-    if (selectedPaymentMethod === "moolre") {
+    if (MOOLRE_CUSTOMER_CHECKOUT_ENABLED && selectedPaymentMethod === "moolre") {
       processMoolrePayment(savedFormData);
     } else {
       processPaystackPayment(savedFormData);
@@ -1632,7 +1650,7 @@ export default function CheckoutForm({
               </Button>
             </div>
           </div>
-        ) : checkoutStep === "moolre_otp" ? (
+        ) : MOOLRE_CUSTOMER_CHECKOUT_ENABLED && checkoutStep === "moolre_otp" ? (
           <div className="p-5 sm:p-10 space-y-5">
             <div className="flex items-center gap-2">
               <Button
@@ -1700,7 +1718,7 @@ export default function CheckoutForm({
               )}
             </Button>
           </div>
-        ) : checkoutStep === "moolre_pending" ? (
+        ) : MOOLRE_CUSTOMER_CHECKOUT_ENABLED && checkoutStep === "moolre_pending" ? (
           <div className="p-5 sm:p-10 space-y-5 text-center">
             <div className="mx-auto w-16 h-16 bg-amber-400/20 text-amber-500 rounded-3xl flex items-center justify-center shadow-lg">
               <Loader2 className="w-8 h-8 animate-spin" />
@@ -1767,7 +1785,7 @@ export default function CheckoutForm({
               </Button>
             </div>
           </div>
-        ) : checkoutStep === "moolre_timeout" ? (
+        ) : MOOLRE_CUSTOMER_CHECKOUT_ENABLED && checkoutStep === "moolre_timeout" ? (
           <div className="p-5 sm:p-10 space-y-5 text-center">
             <div className="mx-auto w-16 h-16 bg-amber-500/15 text-amber-600 rounded-3xl flex items-center justify-center shadow-lg">
               <Clock className="w-8 h-8" />
@@ -1832,7 +1850,7 @@ export default function CheckoutForm({
               </Button>
             </div>
           </div>
-        ) : checkoutStep === "moolre_failed" ? (
+        ) : MOOLRE_CUSTOMER_CHECKOUT_ENABLED && checkoutStep === "moolre_failed" ? (
           <div className="p-5 sm:p-10 space-y-5 text-center">
             <div className="mx-auto w-16 h-16 bg-red-500/15 text-red-500 rounded-3xl flex items-center justify-center shadow-lg">
               <XCircle className="w-8 h-8" />
@@ -1901,7 +1919,7 @@ export default function CheckoutForm({
                 SECURE TRANSACTION
               </h3>
               <p className="text-[10px] sm:text-xs text-slate-500 dark:text-slate-400 leading-relaxed font-bold lowercase opacity-70 relative z-10">
-                {selectedPaymentMethod === "moolre"
+                {MOOLRE_CUSTOMER_CHECKOUT_ENABLED && selectedPaymentMethod === "moolre"
                   ? "You will approve a Mobile Money prompt directly on your phone via Moolre."
                   : "You will be redirected to paystack for payment."}
               </p>
@@ -2155,12 +2173,12 @@ export default function CheckoutForm({
                   )}
                 </div>
 
-                {/* Payment Method Selector: Paystack & Moolre Mobile Money */}
+                {/* Payment Method Selector */}
                 <div className="space-y-2.5 pt-2">
                   <Label className="text-[8px] sm:text-[10px] font-black uppercase tracking-[0.2em] text-slate-400 dark:text-slate-500 ml-1">
                     Payment Method
                   </Label>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div className={`grid grid-cols-1 gap-2.5 ${MOOLRE_CUSTOMER_CHECKOUT_ENABLED ? "sm:grid-cols-2" : ""}`}>
                     <button
                       type="button"
                       data-testid="payment-method-paystack"
@@ -2189,6 +2207,7 @@ export default function CheckoutForm({
                       </span>
                     </button>
 
+                    {MOOLRE_CUSTOMER_CHECKOUT_ENABLED && (
                     <button
                       type="button"
                       data-testid="payment-method-moolre"
@@ -2216,9 +2235,10 @@ export default function CheckoutForm({
                         MOMO
                       </span>
                     </button>
+                    )}
                   </div>
 
-                  {selectedPaymentMethod === "moolre" && (
+                  {MOOLRE_CUSTOMER_CHECKOUT_ENABLED && selectedPaymentMethod === "moolre" && (
                     <div className="p-3.5 rounded-2xl border-2 border-emerald-500/30 bg-emerald-500/5 space-y-3 mt-1">
                       <div className="flex items-center justify-between">
                         <span className="text-[10px] font-black uppercase tracking-wider text-emerald-700 dark:text-emerald-400">

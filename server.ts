@@ -852,8 +852,29 @@ app.use(cors({
     allowedHeaders: ['Content-Type', 'Authorization', 'x-paystack-signature', 'x-moolre-signature', 'x-moolre-event-id', 'x-order-token', 'Idempotency-Key', 'Accept']
 }));
 
+// Temporary production shutdown: disable customer-accessible Moolre endpoints and callbacks
+// in production mode only, keeping MOOLRE_STAGING_MODE=true and all Paystack/order flows intact.
+// Re-enable only after production/staging Firebase isolation correction and full verification.
+const MOOLRE_PRODUCTION_TEMP_DISABLED = true;
+const MOOLRE_TEMP_DISABLED_MESSAGE =
+    'Mobile Money direct payment is temporarily unavailable. Please use Paystack to complete your order.';
+
+function isProductionMoolreTemporarilyDisabled(): boolean {
+    return MOOLRE_PRODUCTION_TEMP_DISABLED && !isMoolreStagingMode();
+}
+
+function sendMoolreTemporarilyDisabled(res: express.Response) {
+    return res.status(503).json({
+        success: false,
+        error: MOOLRE_TEMP_DISABLED_MESSAGE,
+    });
+}
+
 // Register Moolre Payment Callback with raw body BEFORE global JSON parsing so HMAC-SHA256 verifies exact unparsed bytes
 app.post('/api/payments/moolre/callback', express.raw({ type: '*/*' }), (req, res) => {
+    if (isProductionMoolreTemporarilyDisabled()) {
+        return sendMoolreTemporarilyDisabled(res);
+    }
     return moolreCallbackService.handleRawCallback(req, res);
 });
 
@@ -5311,6 +5332,23 @@ const moolreCallbackService = new MoolreCallbackService(moolrePaymentService);
 
 app.use(
     '/api/payments/moolre',
+    (req, res, next) => {
+        if (!isProductionMoolreTemporarilyDisabled()) {
+            return next();
+        }
+        const subPath = String(req.path || '').toLowerCase().replace(/\/+$/, '') || '/';
+        if (
+            subPath === '/initialize' ||
+            subPath === '/verify-otp' ||
+            subPath === '/verify' ||
+            subPath === '/status' ||
+            subPath.startsWith('/status/') ||
+            subPath === '/callback'
+        ) {
+            return sendMoolreTemporarilyDisabled(res);
+        }
+        return next();
+    },
     createMoolreRouter({
         paymentService: moolrePaymentService,
         callbackService: moolreCallbackService,
