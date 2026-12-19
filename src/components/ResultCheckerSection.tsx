@@ -259,6 +259,7 @@ export default function ResultCheckerSection({ agentContext, isAgentUser }: Resu
   };
 
   const processPaystackPayment = async () => {
+    if (isSubmitting) return;
     if (isOutOfStock) {
       toast.error("Checkers is temporarily Out of Stock.");
       return;
@@ -287,7 +288,7 @@ export default function ResultCheckerSection({ agentContext, isAgentUser }: Resu
         }),
       });
       const createData = await createRes.json().catch(() => ({}));
-      if (!createRes.ok || !createData.success || !createData.orderId) {
+      if (!createRes.ok || !createData.success || !createData.orderId || createData.persistedToFirestore === false) {
         throw new Error(createData.error || "Could not create Results Checker order.");
       }
 

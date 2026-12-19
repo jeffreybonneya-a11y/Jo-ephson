@@ -898,6 +898,7 @@ const STAGING_BLOCKED_API_PREFIXES = [
     '/verify-payment',
     '/api/booking-codes',
     '/api/airtime/orders',
+    '/api/result-checker/orders',
     '/api/free-data/claim',
     '/api/ussd',
     '/api/agent-store',
@@ -1491,6 +1492,389 @@ app.post('/api/orders/create', async (req, res) => {
         }
         console.error('[Create Order Error]:', err.message || err);
         return res.status(400).json({ success: false, error: err.message || 'Failed to create order' });
+    }
+});
+
+const VALID_RESULT_CHECKER_EXAM_TYPES = new Set(['WASSCE', 'BECE', 'NOVDEC']);
+
+const serverResultCheckerOps = {
+    getUserDoc: async (uid: string, idToken: string): Promise<{ exists: boolean; data: Record<string, any> }> => {
+        if (isDefaultAdminFirestoreConfigured()) {
+            const { getFirestore: getAdminFirestore } = await import('firebase-admin/firestore');
+            const adminDb =
+                fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
+                    ? getAdminFirestore(admin.app(), fbClientConfig.firestoreDatabaseId)
+                    : getAdminFirestore(admin.app());
+            const snap = await adminDb.collection('users').doc(uid).get();
+            return { exists: snap.exists, data: snap.exists ? (snap.data() || {}) : {} };
+        }
+        if (idToken) {
+            try {
+                const { baseDocsUrl } = getFirestoreRestBaseUrl();
+                const resp = await axios.get(`${baseDocsUrl}/users/${encodeURIComponent(uid)}`, {
+                    headers: { Authorization: `Bearer ${idToken}` },
+                    timeout: 8000,
+                    validateStatus: () => true,
+                });
+                if (resp.status === 200 && resp.data?.fields) {
+                    const parsed = parseFirestoreRestDocument(resp.data);
+                    if (parsed) {
+                        return { exists: true, data: parsed.data || {} };
+                    }
+                }
+            } catch (err: any) {
+                console.warn('[Result Checker] User lookup notice:', err?.message || err);
+            }
+        }
+        const snap = await serverFirestoreOps.getDoc('users', uid);
+        return { exists: Boolean(snap?.exists), data: snap?.exists ? (snap.data() || {}) : {} };
+    },
+    createOrderDoc: async (
+        collectionName: string,
+        docId: string,
+        data: Record<string, any>,
+        idToken: string
+    ): Promise<boolean> => {
+        if (isDefaultAdminFirestoreConfigured()) {
+            try {
+                const { getFirestore: getAdminFirestore, Timestamp: AdminTimestamp } = await import('firebase-admin/firestore');
+                const adminDb =
+                    fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
+                        ? getAdminFirestore(admin.app(), fbClientConfig.firestoreDatabaseId)
+                        : getAdminFirestore(admin.app());
+                const payload: Record<string, any> = {};
+                for (const [key, value] of Object.entries(data)) {
+                    if (value === undefined) continue;
+                    if (value && typeof value === 'object' && (value as any).__firestoreTimestamp) {
+                        payload[key] = AdminTimestamp.fromDate(new Date(String((value as any).__firestoreTimestamp)));
+                    } else {
+                        payload[key] = value;
+                    }
+                }
+                await adminDb.collection(collectionName).doc(docId).create(payload);
+                return true;
+            } catch (err: any) {
+                console.error(`[Result Checker] Admin create failed (${collectionName}/${docId}):`, err?.message || err);
+                return false;
+            }
+        }
+
+        if (idToken) {
+            try {
+                const { baseDocsUrl } = getFirestoreRestBaseUrl();
+                const fields: Record<string, any> = {};
+                for (const [key, value] of Object.entries(data)) {
+                    const encoded = encodeFirestoreRestValue(value);
+                    if (encoded !== undefined) {
+                        fields[key] = encoded;
+                    }
+                }
+                const resp = await axios.post(
+                    `${baseDocsUrl}/${encodeURIComponent(collectionName)}?documentId=${encodeURIComponent(docId)}`,
+                    { fields },
+                    {
+                        headers: {
+                            Authorization: `Bearer ${idToken}`,
+                            'Content-Type': 'application/json',
+                        },
+                        timeout: 10000,
+                        validateStatus: () => true,
+                    }
+                );
+                if (resp.status >= 200 && resp.status < 300) {
+                    return true;
+                }
+                console.error(
+                    `[Result Checker] REST create rejected (${collectionName}/${docId}): HTTP ${resp.status}`,
+                    resp.data?.error?.message || ''
+                );
+                return false;
+            } catch (err: any) {
+                console.error(`[Result Checker] REST create failed (${collectionName}/${docId}):`, err?.message || err);
+                return false;
+            }
+        }
+
+        return false;
+    },
+};
+
+// REST Endpoint: Authenticated Results Checker Order Creation (WASSCE, BECE, NOVDEC) with Authoritative Pricing
+app.post('/api/result-checker/orders', async (req, res) => {
+    try {
+        if (isMoolreStagingMode()) {
+            return res.status(403).json({
+                success: false,
+                stagingMode: true,
+                error: 'Results Checker orders are disabled in MOOLRE_STAGING_MODE.',
+            });
+        }
+
+        const authHeader = req.headers.authorization || '';
+        const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+        const authUser = await verifyRequestUser(req);
+        if (!authUser || !authUser.uid) {
+            return res.status(401).json({
+                success: false,
+                error: 'Please sign in before purchasing Results Checkers.',
+            });
+        }
+
+        const paymentMethodRaw = String(req.body?.paymentMethod || 'paystack').trim().toLowerCase();
+        if (paymentMethodRaw === 'moolre') {
+            return sendMoolreTemporarilyDisabled(res);
+        }
+        if (paymentMethodRaw !== 'paystack') {
+            return res.status(400).json({
+                success: false,
+                error: 'Paystack is the only active payment method for Results Checkers.',
+            });
+        }
+
+        const stocked = await isServiceStocked('checkers');
+        if (!stocked) {
+            return res.status(400).json({
+                success: false,
+                error: 'WAEC Results Checker is temporarily Out of Stock. Please try again later.',
+            });
+        }
+
+        const examType = String(req.body?.examType || '').trim().toUpperCase();
+        if (!VALID_RESULT_CHECKER_EXAM_TYPES.has(examType)) {
+            return res.status(400).json({
+                success: false,
+                error: 'Please select a valid exam type (WASSCE, BECE, or NOVDEC).',
+            });
+        }
+
+        const rawQty = Number(req.body?.quantity);
+        if (!Number.isInteger(rawQty) || rawQty < 1 || rawQty > 100) {
+            return res.status(400).json({
+                success: false,
+                error: 'Quantity must be a whole number between 1 and 100.',
+            });
+        }
+
+        const phoneClean = String(req.body?.phone || '').replace(/\s+/g, '').trim();
+        if (!/^\d{10,15}$/.test(phoneClean)) {
+            return res.status(400).json({
+                success: false,
+                error: 'Please enter a valid recipient mobile number (10 to 15 digits).',
+            });
+        }
+
+        const requestedAgentId = typeof req.body?.agentContextId === 'string'
+            ? req.body.agentContextId.trim()
+            : '';
+
+        // Load authoritative pricing and charges from Firestore
+        const [rcSnap, hcSnap, userRes] = await Promise.all([
+            serverFirestoreOps.getDoc('settings', 'results_checker'),
+            serverFirestoreOps.getDoc('settings', 'hidden_charges'),
+            serverResultCheckerOps.getUserDoc(authUser.uid, idToken),
+        ]);
+
+        const rcSettings = rcSnap?.exists ? (rcSnap.data() || {}) : {};
+        const retailUnitPrice = typeof rcSettings.pricePerChecker === 'number' && rcSettings.pricePerChecker > 0
+            ? Number(rcSettings.pricePerChecker)
+            : 25;
+        const wholesaleUnitPrice = typeof rcSettings.wholesalePrice === 'number' && rcSettings.wholesalePrice > 0
+            ? Number(rcSettings.wholesalePrice)
+            : 19;
+
+        const hcSettings = hcSnap?.exists ? (hcSnap.data() || {}) : {};
+        const retailUnitCharge = typeof hcSettings.retailResultsCheckerCharge === 'number'
+            ? Number(hcSettings.retailResultsCheckerCharge)
+            : (typeof hcSettings.resultsCheckerCharge === 'number' ? Number(hcSettings.resultsCheckerCharge) : 0);
+        const wholesaleUnitCharge = typeof hcSettings.wholesaleResultsCheckerCharge === 'number'
+            ? Number(hcSettings.wholesaleResultsCheckerCharge)
+            : 0;
+        const agentStoreCharge = typeof hcSettings.agentStoreCharge === 'number'
+            ? Number(hcSettings.agentStoreCharge)
+            : 0;
+
+        let agentDetails: Record<string, any> | null = null;
+        if (requestedAgentId) {
+            let agentSnap = await serverFirestoreOps.getDoc('agent_stores', requestedAgentId);
+            if (!agentSnap || !agentSnap.exists) {
+                agentSnap = await serverFirestoreOps.getDoc('agents', requestedAgentId);
+            }
+            if (agentSnap && agentSnap.exists) {
+                agentDetails = agentSnap.data() || {};
+            }
+        }
+
+        const isAgentUser = Boolean(userRes.exists && userRes.data?.isAgent);
+        const isWholesaleContext = Boolean(agentDetails || isAgentUser);
+
+        let unitPrice = isWholesaleContext ? wholesaleUnitPrice : retailUnitPrice;
+        if (agentDetails) {
+            const customRcPrice = agentDetails.prices?.results_checker;
+            if (typeof customRcPrice === 'number' && Number.isFinite(customRcPrice) && customRcPrice >= wholesaleUnitPrice) {
+                unitPrice = customRcPrice;
+            }
+        }
+
+        const unitCharge = isWholesaleContext ? wholesaleUnitCharge : retailUnitCharge;
+        const baseTotal = Math.round(unitPrice * rawQty * 100) / 100;
+        const unitSurchargeTotal = Math.round(unitCharge * rawQty * 100) / 100;
+        const agentStoreFee = agentDetails ? Math.round(agentStoreCharge * 100) / 100 : 0;
+        const hiddenFeeTotal = Math.round((unitSurchargeTotal + agentStoreFee) * 100) / 100;
+        const finalAmount = Math.round((baseTotal + hiddenFeeTotal) * 100) / 100;
+
+        if (!Number.isFinite(finalAmount) || finalAmount <= 0) {
+            return res.status(400).json({
+                success: false,
+                error: 'Invalid Results Checker order amount.',
+            });
+        }
+
+        const orderId = clientDoc(clientCollection(serverClientDb, 'orders')).id;
+        const orderAccessToken = crypto.randomBytes(32).toString('hex');
+        const nowIso = new Date().toISOString();
+
+        const rawEmail = authUser.email || (userRes.exists ? String(userRes.data?.email || '') : '');
+        const customerEmail = rawEmail && /^[^@]+@[^@]+\.[^@]+$/.test(rawEmail)
+            ? rawEmail
+            : `${phoneClean}@customer.dataghananow.com`;
+        const customerName =
+            (userRes.exists && (userRes.data?.fullName || userRes.data?.displayName)) ||
+            `Customer (${phoneClean})`;
+        const bundleLabel = `${examType} Results Checker (x${rawQty})`;
+
+        const serializableOrderData: Record<string, any> = {
+            id: orderId,
+            reference: orderId,
+            paymentReference: orderId,
+            orderAccessToken,
+            email: customerEmail,
+            phone: phoneClean,
+            customerPhone: phoneClean,
+            network: 'RESULTS CHECKER',
+            bundle: bundleLabel,
+            serviceType: 'results_checker',
+            examType,
+            quantity: rawQty,
+            amount: finalAmount,
+            basePrice: baseTotal,
+            hiddenFee: hiddenFeeTotal,
+            finalPrice: finalAmount,
+            status: 'pending',
+            paymentStatus: 'pending',
+            paymentMethod: 'paystack',
+            payment_provider: 'paystack',
+            userId: authUser.uid,
+            customerName,
+            verifiedByBackend: false,
+        };
+
+        let serializableAgentOrderData: Record<string, any> | null = null;
+        if (agentDetails) {
+            const effectiveAgentId = String(agentDetails.id || requestedAgentId);
+            const wholesaleTotal = Math.round(wholesaleUnitPrice * rawQty * 100) / 100;
+            const agentProfit = Math.max(0, Math.round((baseTotal - wholesaleTotal) * 100) / 100);
+            const agentName = String(agentDetails.agent_name || 'Agent');
+
+            serializableOrderData.isAgentOrder = true;
+            serializableOrderData.agentId = effectiveAgentId;
+            serializableOrderData.agent_id = effectiveAgentId;
+            serializableOrderData.agentName = agentName;
+            serializableOrderData.agent_name = agentName;
+            serializableOrderData.wholesalePrice = wholesaleTotal;
+            serializableOrderData.wholesale_price = wholesaleTotal;
+            serializableOrderData.agentPrice = baseTotal;
+            serializableOrderData.agent_price = baseTotal;
+            serializableOrderData.profit = agentProfit;
+            serializableOrderData.agent_profit = agentProfit;
+            serializableOrderData.profitAwarded = false;
+            serializableOrderData.profit_credited = false;
+
+            serializableAgentOrderData = {
+                id: orderId,
+                agent_id: effectiveAgentId,
+                customer_details: {
+                    name: customerName,
+                    email: customerEmail,
+                    phone: phoneClean,
+                    network: 'RESULTS CHECKER',
+                    examType,
+                    quantity: rawQty,
+                },
+                wholesale_price: wholesaleTotal,
+                agent_price: baseTotal,
+                profit: agentProfit,
+                status: 'pending',
+                paymentStatus: 'pending',
+                paymentReference: orderId,
+                profit_credited: false,
+            };
+        }
+
+        const orderWritePayload = {
+            ...serializableOrderData,
+            createdAt: { __firestoreTimestamp: nowIso },
+            updatedAt: { __firestoreTimestamp: nowIso },
+        };
+
+        const persistedToFirestore = await serverResultCheckerOps.createOrderDoc(
+            'orders',
+            orderId,
+            orderWritePayload,
+            idToken
+        );
+
+        if (!persistedToFirestore) {
+            return res.status(500).json({
+                success: false,
+                error: 'Could not create Results Checker order.',
+            });
+        }
+
+        if (serializableAgentOrderData) {
+            await serverResultCheckerOps.createOrderDoc(
+                'agent_orders',
+                orderId,
+                {
+                    ...serializableAgentOrderData,
+                    created_at: { __firestoreTimestamp: nowIso },
+                },
+                idToken
+            ).catch((agentErr: any) => {
+                console.warn('[Result Checker] agent_orders write notice:', agentErr?.message || agentErr);
+            });
+        }
+
+        recordLocalOrder(
+            orderId,
+            { ...serializableOrderData, createdAt: nowIso, updatedAt: nowIso },
+            serializableAgentOrderData ? { ...serializableAgentOrderData, created_at: nowIso } : undefined
+        );
+
+        return res.status(200).json({
+            success: true,
+            orderId,
+            orderAccessToken,
+            reference: orderId,
+            paymentReference: orderId,
+            examType,
+            quantity: rawQty,
+            amount: finalAmount,
+            basePrice: baseTotal,
+            hiddenFee: hiddenFeeTotal,
+            customerEmail,
+            customerPhone: phoneClean,
+            network: 'RESULTS CHECKER',
+            bundle: bundleLabel,
+            persistedToFirestore: true,
+            orderDocData: serializableOrderData,
+            agentOrderDocData: serializableAgentOrderData,
+        });
+    } catch (err: any) {
+        console.error('[Result Checker Create Order Error]:', err?.message || err);
+        return res.status(500).json({
+            success: false,
+            error: 'Could not create Results Checker order.',
+        });
     }
 });
 
@@ -5906,5 +6290,6 @@ export {
   recordLocalOrder,
   recordVerifiedPayment,
   recordAdminOrderStatusInLedger,
-  serverChristmasOps
+  serverChristmasOps,
+  serverResultCheckerOps
 };
