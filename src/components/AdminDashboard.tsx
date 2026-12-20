@@ -762,14 +762,6 @@ export default function AdminDashboard() {
       .filter((o) => {
         const s = String(o.status || "").toLowerCase().trim();
         const ps = String(o.paymentStatus || "").toLowerCase().trim();
-        const provider = String(o.payment_provider || "").toLowerCase().trim();
-        const payRef = String(o.paymentReference || "").trim();
-        const isUnconfirmedMoolreDeclined =
-          s === "declined" &&
-          ps !== "success" &&
-          ps !== "paid" &&
-          (provider === "moolre" || payRef.startsWith("DGN_MLR_"));
-        if (isUnconfirmedMoolreDeclined) return true;
         const isTerminalOrPaid =
           s === "delivered" ||
           s === "completed" ||
@@ -790,7 +782,6 @@ export default function AdminDashboard() {
         paymentReference: o.paymentReference || "",
         amount: o.amount,
         paymentMethod: o.paymentMethod || "",
-        payment_provider: o.payment_provider || "",
         momoSentClicked: Boolean(o.momoSentClicked),
         createdAtMs: getCustomerTimestampMillis(o.createdAt) || now,
       }));
@@ -833,23 +824,11 @@ export default function AdminDashboard() {
         const preservedFulfillment =
           ACTIVE_FULFILLMENT.has(curStatus) || ACTIVE_FULFILLMENT.has(curFulfill);
 
-        if (
-          preservedFulfillment &&
-          String(existing?.paymentStatus || "").toLowerCase().trim() === "success" &&
-          !u.paidAfterDeclined
-        ) {
+        if (preservedFulfillment && String(existing?.paymentStatus || "").toLowerCase().trim() === "success") {
           continue;
         }
 
         const nextStatus = preservedFulfillment ? existing.status : (u.status || "paid");
-        const paidAfterDeclinedPatch = u.paidAfterDeclined
-          ? {
-              paidAfterDeclined: true,
-              paymentReviewRequired: true,
-              paymentReviewStatus: u.paymentReviewStatus || "pending_review",
-              paymentReviewReason: u.paymentReviewReason || "paid_after_declined",
-            }
-          : {};
 
         await setDoc(
           doc(db, "orders", u.orderId),
@@ -857,11 +836,10 @@ export default function AdminDashboard() {
             ...(preservedFulfillment ? {} : { status: nextStatus }),
             paymentStatus: "success",
             paymentMethod: u.paymentMethod || existing?.paymentMethod || "Paystack",
-            payment_provider: u.payment_provider || existing?.payment_provider || "paystack",
+            payment_provider: u.payment_provider || "paystack",
             paymentReference: u.paymentReference || existing?.paymentReference || u.orderId,
             ...(u.amountPaid != null ? { amountPaid: Number(u.amountPaid) } : {}),
             ...(u.paymentTimestamp ? { paymentTimestamp: u.paymentTimestamp } : {}),
-            ...paidAfterDeclinedPatch,
             verifiedByBackend: true,
             updatedAt: serverTimestamp(),
           },
@@ -877,16 +855,15 @@ export default function AdminDashboard() {
               await updateDoc(agentRef, {
                 ...(ACTIVE_FULFILLMENT.has(agentStatus) ? {} : { status: "success" }),
                 paymentStatus: "success",
-                paymentMethod: u.paymentMethod || existing?.paymentMethod || "Paystack",
-                payment_provider: u.payment_provider || existing?.payment_provider || "paystack",
+                paymentMethod: u.paymentMethod || "Paystack",
+                payment_provider: "paystack",
                 paymentReference: u.paymentReference || u.orderId,
-                ...paidAfterDeclinedPatch,
               });
             }
           } catch {}
         }
 
-        if (!u.paidAfterDeclined && existing?.bundle === "AGENT ACCESS UNLOCK" && existing?.userId) {
+        if (existing?.bundle === "AGENT ACCESS UNLOCK" && existing?.userId) {
           await updateDoc(doc(db, "users", existing.userId), { isAgent: true }).catch(() => {});
         }
       }
@@ -1727,60 +1704,6 @@ export default function AdminDashboard() {
       );
     } catch (error: any) {
       toast.error(`Revert failed: ${error.message}`);
-    } finally {
-      setUpdatingOrderIds((prev) => {
-        const next = { ...prev };
-        delete next[orderId];
-        return next;
-      });
-    }
-  };
-
-  const handleResolveDeclinedPaymentReview = async (
-    orderId: string,
-    action: "accept_processing" | "mark_manual_refund",
-  ) => {
-    if (updatingOrderIds[orderId]) return;
-    const confirmMessage =
-      action === "accept_processing"
-        ? "Accept this paid-after-declined order and move it to Processing for fulfillment?"
-        : "Mark this paid-after-declined order as manually refunded / reviewed? The order will remain Declined.";
-    if (!window.confirm(confirmMessage)) return;
-
-    setUpdatingOrderIds((prev) => ({ ...prev, [orderId]: true }));
-    try {
-      const currentUser = auth.currentUser;
-      if (!currentUser) {
-        throw new Error("Admin authentication required. Please sign in again.");
-      }
-      const token = await currentUser.getIdToken();
-      const res = await fetch(
-        getApiUrl(`/api/payments/moolre/orders/${encodeURIComponent(orderId)}/resolve-review`),
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({ action }),
-        },
-      );
-      const data = await res.json().catch(() => ({}));
-      if (res.status === 409 && data?.order) {
-        applyConfirmedOrderToLocalState(orderId, data.order);
-      }
-      if (!res.ok || !data?.success || !data?.order) {
-        throw new Error(data?.error || `Failed to resolve payment review (${res.status})`);
-      }
-
-      applyConfirmedOrderToLocalState(orderId, data.order);
-      if (action === "accept_processing") {
-        toast.success("Order moved to Processing for fulfillment.");
-      } else {
-        toast.success("Order marked as manually refunded / reviewed.");
-      }
-    } catch (error: any) {
-      toast.error(`Review action failed: ${error?.message || "Could not resolve payment review"}`);
     } finally {
       setUpdatingOrderIds((prev) => {
         const next = { ...prev };
@@ -2879,69 +2802,6 @@ export default function AdminDashboard() {
               </div>
             </CardHeader>
             <CardContent className="p-0 overflow-x-auto">
-              {(() => {
-                const reviewQueue = orders.filter((o) => {
-                  const s = String(o.status || "").toLowerCase().trim();
-                  const ps = String(o.paymentStatus || "").toLowerCase().trim();
-                  const rev = String(o.paymentReviewStatus || "").toLowerCase().trim();
-                  return (
-                    o.paymentReviewRequired === true ||
-                    (s === "declined" && (ps === "success" || ps === "paid") && !rev.startsWith("resolved_"))
-                  );
-                });
-                if (reviewQueue.length === 0) return null;
-                return (
-                  <div className="m-4 p-4 rounded-2xl border-2 border-amber-400 bg-amber-50 dark:bg-amber-950/30 dark:border-amber-700/70 space-y-3">
-                    <div className="flex items-start gap-3">
-                      <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-                      <div className="space-y-1">
-                        <p className="font-black text-xs uppercase tracking-wider text-amber-900 dark:text-amber-200">
-                          Paid After Declined — Admin Review Required ({reviewQueue.length})
-                        </p>
-                        <p className="text-xs text-amber-800 dark:text-amber-300">
-                          These orders were declined before payment settled cleanly. Auto-fulfillment, referrals, and agent unlock remain paused until you choose an action.
-                        </p>
-                      </div>
-                    </div>
-                    <div className="space-y-2">
-                      {reviewQueue.map((ro) => (
-                        <div
-                          key={`review-${ro.id}`}
-                          className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-2.5 rounded-xl bg-white/80 dark:bg-slate-900/70 border border-amber-200 dark:border-amber-800/60"
-                        >
-                          <div className="text-xs space-y-0.5">
-                            <div className="font-bold text-slate-900 dark:text-white">
-                              Order {ro.id} • {ro.phone || ro.email || "Customer"} • GH₵{Number(ro.amount || 0).toFixed(2)}
-                            </div>
-                            <div className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
-                              Ref: {ro.moolreExternalRef || ro.paymentReference || ro.reference || ro.id}
-                            </div>
-                          </div>
-                          <div className="flex flex-wrap gap-2">
-                            <Button
-                              size="sm"
-                              disabled={Boolean(updatingOrderIds[ro.id])}
-                              className="h-8 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-black uppercase text-[10px] cursor-pointer"
-                              onClick={() => handleResolveDeclinedPaymentReview(ro.id, "accept_processing")}
-                            >
-                              Accept &amp; Process
-                            </Button>
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              disabled={Boolean(updatingOrderIds[ro.id])}
-                              className="h-8 px-3 rounded-xl border-amber-400 text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/40 font-black uppercase text-[10px] cursor-pointer"
-                              onClick={() => handleResolveDeclinedPaymentReview(ro.id, "mark_manual_refund")}
-                            >
-                              Mark Refunded / Reviewed
-                            </Button>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                );
-              })()}
               <Table>
                 <TableHeader className="bg-slate-50 dark:bg-slate-900">
                   <TableRow className="border-b dark:border-slate-800">
@@ -3209,32 +3069,6 @@ export default function AdminDashboard() {
                           <TableCell>
                             <div className="flex flex-col gap-1">
                               {getStatusBadge(order.status, order.paymentStatus, order.fulfillmentStatus)}
-                              {(order.paymentReviewRequired === true ||
-                                (String(order.status || "").toLowerCase() === "declined" &&
-                                  (String(order.paymentStatus || "").toLowerCase() === "success" ||
-                                    String(order.paymentStatus || "").toLowerCase() === "paid") &&
-                                  !String(order.paymentReviewStatus || "").startsWith("resolved_"))) && (
-                                <Badge
-                                  variant="outline"
-                                  className="w-fit bg-amber-50 text-amber-800 border-amber-300 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-700 font-black text-[9px] uppercase"
-                                >
-                                  PAID AFTER DECLINED — REVIEW ⚠️
-                                </Badge>
-                              )}
-                              {order.paymentReviewStatus === "resolved_manual_refund" && (
-                                <Badge
-                                  variant="outline"
-                                  className="w-fit bg-slate-100 text-slate-700 border-slate-300 dark:bg-slate-900 dark:text-slate-300 dark:border-slate-700 font-bold text-[9px] uppercase"
-                                >
-                                  REFUNDED / REVIEWED
-                                </Badge>
-                              )}
-                              {(String(order.payment_provider || "").toLowerCase() === "moolre" ||
-                                String(order.paymentReference || "").startsWith("DGN_MLR_")) && (
-                                <span className="text-[9px] font-mono text-indigo-600 dark:text-indigo-400">
-                                  Moolre: {order.moolreExternalRef || order.paymentReference}
-                                </span>
-                              )}
                               {order.createdAt && (
                                 <span className="text-[9px] font-mono text-slate-400 dark:text-slate-500">
                                   {formatCustomerDateTime(order.createdAt)}
@@ -3370,39 +3204,9 @@ export default function AdminDashboard() {
                                     </div>
                                   )}
                                   {order.status === "declined" && (
-                                    <div className="flex flex-col gap-1.5 items-end">
-                                      <Badge className="bg-red-100 text-red-800 border-red-200 dark:bg-red-900/20 dark:text-red-400 dark:border-red-900/50 opacity-60 pointer-events-none px-3 py-1.5 rounded-xl font-black uppercase text-[10px]">
-                                        Declined ❌
-                                      </Badge>
-                                      {(order.paymentReviewRequired === true ||
-                                        ((String(order.paymentStatus || "").toLowerCase() === "success" ||
-                                          String(order.paymentStatus || "").toLowerCase() === "paid") &&
-                                          !String(order.paymentReviewStatus || "").startsWith("resolved_"))) && (
-                                        <div className="flex flex-wrap justify-end gap-1.5">
-                                          <Button
-                                            size="sm"
-                                            disabled={Boolean(updatingOrderIds[order.id])}
-                                            className="h-8 px-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-black uppercase text-[9px] cursor-pointer"
-                                            onClick={() =>
-                                              handleResolveDeclinedPaymentReview(order.id, "accept_processing")
-                                            }
-                                          >
-                                            Accept &amp; Process
-                                          </Button>
-                                          <Button
-                                            size="sm"
-                                            variant="outline"
-                                            disabled={Boolean(updatingOrderIds[order.id])}
-                                            className="h-8 px-2.5 rounded-xl border-amber-400 text-amber-800 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/30 font-black uppercase text-[9px] cursor-pointer"
-                                            onClick={() =>
-                                              handleResolveDeclinedPaymentReview(order.id, "mark_manual_refund")
-                                            }
-                                          >
-                                            Mark Refunded / Reviewed
-                                          </Button>
-                                        </div>
-                                      )}
-                                    </div>
+                                    <Badge className="bg-red-100 text-red-800 border-red-200 dark:bg-red-900/20 dark:text-red-400 dark:border-red-900/50 opacity-60 pointer-events-none px-3 py-1.5 rounded-xl font-black uppercase text-[10px]">
+                                      Declined ❌
+                                    </Badge>
                                   )}
                                   {order.status === "delivered" && order.network === "PC Games" && (
                                     <Button
@@ -6467,29 +6271,7 @@ export default function AdminDashboard() {
                                   ).toFixed(2)}
                                 </TableCell>
                                 <TableCell className="text-right p-4">
-                                  <div className="flex flex-col items-end gap-1">
-                                    {getStatusBadge(o.status, o.paymentStatus, o.fulfillmentStatus)}
-                                    {(o.paymentReviewRequired === true ||
-                                      (String(o.status || "").toLowerCase() === "declined" &&
-                                        (String(o.paymentStatus || "").toLowerCase() === "success" ||
-                                          String(o.paymentStatus || "").toLowerCase() === "paid") &&
-                                        !String(o.paymentReviewStatus || "").startsWith("resolved_"))) && (
-                                      <Badge
-                                        variant="outline"
-                                        className="bg-amber-50 text-amber-800 border-amber-300 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-700 font-black text-[9px] uppercase"
-                                      >
-                                        PAID AFTER DECLINED — REVIEW ⚠️
-                                      </Badge>
-                                    )}
-                                    {o.paymentReviewStatus === "resolved_manual_refund" && (
-                                      <Badge
-                                        variant="outline"
-                                        className="bg-slate-100 text-slate-700 border-slate-300 dark:bg-slate-900 dark:text-slate-300 dark:border-slate-700 font-bold text-[9px] uppercase"
-                                      >
-                                        REFUNDED / REVIEWED
-                                      </Badge>
-                                    )}
-                                  </div>
+                                  {getStatusBadge(o.status, o.paymentStatus, o.fulfillmentStatus)}
                                 </TableCell>
                                 <TableCell className="text-right p-4">
                                   <div className="flex justify-end gap-2">
@@ -6583,39 +6365,9 @@ export default function AdminDashboard() {
                                       </div>
                                     )}
                                     {o.status === "declined" && (
-                                      <div className="flex flex-col gap-1.5 items-end">
-                                        <Badge className="bg-red-100 text-red-800 border-red-200 dark:bg-red-900/20 dark:text-red-400 dark:border-red-900/50 opacity-60 pointer-events-none text-[9px]">
-                                          Declined ❌
-                                        </Badge>
-                                        {(o.paymentReviewRequired === true ||
-                                          ((String(o.paymentStatus || "").toLowerCase() === "success" ||
-                                            String(o.paymentStatus || "").toLowerCase() === "paid") &&
-                                            !String(o.paymentReviewStatus || "").startsWith("resolved_"))) && (
-                                          <div className="flex flex-wrap justify-end gap-1">
-                                            <Button
-                                              size="sm"
-                                              disabled={Boolean(updatingOrderIds[o.id])}
-                                              className="h-7 px-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-black uppercase text-[9px] cursor-pointer"
-                                              onClick={() =>
-                                                handleResolveDeclinedPaymentReview(o.id, "accept_processing")
-                                              }
-                                            >
-                                              Accept &amp; Process
-                                            </Button>
-                                            <Button
-                                              size="sm"
-                                              variant="outline"
-                                              disabled={Boolean(updatingOrderIds[o.id])}
-                                              className="h-7 px-2 rounded-lg border-amber-400 text-amber-800 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/30 font-black uppercase text-[9px] cursor-pointer"
-                                              onClick={() =>
-                                                handleResolveDeclinedPaymentReview(o.id, "mark_manual_refund")
-                                              }
-                                            >
-                                              Mark Refunded / Reviewed
-                                            </Button>
-                                          </div>
-                                        )}
-                                      </div>
+                                      <Badge className="bg-red-100 text-red-800 border-red-200 dark:bg-red-900/20 dark:text-red-400 dark:border-red-900/50 opacity-60 pointer-events-none text-[9px]">
+                                        Declined ❌
+                                      </Badge>
                                     )}
                                   </div>
                                 </TableCell>

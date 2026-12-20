@@ -42,8 +42,6 @@ import { useChristmasMode } from './hooks/useChristmasMode';
 import { ChristmasAmbientAccents } from './components/ChristmasDecorations';
 import PostPurchaseWhatsAppModal from './components/PostPurchaseWhatsAppModal';
 import { notifyPostPurchasePaymentVerified } from './lib/postPurchaseWhatsApp';
-import ChristmasGiveawayModal from './components/ChristmasGiveawayModal';
-import { hasActivePaymentReturnParam } from './lib/christmasGiveawayPromo';
 
 export default function App() {
   const { branding } = useBranding();
@@ -259,7 +257,7 @@ export default function App() {
                                         status: nextStatus,
                                         paymentStatus: 'success',
                                         paymentMethod: vp.paymentMethod || existingData?.paymentMethod || 'Paystack',
-                                        payment_provider: vp.payment_provider || existingData?.payment_provider || 'paystack',
+                                        payment_provider: 'paystack',
                                         paymentReference: vp.paymentReference || reference,
                                         ...(vp.amountPaid != null ? { amountPaid: Number(vp.amountPaid) } : {}),
                                         ...(vp.paymentTimestamp ? { paymentTimestamp: vp.paymentTimestamp } : {}),
@@ -855,19 +853,6 @@ export default function App() {
 
       {/* Post-Purchase WhatsApp Channel Follow Dialogue */}
       <PostPurchaseWhatsAppModal />
-
-      {/* Christmas Free Data Giveaway WhatsApp Channel Promotion (Main Storefront Only) */}
-      <ChristmasGiveawayModal
-        enabled={
-          !currentSeoPage &&
-          !isAdminView &&
-          !isHistoryView &&
-          !isStreamView &&
-          !isDownloadView &&
-          !isAgentStoreView &&
-          !hasActivePaymentReturnParam()
-        }
-      />
     </div>
   );
 }

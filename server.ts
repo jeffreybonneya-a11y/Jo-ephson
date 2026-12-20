@@ -11,33 +11,6 @@ import { getSeoPageData } from './src/data/seoPages';
 import { renderSeoHtml } from './src/lib/serverSeoHtml';
 import { processUssdRequest } from './src/server/ussd';
 import { normalizeGhanaPhone, getGhanaPhoneVariants, phonesMatch } from './src/lib/phoneUtils';
-import {
-    getMoolreConfig,
-    getMoolreReadiness,
-    getMoolreStagingAdminEmails,
-    isMoolreStagingMode,
-} from './server/payments/moolre/moolreConfig';
-import {
-    MoolreHttpClient,
-    defaultMoolreHttpClient,
-} from './server/payments/moolre/moolreClient';
-import {
-    MOOLRE_ADMIN_APP_NAME,
-    MoolreStorageUnavailableError,
-    OrderLockLease,
-    FencingLockError,
-    verifyFencingLeaseInTx,
-    runWithDistributedOrderLease,
-    getMoolreDbAdapter,
-    getMoolreFirebaseReadiness,
-    initializeMoolreStagingAdminFromEnv,
-    isAdminFirestoreConfigured,
-    validateFirebaseServiceAccountJson,
-    verifyMoolreStagingIdToken,
-} from './server/payments/moolre/moolreFirestore';
-import { MoolrePaymentService } from './server/payments/moolre/moolrePaymentService';
-import { MoolreCallbackService } from './server/payments/moolre/moolreCallbackService';
-import { createMoolreRouter } from './server/payments/moolre/moolreRouter';
 import admin from 'firebase-admin';
 import { initializeApp as initClientApp } from 'firebase/app';
 import { 
@@ -79,148 +52,31 @@ try {
 }
 
 setClientFirestoreLogLevel('error');
-const serverClientApp = isMoolreStagingMode() ? null : initClientApp(fbClientConfig, "server-firestore-app");
-const serverClientDb: any = serverClientApp ? getClientFirestore(serverClientApp, fbClientConfig.firestoreDatabaseId) : null;
-if (isMoolreStagingMode()) {
-    console.log('[Server Firestore] MOOLRE_STAGING_MODE=true: skipped production Firebase client initialization.');
-} else {
-    console.log(`[Server Firestore] Successfully initialized Firestore database: ${fbClientConfig.firestoreDatabaseId}`);
-}
+const serverClientApp = initClientApp(fbClientConfig, "server-firestore-app");
+const serverClientDb = getClientFirestore(serverClientApp, fbClientConfig.firestoreDatabaseId);
+console.log(`[Server Firestore] Successfully initialized Firestore database: ${fbClientConfig.firestoreDatabaseId}`);
 
-let defaultAdminHasProductionCredentials = false;
-
-function isDefaultAdminFirestoreConfigured(): boolean {
-    if (isMoolreStagingMode()) {
-        return false;
-    }
-    return (
-        defaultAdminHasProductionCredentials &&
-        admin.apps.some((a) => a?.name === '[DEFAULT]')
-    );
-}
-
-/**
- * Returns true ONLY when explicit MOOLRE_STAGING_MODE=true AND the dedicated
- * `moolre-staging` Firebase Admin app is configured with valid staging credentials.
- * Prevents a non-staging process from ever routing locks/updates to `moolre-staging`.
- */
-function isMoolreStagingAdminFirestoreReady(): boolean {
-    return isMoolreStagingMode() && isAdminFirestoreConfigured();
-}
-
-/**
- * Keeps the existing default Firebase Admin app (`[DEFAULT]`) strictly on the production
- * DataGhanaNow project ID (`fbClientConfig.projectId`). Never attaches a staging service account
- * (different `project_id`) to the default Admin app.
- */
-function initializeDefaultFirebaseAdmin(
-    projectId: string,
-    rawServiceAccount: string | undefined = process.env.FIREBASE_SERVICE_ACCOUNT
-): { validProductionCredentials: boolean; reason: string | null } {
-    const check = validateFirebaseServiceAccountJson(rawServiceAccount);
-    const hasDefaultApp = admin.apps.some((a) => a?.name === '[DEFAULT]');
-
-    if (!check.valid || !check.parsed) {
-        defaultAdminHasProductionCredentials = false;
-        try {
-            if (!hasDefaultApp) {
-                admin.initializeApp({ projectId });
+// Optional Firebase Admin initialization if service account exists
+try {
+    if (admin.apps.length === 0) {
+        const adminConfig: admin.AppOptions = { projectId: fbClientConfig.projectId };
+        if (process.env.FIREBASE_SERVICE_ACCOUNT) {
+            try {
+                const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+                adminConfig.credential = admin.credential.cert(serviceAccount);
+            } catch (saErr: any) {
+                console.log("[Firebase Admin] Service Account notice:", saErr.message);
             }
-        } catch (e) {
-            console.warn('[Firebase Admin] Init notice:', e);
         }
-        return {
-            validProductionCredentials: false,
-            reason: check.reason || 'Production FIREBASE_SERVICE_ACCOUNT not configured.',
-        };
+        admin.initializeApp(adminConfig);
     }
-
-    const saProjectId = String(check.parsed.project_id || '').trim();
-    if (saProjectId !== projectId) {
-        // Dedicated staging service account detected: keep default Admin app isolated on live projectId only
-        defaultAdminHasProductionCredentials = false;
-        try {
-            if (!hasDefaultApp) {
-                admin.initializeApp({ projectId });
-            }
-        } catch (e) {
-            console.warn('[Firebase Admin] Init notice:', e);
-        }
-        return {
-            validProductionCredentials: false,
-            reason: 'FIREBASE_SERVICE_ACCOUNT belongs to a separate staging project; default Admin app remains isolated on production config.',
-        };
-    }
-
-    try {
-        const certCredential = admin.credential.cert(check.parsed as admin.ServiceAccount);
-        if (!hasDefaultApp) {
-            admin.initializeApp({
-                projectId,
-                credential: certCredential,
-            });
-        }
-        defaultAdminHasProductionCredentials = true;
-        return { validProductionCredentials: true, reason: null };
-    } catch (saErr: any) {
-        defaultAdminHasProductionCredentials = false;
-        const reason = `FIREBASE_SERVICE_ACCOUNT credential validation failed: ${saErr?.message || saErr}`;
-        console.error('[Firebase Admin] Service Account error:', reason);
-        try {
-            if (!hasDefaultApp) {
-                admin.initializeApp({ projectId });
-            }
-        } catch (e) {
-            console.warn('[Firebase Admin] Init notice:', e);
-        }
-        return { validProductionCredentials: false, reason };
-    }
+} catch (e) {
+    console.warn("[Firebase Admin] Init notice:", e);
 }
 
-/**
- * Initializes Moolre's isolated staging Firebase Admin app (`moolre-staging`).
- * Strict project_id from the service account JSON only; refuses production project_id matches.
- */
-function initializeFirebaseAdminFromEnv(
-    productionProjectId: string = fbClientConfig.projectId,
-    rawServiceAccount: string | undefined = process.env.FIREBASE_SERVICE_ACCOUNT
-) {
-    return initializeMoolreStagingAdminFromEnv({
-        rawServiceAccount,
-        productionProjectId,
-        env: process.env,
-        appName: MOOLRE_ADMIN_APP_NAME,
-    });
-}
-
-if (!isMoolreStagingMode()) {
-    initializeDefaultFirebaseAdmin(fbClientConfig.projectId, process.env.FIREBASE_SERVICE_ACCOUNT);
-}
-initializeFirebaseAdminFromEnv(fbClientConfig.projectId, process.env.FIREBASE_SERVICE_ACCOUNT);
-
-function sanitizeStagingWriteData(data: any, serverTsSentinel: any): Record<string, any> {
-    const cleanData: Record<string, any> = { ...data };
-    Object.keys(cleanData).forEach((key) => {
-        const val = cleanData[key];
-        if (val && typeof val === 'object' && val.constructor && val.constructor.name === 'FieldValue') {
-            cleanData[key] = serverTsSentinel;
-        }
-    });
-    return cleanData;
-}
-
-// Test/runtime extensible Firestore adapter (production uses Firebase Client SDK; staging mode strictly uses moolre-staging Admin DB)
+// Test/runtime extensible Firestore adapter (defaults to live Firebase Client SDK)
 const serverFirestoreOps = {
     getDoc: async (collectionName: string, docId: string): Promise<{ exists: boolean; data: () => any; id: string; ref?: any } | null> => {
-        if (isMoolreStagingMode()) {
-            const db = await getMoolreDbAdapter();
-            const snap = await db.getDoc(collectionName, docId);
-            return {
-                exists: snap.exists,
-                data: () => snap.data() || {},
-                id: snap.id,
-            };
-        }
         try {
             const dRef = clientDoc(serverClientDb, collectionName, docId);
             const snap = await clientGetDoc(dRef);
@@ -236,11 +92,6 @@ const serverFirestoreOps = {
         }
     },
     setDoc: async (collectionName: string, docId: string, data: any, merge = true): Promise<boolean> => {
-        if (isMoolreStagingMode()) {
-            const db = await getMoolreDbAdapter();
-            await db.setDoc(collectionName, docId, sanitizeStagingWriteData(data, db.serverTimestamp()), merge);
-            return true;
-        }
         try {
             const cleanData = { ...data };
             Object.keys(cleanData).forEach(key => {
@@ -257,11 +108,6 @@ const serverFirestoreOps = {
         }
     },
     updateDoc: async (collectionName: string, docId: string, data: any): Promise<boolean> => {
-        if (isMoolreStagingMode()) {
-            const db = await getMoolreDbAdapter();
-            await db.setDoc(collectionName, docId, sanitizeStagingWriteData(data, db.serverTimestamp()), true);
-            return true;
-        }
         try {
             const cleanData = { ...data };
             Object.keys(cleanData).forEach(key => {
@@ -278,12 +124,6 @@ const serverFirestoreOps = {
         }
     },
     queryByField: async (collectionName: string, fieldName: string, value: string): Promise<{ exists: boolean; data: () => any; id: string } | null> => {
-        if (isMoolreStagingMode()) {
-            const db = await getMoolreDbAdapter();
-            const rows = await db.queryWhereEqual(collectionName, fieldName, value, 1);
-            if (!rows.length) return null;
-            return { exists: true, data: () => rows[0].data || {}, id: rows[0].id };
-        }
         try {
             const cRef = clientCollection(serverClientDb, collectionName);
             const q = clientQuery(cRef, clientWhere(fieldName, '==', value), clientLimit(1));
@@ -299,11 +139,6 @@ const serverFirestoreOps = {
         }
     },
     queryAllByField: async (collectionName: string, fieldName: string, value: string, maxResults = 150): Promise<Array<{ exists: boolean; data: () => any; id: string }>> => {
-        if (isMoolreStagingMode()) {
-            const db = await getMoolreDbAdapter();
-            const rows = await db.queryWhereEqual(collectionName, fieldName, value, maxResults);
-            return rows.map((d) => ({ exists: true, data: () => d.data || {}, id: d.id }));
-        }
         try {
             const cRef = clientCollection(serverClientDb, collectionName);
             const q = clientQuery(cRef, clientWhere(fieldName, '==', value), clientLimit(maxResults));
@@ -315,11 +150,6 @@ const serverFirestoreOps = {
         }
     },
     listCollection: async (collectionName: string, maxResults = 300): Promise<Array<{ exists: boolean; data: () => any; id: string }>> => {
-        if (isMoolreStagingMode()) {
-            throw new MoolreStorageUnavailableError(
-                `Collection scan on "${collectionName}" is disabled in MOOLRE_STAGING_MODE.`
-            );
-        }
         try {
             const cRef = clientCollection(serverClientDb, collectionName);
             const q = clientQuery(cRef, clientLimit(maxResults));
@@ -331,27 +161,9 @@ const serverFirestoreOps = {
         }
     },
     generateDocId: (collectionName: string): string => {
-        if (isMoolreStagingMode()) {
-            return `${collectionName.slice(0, 6)}_stg_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
-        }
         return clientDoc(clientCollection(serverClientDb, collectionName)).id;
     },
     incrementField: async (collectionName: string, docId: string, fieldName: string, amount = 1): Promise<void> => {
-        if (isMoolreStagingMode()) {
-            const db = await getMoolreDbAdapter();
-            await db.runTransaction(async (tx) => {
-                const ref = db.doc(collectionName, docId);
-                tx.set(
-                    ref,
-                    {
-                        [fieldName]: db.increment(amount),
-                        updatedAt: db.serverTimestamp(),
-                    },
-                    { merge: true }
-                );
-            });
-            return;
-        }
         try {
             const dRef = clientDoc(serverClientDb, collectionName, docId);
             await clientUpdateDoc(dRef, {
@@ -378,42 +190,24 @@ async function updateFirestoreDoc(collectionName: string, docId: string, data: a
 }
 
 const ORDER_LEDGER_FILE = path.join(os.tmpdir(), 'dgn-order-ledger.json');
-const STAGING_ORDER_LEDGER_FILE = path.join(os.tmpdir(), 'dgn-moolre-staging-order-ledger.json');
 const localOrderLedger = new Map<string, { id: string; orderData: any; agentOrderData?: any; savedAtMs: number }>();
 const localVerifiedPayments = new Map<string, any>();
-const stagingOrderLedger = new Map<string, { id: string; orderData: any; agentOrderData?: any; savedAtMs: number }>();
-const stagingVerifiedPayments = new Map<string, any>();
-
-function getActiveOrderLedger() {
-    return isMoolreStagingMode() ? stagingOrderLedger : localOrderLedger;
-}
-
-function getActiveVerifiedPayments() {
-    return isMoolreStagingMode() ? stagingVerifiedPayments : localVerifiedPayments;
-}
-
-function getActiveOrderLedgerFile() {
-    return isMoolreStagingMode() ? STAGING_ORDER_LEDGER_FILE : ORDER_LEDGER_FILE;
-}
 
 function loadLocalLedgerFromDisk() {
-    const file = getActiveOrderLedgerFile();
-    const orderMap = getActiveOrderLedger();
-    const verifiedMap = getActiveVerifiedPayments();
     try {
-        if (fs.existsSync(file)) {
-            const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (fs.existsSync(ORDER_LEDGER_FILE)) {
+            const raw = JSON.parse(fs.readFileSync(ORDER_LEDGER_FILE, 'utf8'));
             if (Array.isArray(raw?.orders)) {
                 for (const item of raw.orders) {
                     if (item?.id && item?.orderData) {
-                        orderMap.set(String(item.id), item);
+                        localOrderLedger.set(String(item.id), item);
                     }
                 }
             }
             if (Array.isArray(raw?.verified)) {
                 for (const v of raw.verified) {
                     if (v?.orderId) {
-                        verifiedMap.set(String(v.orderId), v);
+                        localVerifiedPayments.set(String(v.orderId), v);
                     }
                 }
             }
@@ -424,16 +218,13 @@ function loadLocalLedgerFromDisk() {
 }
 
 function persistLocalLedgerToDisk() {
-    const file = getActiveOrderLedgerFile();
-    const orderMap = getActiveOrderLedger();
-    const verifiedMap = getActiveVerifiedPayments();
     try {
         // Keep bounded to the most recent 1000 entries
-        const ordersArr = Array.from(orderMap.values())
+        const ordersArr = Array.from(localOrderLedger.values())
             .sort((a, b) => (b.savedAtMs || 0) - (a.savedAtMs || 0))
             .slice(0, 1000);
-        const verifiedArr = Array.from(verifiedMap.values()).slice(-1000);
-        fs.writeFileSync(file, JSON.stringify({ orders: ordersArr, verified: verifiedArr }), 'utf8');
+        const verifiedArr = Array.from(localVerifiedPayments.values()).slice(-1000);
+        fs.writeFileSync(ORDER_LEDGER_FILE, JSON.stringify({ orders: ordersArr, verified: verifiedArr }), 'utf8');
     } catch (err: any) {
         console.warn('[Order Ledger] Persist notice:', err?.message || err);
     }
@@ -443,7 +234,7 @@ loadLocalLedgerFromDisk();
 
 function recordLocalOrder(orderId: string, orderData: any, agentOrderData?: any) {
     if (!orderId || !orderData) return;
-    getActiveOrderLedger().set(orderId, {
+    localOrderLedger.set(orderId, {
         id: orderId,
         orderData: { ...orderData },
         ...(agentOrderData ? { agentOrderData: { ...agentOrderData } } : {}),
@@ -454,10 +245,8 @@ function recordLocalOrder(orderId: string, orderData: any, agentOrderData?: any)
 
 function recordVerifiedPayment(orderId: string, verifiedUpdate: Record<string, any>) {
     if (!orderId || !verifiedUpdate) return;
-    const orderMap = getActiveOrderLedger();
-    const verifiedMap = getActiveVerifiedPayments();
-    const existing = verifiedMap.get(orderId) || {};
-    const ledgerEntry = orderMap.get(orderId);
+    const existing = localVerifiedPayments.get(orderId) || {};
+    const ledgerEntry = localOrderLedger.get(orderId);
     const existingLedgerStatus = String(ledgerEntry?.orderData?.status || '').toLowerCase().trim();
     const existingFulfillment = String(ledgerEntry?.orderData?.fulfillmentStatus || ledgerEntry?.orderData?.adminStatus || '').toLowerCase().trim();
     const hasActiveFulfillment =
@@ -481,7 +270,7 @@ function recordVerifiedPayment(orderId: string, verifiedUpdate: Record<string, a
         updatedAtIso: new Date().toISOString(),
         verifiedAtMs: existing.verifiedAtMs || Date.now()
     };
-    verifiedMap.set(orderId, merged);
+    localVerifiedPayments.set(orderId, merged);
 
     if (ledgerEntry?.orderData) {
         ledgerEntry.orderData = {
@@ -510,10 +299,8 @@ function recordVerifiedPayment(orderId: string, verifiedUpdate: Record<string, a
 
 function recordAdminOrderStatusInLedger(orderId: string, statusFields: Record<string, any>) {
     if (!orderId || !statusFields) return;
-    const orderMap = getActiveOrderLedger();
-    const verifiedMap = getActiveVerifiedPayments();
     const nowIso = new Date().toISOString();
-    const ledgerEntry = orderMap.get(orderId);
+    const ledgerEntry = localOrderLedger.get(orderId);
     if (ledgerEntry?.orderData) {
         ledgerEntry.orderData = {
             ...ledgerEntry.orderData,
@@ -533,9 +320,9 @@ function recordAdminOrderStatusInLedger(orderId: string, statusFields: Record<st
         ledgerEntry.savedAtMs = Date.now();
     }
 
-    const existingVerified = verifiedMap.get(orderId);
+    const existingVerified = localVerifiedPayments.get(orderId);
     if (existingVerified) {
-        verifiedMap.set(orderId, {
+        localVerifiedPayments.set(orderId, {
             ...existingVerified,
             status: statusFields.status ?? existingVerified.status,
             fulfillmentStatus: statusFields.fulfillmentStatus ?? existingVerified.fulfillmentStatus,
@@ -550,17 +337,14 @@ function recordAdminOrderStatusInLedger(orderId: string, statusFields: Record<st
 function findLocalOrderEntry(reference: string) {
     const cleanRef = String(reference || '').trim();
     if (!cleanRef) return null;
-    const orderMap = getActiveOrderLedger();
-    if (orderMap.has(cleanRef)) {
-        return orderMap.get(cleanRef)!;
+    if (localOrderLedger.has(cleanRef)) {
+        return localOrderLedger.get(cleanRef)!;
     }
-    for (const entry of orderMap.values()) {
+    for (const entry of localOrderLedger.values()) {
         const d = entry.orderData || {};
         if (
             String(d.paymentReference || '').trim() === cleanRef ||
             String(d.paystackReference || '').trim() === cleanRef ||
-            String(d.externalReference || '').trim() === cleanRef ||
-            String(d.moolreExternalRef || '').trim() === cleanRef ||
             String(d.reference || '').trim() === cleanRef ||
             String(d.orderId || '').trim() === cleanRef
         ) {
@@ -574,8 +358,7 @@ function getMergedOrderData(orderId: string, firestoreData?: any) {
     const ledgerEntry = findLocalOrderEntry(orderId);
     const baseData = firestoreData || ledgerEntry?.orderData || null;
     if (!baseData) return null;
-    const verifiedMap = getActiveVerifiedPayments();
-    const verified = verifiedMap.get(orderId) || (baseData.paymentReference ? verifiedMap.get(String(baseData.paymentReference)) : null);
+    const verified = localVerifiedPayments.get(orderId) || (baseData.paymentReference ? localVerifiedPayments.get(String(baseData.paymentReference)) : null);
     if (!verified) return baseData;
     const currentStatus = String(baseData.status || '').toLowerCase().trim();
     const currentFulfill = String(baseData.fulfillmentStatus || baseData.adminStatus || '').toLowerCase().trim();
@@ -626,39 +409,12 @@ async function resolveOrderDocByReference(reference: string): Promise<{ docId: s
     const cleanRef = String(reference || '').trim();
     if (!cleanRef) return { docId: '', snap: null, data: null };
 
-    if (isMoolreStagingMode()) {
-        // Strict staging isolation: query moolre-staging ONLY, fail closed if unavailable, NEVER fall back to production or localOrderLedger.
-        const dbAdapter = await getMoolreDbAdapter();
-        const adminDirect = await dbAdapter.getDoc('orders', cleanRef);
-        if (adminDirect && adminDirect.exists) {
-            const d = adminDirect.data() || {};
-            return {
-                docId: cleanRef,
-                snap: { exists: true, id: cleanRef, data: () => d },
-                data: getMergedOrderData(cleanRef, d),
-            };
-        }
-        const adminSearchFields = ['paymentReference', 'paystackReference', 'externalReference', 'moolreExternalRef', 'reference', 'orderId'];
-        for (const field of adminSearchFields) {
-            const rows = await dbAdapter.queryWhereEqual('orders', field, cleanRef, 1);
-            if (rows.length > 0) {
-                const row = rows[0];
-                return {
-                    docId: row.id,
-                    snap: { exists: true, id: row.id, data: () => row.data },
-                    data: getMergedOrderData(row.id, row.data),
-                };
-            }
-        }
-        return { docId: cleanRef, snap: null, data: null };
-    }
-
     const directSnap = await getFirestoreDoc('orders', cleanRef);
     if (directSnap && directSnap.exists) {
         return { docId: cleanRef, snap: directSnap, data: getMergedOrderData(cleanRef, directSnap.data()) };
     }
 
-    const searchFields = ['paymentReference', 'paystackReference', 'externalReference', 'moolreExternalRef', 'reference', 'orderId'];
+    const searchFields = ['paymentReference', 'paystackReference', 'reference', 'orderId'];
     for (const field of searchFields) {
         const match = await serverFirestoreOps.queryByField('orders', field, cleanRef);
         if (match && match.exists) {
@@ -802,10 +558,6 @@ const ALLOWED_ORIGINS = [
 ];
 
 const app = express();
-// Render runs behind a single managed reverse proxy that appends the true peer IP as the rightmost
-// X-Forwarded-For entry; trusting 1 proxy hop lets Express derive `req.ip` safely without trusting
-// client-supplied leftmost X-Forwarded-For values.
-app.set('trust proxy', 1);
 
 // Early Express middleware: Permanent 301 WWW to Non-WWW redirect for kingjdeals.site
 app.use((req, res, next) => {
@@ -849,34 +601,8 @@ app.use(cors({
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'x-paystack-signature', 'x-moolre-signature', 'x-moolre-event-id', 'x-order-token', 'Idempotency-Key', 'Accept']
+    allowedHeaders: ['Content-Type', 'Authorization', 'x-paystack-signature', 'Accept']
 }));
-
-// Temporary production shutdown: disable customer-accessible Moolre endpoints and callbacks
-// in production mode only, keeping MOOLRE_STAGING_MODE=true and all Paystack/order flows intact.
-// Re-enable only after production/staging Firebase isolation correction and full verification.
-const MOOLRE_PRODUCTION_TEMP_DISABLED = true;
-const MOOLRE_TEMP_DISABLED_MESSAGE =
-    'Mobile Money direct payment is temporarily unavailable. Please use Paystack to complete your order.';
-
-function isProductionMoolreTemporarilyDisabled(): boolean {
-    return MOOLRE_PRODUCTION_TEMP_DISABLED && !isMoolreStagingMode();
-}
-
-function sendMoolreTemporarilyDisabled(res: express.Response) {
-    return res.status(503).json({
-        success: false,
-        error: MOOLRE_TEMP_DISABLED_MESSAGE,
-    });
-}
-
-// Register Moolre Payment Callback with raw body BEFORE global JSON parsing so HMAC-SHA256 verifies exact unparsed bytes
-app.post('/api/payments/moolre/callback', express.raw({ type: '*/*' }), (req, res) => {
-    if (isProductionMoolreTemporarilyDisabled()) {
-        return sendMoolreTemporarilyDisabled(res);
-    }
-    return moolreCallbackService.handleRawCallback(req, res);
-});
 
 app.use(express.json({
     verify: (req: any, res, buf) => {
@@ -884,49 +610,6 @@ app.use(express.json({
     }
 }));
 app.use(express.urlencoded({ extended: true }));
-
-// In strict Moolre staging backend-only mode, block non-staging payment/client/production-facing endpoints
-// so production Paystack, production Firestore REST fallbacks, or unrelated storefront routes can never be invoked.
-const STAGING_BLOCKED_API_PREFIXES = [
-    '/api/paystack-public-key',
-    '/api/paystack-initialize',
-    '/api/paystack/initialize',
-    '/api/paystack-verify',
-    '/api/paystack/verify',
-    '/api/paystack-webhook',
-    '/api/verify-payment',
-    '/verify-payment',
-    '/api/booking-codes',
-    '/api/airtime/orders',
-    '/api/result-checker/orders',
-    '/api/free-data/claim',
-    '/api/ussd',
-    '/api/agent-store',
-    '/api/admin/settings/christmas',
-    '/api/settings/christmas',
-    '/downloads',
-    '/download',
-    '/api/apk-status',
-    '/api/stream',
-    '/api/seed-fc',
-    '/sw.js',
-    '/ads.txt',
-    '/robots.txt',
-    '/sitemap',
-    '/sitemap.xml',
-];
-app.use((req, res, next) => {
-    if (!isMoolreStagingMode()) return next();
-    const reqPath = String(req.path || '').toLowerCase();
-    if (STAGING_BLOCKED_API_PREFIXES.some((prefix) => reqPath === prefix || reqPath.startsWith(prefix + '/'))) {
-        return res.status(403).json({
-            success: false,
-            stagingMode: true,
-            error: 'This endpoint is disabled in MOOLRE_STAGING_MODE.',
-        });
-    }
-    return next();
-});
 
 // NALO Solutions USSD Status and Diagnostic Endpoint
 app.get('/api/ussd', (req, res) => {
@@ -998,19 +681,11 @@ app.post('/api/ussd', async (req, res) => {
 app.get('/api/health', (req, res) => {
     const hasPaystackSecret = Boolean(getPaystackSecretKey());
     const hasPaystackPublic = Boolean(getPaystackPublicKey());
-    const moolreReadiness = getMoolreReadiness();
-    const moolreFirebaseReadiness = getMoolreFirebaseReadiness();
     res.json({ 
         status: "ok", 
         service: "King J Deals Gateway", 
         PAYSTACK_SECRET_KEY_CONFIGURED: hasPaystackSecret ? "YES" : "NO",
         PAYSTACK_PUBLIC_KEY_CONFIGURED: hasPaystackPublic ? "YES" : "NO",
-        MOOLRE_ENVIRONMENT: moolreReadiness.environment,
-        MOOLRE_STAGING_MODE: moolreReadiness.stagingMode ? "YES" : "NO",
-        MOOLRE_CONFIGURED: moolreReadiness.collectionConfigured ? "YES" : "NO",
-        MOOLRE_CALLBACK_SECRET_CONFIGURED: moolreReadiness.callbackConfigured ? "YES" : "NO",
-        MOOLRE_FIREBASE_CONFIGURED: moolreFirebaseReadiness.configured ? "YES" : "NO",
-        MOOLRE_STAGING_ADMIN_ALLOWLIST_CONFIGURED: getMoolreStagingAdminEmails().length > 0 ? "YES" : "NO",
         timestamp: new Date().toISOString()
     });
 });
@@ -1082,7 +757,6 @@ async function verifyFastDeliverySettings(params: {
             }
         }
     } catch (err: any) {
-        if (err instanceof MoolreStorageUnavailableError) throw err;
         console.warn("[Fast Delivery Verification] settings check warning:", err.message);
     }
 
@@ -1111,18 +785,8 @@ async function verifyFastDeliverySettings(params: {
 
 const ADMIN_EMAILS_LIST = ['kingjdeals@gmail.com', 'jeffreybonneya@gmail.com', 'emmagyapong62@gmail.com'];
 
-function getEffectiveAdminEmails(): string[] {
-    if (isMoolreStagingMode()) {
-        return getMoolreStagingAdminEmails();
-    }
-    return ADMIN_EMAILS_LIST;
-}
-
 const serverAuthOps = {
     verifyIdToken: async (token: string): Promise<any> => {
-        if (isMoolreStagingMode()) {
-            return verifyMoolreStagingIdToken(token);
-        }
         if (admin.apps.length > 0) {
             return admin.auth().verifyIdToken(token);
         }
@@ -1145,8 +809,7 @@ async function verifyRequestUser(req: express.Request): Promise<{ uid: string; e
             email: String(decoded.email || '').trim(),
             phoneNumber: String(decoded.phone_number || '').trim()
         };
-    } catch (err: any) {
-        if (err instanceof MoolreStorageUnavailableError) throw err;
+    } catch {
         return null;
     }
 }
@@ -1154,7 +817,7 @@ async function verifyRequestUser(req: express.Request): Promise<{ uid: string; e
 async function verifyAdminAuth(req: express.Request): Promise<boolean> {
     const user = await verifyRequestUser(req);
     if (!user) return false;
-    return getEffectiveAdminEmails().includes(user.email.toLowerCase().trim());
+    return ADMIN_EMAILS_LIST.includes(user.email.toLowerCase().trim());
 }
 
 async function calculateAuthoritativePrice(params: {
@@ -1180,28 +843,15 @@ async function calculateAuthoritativePrice(params: {
     }
 
     if (!bundleDoc) {
-        if (isMoolreStagingMode()) {
-            const db = await getMoolreDbAdapter();
-            const rows = await db.queryWhereEqual('bundles', 'network', params.recipientNetwork, 50);
-            const found = rows.find(
-                (d) =>
-                    d.id === params.bundleId ||
-                    (d.data?.name && params.bundleId && String(d.data.name).includes(params.bundleId))
-            );
+        try {
+            const cRef = clientCollection(serverClientDb, 'bundles');
+            const q = clientQuery(cRef, clientWhere('network', '==', params.recipientNetwork), clientLimit(50));
+            const snap = await clientGetDocs(q);
+            const found = snap.docs.find(d => d.id === params.bundleId || (d.data().name && params.bundleId && d.data().name.includes(params.bundleId)));
             if (found) {
-                bundleDoc = found.data;
+                bundleDoc = found.data();
             }
-        } else {
-            try {
-                const cRef = clientCollection(serverClientDb, 'bundles');
-                const q = clientQuery(cRef, clientWhere('network', '==', params.recipientNetwork), clientLimit(50));
-                const snap = await clientGetDocs(q);
-                const found = snap.docs.find(d => d.id === params.bundleId || (d.data().name && params.bundleId && d.data().name.includes(params.bundleId)));
-                if (found) {
-                    bundleDoc = found.data();
-                }
-            } catch (e) {}
-        }
+        } catch (e) {}
     }
 
     if (bundleDoc) {
@@ -1241,9 +891,7 @@ async function calculateAuthoritativePrice(params: {
                 hiddenFee += Number(hc.agentStoreCharge) || 0;
             }
         }
-    } catch (e) {
-        if (e instanceof MoolreStorageUnavailableError) throw e;
-    }
+    } catch (e) {}
 
     // Agent Custom Price check if applicable
     let agentDetails: any = null;
@@ -1262,9 +910,7 @@ async function calculateAuthoritativePrice(params: {
                     }
                 }
             }
-        } catch (e) {
-            if (e instanceof MoolreStorageUnavailableError) throw e;
-        }
+        } catch (e) {}
         agentPrice = basePrice;
         agentProfit = Math.max(0, agentPrice - wholesalePrice);
     }
@@ -1353,17 +999,10 @@ app.post('/api/orders/create', async (req, res) => {
             agentId
         });
 
-        const stagingMode = isMoolreStagingMode();
-        const stagingDb = stagingMode ? await getMoolreDbAdapter() : null;
-
         const authUser = await verifyRequestUser(req);
-        const generatedRef = stagingMode
-            ? 'DGN_STG_' + Date.now() + '_' + crypto.randomBytes(4).toString('hex').toUpperCase()
-            : 'DGN_' + Date.now() + '_' + crypto.randomBytes(4).toString('hex').toUpperCase();
+        const generatedRef = 'DGN_' + Date.now() + '_' + crypto.randomBytes(4).toString('hex').toUpperCase();
         const orderAccessToken = crypto.randomBytes(32).toString('hex');
-        const orderId = stagingMode
-            ? 'ord_stg_' + Date.now() + '_' + crypto.randomBytes(6).toString('hex')
-            : clientDoc(clientCollection(serverClientDb, 'orders')).id;
+        const orderId = clientDoc(clientCollection(serverClientDb, 'orders')).id;
         const effectivePaymentRef = paymentMethod === 'paystack' ? orderId : generatedRef;
 
         const customerEmail = (providedEmail && providedEmail.includes('@')) 
@@ -1394,7 +1033,6 @@ app.post('/api/orders/create', async (req, res) => {
             status: "pending",
             paymentStatus: "pending",
             paymentMethod: paymentMethod,
-            ...(paymentMethod === 'paystack' ? { payment_provider: 'paystack' } : {}),
             userId: customerUid,
             customerName: customerName,
             verifiedByBackend: false,
@@ -1445,30 +1083,19 @@ app.post('/api/orders/create', async (req, res) => {
 
         const orderData = {
             ...serializableOrderData,
-            createdAt: stagingDb ? stagingDb.serverTimestamp() : clientServerTimestamp(),
-            updatedAt: stagingDb ? stagingDb.serverTimestamp() : clientServerTimestamp(),
+            createdAt: clientServerTimestamp(),
+            updatedAt: clientServerTimestamp(),
         };
 
         recordLocalOrder(orderId, { ...serializableOrderData, createdAt: nowIso, updatedAt: nowIso }, serializableAgentOrderData ? { ...serializableAgentOrderData, created_at: nowIso } : undefined);
 
-        let persistedToFirestore = false;
-        if (stagingDb) {
-            await stagingDb.setDoc('orders', orderId, orderData, false);
-            if (serializableAgentOrderData) {
-                await stagingDb.setDoc('agent_orders', orderId, {
-                    ...serializableAgentOrderData,
-                    created_at: stagingDb.serverTimestamp(),
-                }, false);
-            }
-            persistedToFirestore = true;
-        } else {
-            persistedToFirestore = await setFirestoreDoc('orders', orderId, orderData, false);
-            if (serializableAgentOrderData) {
-                await setFirestoreDoc('agent_orders', orderId, {
-                    ...serializableAgentOrderData,
-                    created_at: clientServerTimestamp(),
-                }, false);
-            }
+        const persistedToFirestore = await setFirestoreDoc('orders', orderId, orderData, false);
+
+        if (serializableAgentOrderData) {
+            await setFirestoreDoc('agent_orders', orderId, {
+                ...serializableAgentOrderData,
+                created_at: clientServerTimestamp(),
+            }, false);
         }
 
         return res.status(200).json({
@@ -1487,394 +1114,8 @@ app.post('/api/orders/create', async (req, res) => {
             agentOrderDocData: serializableAgentOrderData
         });
     } catch (err: any) {
-        if (err instanceof MoolreStorageUnavailableError) {
-            return res.status(503).json({ success: false, error: err.message });
-        }
         console.error('[Create Order Error]:', err.message || err);
         return res.status(400).json({ success: false, error: err.message || 'Failed to create order' });
-    }
-});
-
-const VALID_RESULT_CHECKER_EXAM_TYPES = new Set(['WASSCE', 'BECE', 'NOVDEC']);
-
-const serverResultCheckerOps = {
-    getUserDoc: async (uid: string, idToken: string): Promise<{ exists: boolean; data: Record<string, any> }> => {
-        if (isDefaultAdminFirestoreConfigured()) {
-            const { getFirestore: getAdminFirestore } = await import('firebase-admin/firestore');
-            const adminDb =
-                fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
-                    ? getAdminFirestore(admin.app(), fbClientConfig.firestoreDatabaseId)
-                    : getAdminFirestore(admin.app());
-            const snap = await adminDb.collection('users').doc(uid).get();
-            return { exists: snap.exists, data: snap.exists ? (snap.data() || {}) : {} };
-        }
-        if (idToken) {
-            try {
-                const { baseDocsUrl } = getFirestoreRestBaseUrl();
-                const resp = await axios.get(`${baseDocsUrl}/users/${encodeURIComponent(uid)}`, {
-                    headers: { Authorization: `Bearer ${idToken}` },
-                    timeout: 8000,
-                    validateStatus: () => true,
-                });
-                if (resp.status === 200 && resp.data?.fields) {
-                    const parsed = parseFirestoreRestDocument(resp.data);
-                    if (parsed) {
-                        return { exists: true, data: parsed.data || {} };
-                    }
-                }
-            } catch (err: any) {
-                console.warn('[Result Checker] User lookup notice:', err?.message || err);
-            }
-        }
-        const snap = await serverFirestoreOps.getDoc('users', uid);
-        return { exists: Boolean(snap?.exists), data: snap?.exists ? (snap.data() || {}) : {} };
-    },
-    createOrderDoc: async (
-        collectionName: string,
-        docId: string,
-        data: Record<string, any>,
-        idToken: string
-    ): Promise<boolean> => {
-        if (isDefaultAdminFirestoreConfigured()) {
-            try {
-                const { getFirestore: getAdminFirestore, Timestamp: AdminTimestamp } = await import('firebase-admin/firestore');
-                const adminDb =
-                    fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
-                        ? getAdminFirestore(admin.app(), fbClientConfig.firestoreDatabaseId)
-                        : getAdminFirestore(admin.app());
-                const payload: Record<string, any> = {};
-                for (const [key, value] of Object.entries(data)) {
-                    if (value === undefined) continue;
-                    if (value && typeof value === 'object' && (value as any).__firestoreTimestamp) {
-                        payload[key] = AdminTimestamp.fromDate(new Date(String((value as any).__firestoreTimestamp)));
-                    } else {
-                        payload[key] = value;
-                    }
-                }
-                await adminDb.collection(collectionName).doc(docId).create(payload);
-                return true;
-            } catch (err: any) {
-                console.error(`[Result Checker] Admin create failed (${collectionName}/${docId}):`, err?.message || err);
-                return false;
-            }
-        }
-
-        if (idToken) {
-            try {
-                const { baseDocsUrl } = getFirestoreRestBaseUrl();
-                const fields: Record<string, any> = {};
-                for (const [key, value] of Object.entries(data)) {
-                    const encoded = encodeFirestoreRestValue(value);
-                    if (encoded !== undefined) {
-                        fields[key] = encoded;
-                    }
-                }
-                const resp = await axios.post(
-                    `${baseDocsUrl}/${encodeURIComponent(collectionName)}?documentId=${encodeURIComponent(docId)}`,
-                    { fields },
-                    {
-                        headers: {
-                            Authorization: `Bearer ${idToken}`,
-                            'Content-Type': 'application/json',
-                        },
-                        timeout: 10000,
-                        validateStatus: () => true,
-                    }
-                );
-                if (resp.status >= 200 && resp.status < 300) {
-                    return true;
-                }
-                console.error(
-                    `[Result Checker] REST create rejected (${collectionName}/${docId}): HTTP ${resp.status}`,
-                    resp.data?.error?.message || ''
-                );
-                return false;
-            } catch (err: any) {
-                console.error(`[Result Checker] REST create failed (${collectionName}/${docId}):`, err?.message || err);
-                return false;
-            }
-        }
-
-        return false;
-    },
-};
-
-// REST Endpoint: Authenticated Results Checker Order Creation (WASSCE, BECE, NOVDEC) with Authoritative Pricing
-app.post('/api/result-checker/orders', async (req, res) => {
-    try {
-        if (isMoolreStagingMode()) {
-            return res.status(403).json({
-                success: false,
-                stagingMode: true,
-                error: 'Results Checker orders are disabled in MOOLRE_STAGING_MODE.',
-            });
-        }
-
-        const authHeader = req.headers.authorization || '';
-        const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-        const authUser = await verifyRequestUser(req);
-        if (!authUser || !authUser.uid) {
-            return res.status(401).json({
-                success: false,
-                error: 'Please sign in before purchasing Results Checkers.',
-            });
-        }
-
-        const paymentMethodRaw = String(req.body?.paymentMethod || 'paystack').trim().toLowerCase();
-        if (paymentMethodRaw === 'moolre') {
-            return sendMoolreTemporarilyDisabled(res);
-        }
-        if (paymentMethodRaw !== 'paystack') {
-            return res.status(400).json({
-                success: false,
-                error: 'Paystack is the only active payment method for Results Checkers.',
-            });
-        }
-
-        const stocked = await isServiceStocked('checkers');
-        if (!stocked) {
-            return res.status(400).json({
-                success: false,
-                error: 'WAEC Results Checker is temporarily Out of Stock. Please try again later.',
-            });
-        }
-
-        const examType = String(req.body?.examType || '').trim().toUpperCase();
-        if (!VALID_RESULT_CHECKER_EXAM_TYPES.has(examType)) {
-            return res.status(400).json({
-                success: false,
-                error: 'Please select a valid exam type (WASSCE, BECE, or NOVDEC).',
-            });
-        }
-
-        const rawQty = Number(req.body?.quantity);
-        if (!Number.isInteger(rawQty) || rawQty < 1 || rawQty > 100) {
-            return res.status(400).json({
-                success: false,
-                error: 'Quantity must be a whole number between 1 and 100.',
-            });
-        }
-
-        const phoneClean = String(req.body?.phone || '').replace(/\s+/g, '').trim();
-        if (!/^\d{10,15}$/.test(phoneClean)) {
-            return res.status(400).json({
-                success: false,
-                error: 'Please enter a valid recipient mobile number (10 to 15 digits).',
-            });
-        }
-
-        const requestedAgentId = typeof req.body?.agentContextId === 'string'
-            ? req.body.agentContextId.trim()
-            : '';
-
-        // Load authoritative pricing and charges from Firestore
-        const [rcSnap, hcSnap, userRes] = await Promise.all([
-            serverFirestoreOps.getDoc('settings', 'results_checker'),
-            serverFirestoreOps.getDoc('settings', 'hidden_charges'),
-            serverResultCheckerOps.getUserDoc(authUser.uid, idToken),
-        ]);
-
-        const rcSettings = rcSnap?.exists ? (rcSnap.data() || {}) : {};
-        const retailUnitPrice = typeof rcSettings.pricePerChecker === 'number' && rcSettings.pricePerChecker > 0
-            ? Number(rcSettings.pricePerChecker)
-            : 25;
-        const wholesaleUnitPrice = typeof rcSettings.wholesalePrice === 'number' && rcSettings.wholesalePrice > 0
-            ? Number(rcSettings.wholesalePrice)
-            : 19;
-
-        const hcSettings = hcSnap?.exists ? (hcSnap.data() || {}) : {};
-        const retailUnitCharge = typeof hcSettings.retailResultsCheckerCharge === 'number'
-            ? Number(hcSettings.retailResultsCheckerCharge)
-            : (typeof hcSettings.resultsCheckerCharge === 'number' ? Number(hcSettings.resultsCheckerCharge) : 0);
-        const wholesaleUnitCharge = typeof hcSettings.wholesaleResultsCheckerCharge === 'number'
-            ? Number(hcSettings.wholesaleResultsCheckerCharge)
-            : 0;
-        const agentStoreCharge = typeof hcSettings.agentStoreCharge === 'number'
-            ? Number(hcSettings.agentStoreCharge)
-            : 0;
-
-        let agentDetails: Record<string, any> | null = null;
-        if (requestedAgentId) {
-            let agentSnap = await serverFirestoreOps.getDoc('agent_stores', requestedAgentId);
-            if (!agentSnap || !agentSnap.exists) {
-                agentSnap = await serverFirestoreOps.getDoc('agents', requestedAgentId);
-            }
-            if (agentSnap && agentSnap.exists) {
-                agentDetails = agentSnap.data() || {};
-            }
-        }
-
-        const isAgentUser = Boolean(userRes.exists && userRes.data?.isAgent);
-        const isWholesaleContext = Boolean(agentDetails || isAgentUser);
-
-        let unitPrice = isWholesaleContext ? wholesaleUnitPrice : retailUnitPrice;
-        if (agentDetails) {
-            const customRcPrice = agentDetails.prices?.results_checker;
-            if (typeof customRcPrice === 'number' && Number.isFinite(customRcPrice) && customRcPrice >= wholesaleUnitPrice) {
-                unitPrice = customRcPrice;
-            }
-        }
-
-        const unitCharge = isWholesaleContext ? wholesaleUnitCharge : retailUnitCharge;
-        const baseTotal = Math.round(unitPrice * rawQty * 100) / 100;
-        const unitSurchargeTotal = Math.round(unitCharge * rawQty * 100) / 100;
-        const agentStoreFee = agentDetails ? Math.round(agentStoreCharge * 100) / 100 : 0;
-        const hiddenFeeTotal = Math.round((unitSurchargeTotal + agentStoreFee) * 100) / 100;
-        const finalAmount = Math.round((baseTotal + hiddenFeeTotal) * 100) / 100;
-
-        if (!Number.isFinite(finalAmount) || finalAmount <= 0) {
-            return res.status(400).json({
-                success: false,
-                error: 'Invalid Results Checker order amount.',
-            });
-        }
-
-        const orderId = clientDoc(clientCollection(serverClientDb, 'orders')).id;
-        const orderAccessToken = crypto.randomBytes(32).toString('hex');
-        const nowIso = new Date().toISOString();
-
-        const rawEmail = authUser.email || (userRes.exists ? String(userRes.data?.email || '') : '');
-        const customerEmail = rawEmail && /^[^@]+@[^@]+\.[^@]+$/.test(rawEmail)
-            ? rawEmail
-            : `${phoneClean}@customer.dataghananow.com`;
-        const customerName =
-            (userRes.exists && (userRes.data?.fullName || userRes.data?.displayName)) ||
-            `Customer (${phoneClean})`;
-        const bundleLabel = `${examType} Results Checker (x${rawQty})`;
-
-        const serializableOrderData: Record<string, any> = {
-            id: orderId,
-            reference: orderId,
-            paymentReference: orderId,
-            orderAccessToken,
-            email: customerEmail,
-            phone: phoneClean,
-            customerPhone: phoneClean,
-            network: 'RESULTS CHECKER',
-            bundle: bundleLabel,
-            serviceType: 'results_checker',
-            examType,
-            quantity: rawQty,
-            amount: finalAmount,
-            basePrice: baseTotal,
-            hiddenFee: hiddenFeeTotal,
-            finalPrice: finalAmount,
-            status: 'pending',
-            paymentStatus: 'pending',
-            paymentMethod: 'paystack',
-            payment_provider: 'paystack',
-            userId: authUser.uid,
-            customerName,
-            verifiedByBackend: false,
-        };
-
-        let serializableAgentOrderData: Record<string, any> | null = null;
-        if (agentDetails) {
-            const effectiveAgentId = String(agentDetails.id || requestedAgentId);
-            const wholesaleTotal = Math.round(wholesaleUnitPrice * rawQty * 100) / 100;
-            const agentProfit = Math.max(0, Math.round((baseTotal - wholesaleTotal) * 100) / 100);
-            const agentName = String(agentDetails.agent_name || 'Agent');
-
-            serializableOrderData.isAgentOrder = true;
-            serializableOrderData.agentId = effectiveAgentId;
-            serializableOrderData.agent_id = effectiveAgentId;
-            serializableOrderData.agentName = agentName;
-            serializableOrderData.agent_name = agentName;
-            serializableOrderData.wholesalePrice = wholesaleTotal;
-            serializableOrderData.wholesale_price = wholesaleTotal;
-            serializableOrderData.agentPrice = baseTotal;
-            serializableOrderData.agent_price = baseTotal;
-            serializableOrderData.profit = agentProfit;
-            serializableOrderData.agent_profit = agentProfit;
-            serializableOrderData.profitAwarded = false;
-            serializableOrderData.profit_credited = false;
-
-            serializableAgentOrderData = {
-                id: orderId,
-                agent_id: effectiveAgentId,
-                customer_details: {
-                    name: customerName,
-                    email: customerEmail,
-                    phone: phoneClean,
-                    network: 'RESULTS CHECKER',
-                    examType,
-                    quantity: rawQty,
-                },
-                wholesale_price: wholesaleTotal,
-                agent_price: baseTotal,
-                profit: agentProfit,
-                status: 'pending',
-                paymentStatus: 'pending',
-                paymentReference: orderId,
-                profit_credited: false,
-            };
-        }
-
-        const orderWritePayload = {
-            ...serializableOrderData,
-            createdAt: { __firestoreTimestamp: nowIso },
-            updatedAt: { __firestoreTimestamp: nowIso },
-        };
-
-        const persistedToFirestore = await serverResultCheckerOps.createOrderDoc(
-            'orders',
-            orderId,
-            orderWritePayload,
-            idToken
-        );
-
-        if (!persistedToFirestore) {
-            return res.status(500).json({
-                success: false,
-                error: 'Could not create Results Checker order.',
-            });
-        }
-
-        if (serializableAgentOrderData) {
-            await serverResultCheckerOps.createOrderDoc(
-                'agent_orders',
-                orderId,
-                {
-                    ...serializableAgentOrderData,
-                    created_at: { __firestoreTimestamp: nowIso },
-                },
-                idToken
-            ).catch((agentErr: any) => {
-                console.warn('[Result Checker] agent_orders write notice:', agentErr?.message || agentErr);
-            });
-        }
-
-        recordLocalOrder(
-            orderId,
-            { ...serializableOrderData, createdAt: nowIso, updatedAt: nowIso },
-            serializableAgentOrderData ? { ...serializableAgentOrderData, created_at: nowIso } : undefined
-        );
-
-        return res.status(200).json({
-            success: true,
-            orderId,
-            orderAccessToken,
-            reference: orderId,
-            paymentReference: orderId,
-            examType,
-            quantity: rawQty,
-            amount: finalAmount,
-            basePrice: baseTotal,
-            hiddenFee: hiddenFeeTotal,
-            customerEmail,
-            customerPhone: phoneClean,
-            network: 'RESULTS CHECKER',
-            bundle: bundleLabel,
-            persistedToFirestore: true,
-            orderDocData: serializableOrderData,
-            agentOrderDocData: serializableAgentOrderData,
-        });
-    } catch (err: any) {
-        console.error('[Result Checker Create Order Error]:', err?.message || err);
-        return res.status(500).json({
-            success: false,
-            error: 'Could not create Results Checker order.',
-        });
     }
 });
 
@@ -1916,9 +1157,6 @@ app.get('/api/orders/status/:orderId', async (req, res) => {
             updatedAt: data.updatedAt
         });
     } catch (err: any) {
-        if (err instanceof MoolreStorageUnavailableError) {
-            return res.status(503).json({ success: false, error: err.message });
-        }
         console.error('[Order Status Error]:', err.message || err);
         return res.status(500).json({ success: false, error: 'Failed to retrieve order status' });
     }
@@ -2193,7 +1431,7 @@ app.post('/api/orders/track-guest', async (req, res) => {
         }
 
         const matchedDocs = await queryOrdersByPhoneVariants(canonicalPhone);
-        for (const entry of getActiveOrderLedger().values()) {
+        for (const entry of localOrderLedger.values()) {
             const d = entry.orderData || {};
             const candidatePhones = [d.phone, d.customerPhone, d.recipientPhone];
             if (candidatePhones.some((p) => phonesMatch(p, canonicalPhone))) {
@@ -2209,9 +1447,6 @@ app.post('/api/orders/track-guest', async (req, res) => {
             orders
         });
     } catch (err: any) {
-        if (err instanceof MoolreStorageUnavailableError) {
-            return res.status(503).json({ success: false, error: err.message });
-        }
         console.error('[Track Guest Orders Error]:', err.message || err);
         return res.status(500).json({
             success: false,
@@ -2272,7 +1507,7 @@ app.get('/api/orders/my-history', async (req, res) => {
             rawDocs.push(...phoneMatched);
         }
 
-        for (const entry of getActiveOrderLedger().values()) {
+        for (const entry of localOrderLedger.values()) {
             rawDocs.push({ id: entry.id, data: entry.orderData });
         }
 
@@ -2301,9 +1536,6 @@ app.get('/api/orders/my-history', async (req, res) => {
             profilePhone: verifiedAccountPhone || ''
         });
     } catch (err: any) {
-        if (err instanceof MoolreStorageUnavailableError) {
-            return res.status(503).json({ success: false, error: err.message });
-        }
         console.error('[My History Sync Error]:', err.message || err);
         return res.status(500).json({
             success: false,
@@ -2500,7 +1732,7 @@ app.get('/api/admin/support/tickets', async (req, res) => {
         if (!authUser) {
             return res.status(401).json({ success: false, error: 'Authentication required' });
         }
-        if (!getEffectiveAdminEmails().includes(authUser.email.toLowerCase().trim())) {
+        if (!ADMIN_EMAILS_LIST.includes(authUser.email.toLowerCase().trim())) {
             return res.status(403).json({ success: false, error: 'Admin authorization required' });
         }
 
@@ -2531,9 +1763,6 @@ app.get('/api/admin/support/tickets', async (req, res) => {
 
         return res.status(200).json({ success: true, tickets });
     } catch (err: any) {
-        if (err instanceof MoolreStorageUnavailableError) {
-            return res.status(503).json({ success: false, error: err.message });
-        }
         console.error('[Admin Support List Error]:', err.message || err);
         return res.status(500).json({ success: false, error: 'Failed to retrieve support tickets' });
     }
@@ -2546,7 +1775,7 @@ app.patch('/api/admin/support/tickets/:ticketId', async (req, res) => {
         if (!authUser) {
             return res.status(401).json({ success: false, error: 'Authentication required' });
         }
-        if (!getEffectiveAdminEmails().includes(authUser.email.toLowerCase().trim())) {
+        if (!ADMIN_EMAILS_LIST.includes(authUser.email.toLowerCase().trim())) {
             return res.status(403).json({ success: false, error: 'Admin authorization required' });
         }
 
@@ -2581,9 +1810,6 @@ app.patch('/api/admin/support/tickets/:ticketId', async (req, res) => {
             status
         });
     } catch (err: any) {
-        if (err instanceof MoolreStorageUnavailableError) {
-            return res.status(503).json({ success: false, error: err.message });
-        }
         console.error('[Admin Support Update Error]:', err.message || err);
         return res.status(500).json({ success: false, error: 'Failed to update support ticket' });
     }
@@ -2656,7 +1882,7 @@ async function lookupAgentStoreWithUserToken(
     } catch {}
 
     // 2. If caller is an Admin, run a Firestore REST query against /agents
-    const isAdminCaller = getEffectiveAdminEmails().includes(authUser.email.toLowerCase().trim());
+    const isAdminCaller = ADMIN_EMAILS_LIST.includes(authUser.email.toLowerCase().trim());
     if (isAdminCaller) {
         for (const candidate of slugCandidates) {
             try {
@@ -2716,8 +1942,8 @@ app.get('/api/agent-store/:slug', async (req, res) => {
         let foundAgent: { id: string; agent_name: string; agent_slug: string; prices: Record<string, any> } | null = null;
         let querySucceeded = false;
 
-        // 1. If default production Firebase Admin credentials are configured, query /agents directly
-        if (isDefaultAdminFirestoreConfigured()) {
+        // 1. If Firebase Admin Service Account is configured (e.g., production), query /agents directly
+        if (admin.apps.length > 0 && process.env.FIREBASE_SERVICE_ACCOUNT) {
             try {
                 const { getFirestore: getAdminFirestore } = await import('firebase-admin/firestore');
                 const adminDb = fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
@@ -2839,9 +2065,7 @@ async function isServiceStocked(serviceId: string | null): Promise<boolean> {
                 }
             }
         }
-    } catch (e) {
-        if (e instanceof MoolreStorageUnavailableError) throw e;
-    }
+    } catch (e) {}
     return true;
 }
 
@@ -2976,9 +2200,6 @@ app.get('/api/service-status', async (req, res) => {
         }
         return res.json({ success: true, statuses: statusMap });
     } catch (err: any) {
-        if (err instanceof MoolreStorageUnavailableError) {
-            return res.status(503).json({ success: false, error: err.message });
-        }
         console.error('[Service Status Get Error]:', err.message || err);
         const fallback: Record<string, any> = {};
         for (const s of ALL_SERVICES_DEF) {
@@ -2995,7 +2216,7 @@ app.patch('/api/admin/service-status/:serviceId', async (req, res) => {
         if (!authUser) {
             return res.status(401).json({ success: false, error: 'Authentication required' });
         }
-        if (!getEffectiveAdminEmails().includes(authUser.email.toLowerCase().trim())) {
+        if (!ADMIN_EMAILS_LIST.includes(authUser.email.toLowerCase().trim())) {
             return res.status(403).json({ success: false, error: 'Admin authorization required' });
         }
 
@@ -3025,9 +2246,6 @@ app.patch('/api/admin/service-status/:serviceId', async (req, res) => {
 
         return res.json({ success: true, serviceId, status });
     } catch (err: any) {
-        if (err instanceof MoolreStorageUnavailableError) {
-            return res.status(503).json({ success: false, error: err.message });
-        }
         console.error('[Admin Service Status Update Error]:', err.message || err);
         return res.status(500).json({ success: false, error: 'Failed to update service status' });
     }
@@ -3052,116 +2270,45 @@ app.post('/api/admin/sync-payments', async (req, res) => {
         let liveGatewayChecks = 0;
         const MAX_LIVE_CHECKS = 10;
 
-        if (isMoolreStagingAdminFirestoreReady()) {
-            await moolrePaymentService.reconcilePendingEvents().catch((reconcileErr: any) => {
-                if (reconcileErr instanceof MoolreStorageUnavailableError) {
-                    throw reconcileErr;
-                }
-                console.warn('[Admin Sync Payments] Moolre pending event reconcile notice:', reconcileErr?.message || reconcileErr);
-            });
-        }
-
         for (const item of pendingOrders) {
             const orderId = String(item?.id || '').trim();
             if (!orderId) continue;
 
             const payRef = String(item?.paymentReference || '').trim();
-            const activeVerified = getActiveVerifiedPayments();
-            const activeLedger = getActiveOrderLedger();
             const cached =
-                activeVerified.get(orderId) ||
-                (payRef ? activeVerified.get(payRef) : null);
+                localVerifiedPayments.get(orderId) ||
+                (payRef ? localVerifiedPayments.get(payRef) : null);
 
             if (cached && cached.paymentStatus === 'success') {
-                const ledgerStatus = String(activeLedger.get(orderId)?.orderData?.status || '').toLowerCase().trim();
+                const ledgerStatus = String(localOrderLedger.get(orderId)?.orderData?.status || '').toLowerCase().trim();
                 const cachedStatus = String(cached.status || '').toLowerCase().trim();
                 const preservedStatus = ACTIVE_FULFILLMENT_STATUSES.has(ledgerStatus)
-                    ? activeLedger.get(orderId)!.orderData.status
+                    ? localOrderLedger.get(orderId)!.orderData.status
                     : (ACTIVE_FULFILLMENT_STATUSES.has(cachedStatus) ? cached.status : 'paid');
                 verifiedUpdates.push({
                     orderId,
                     status: preservedStatus,
                     paymentStatus: 'success',
                     paymentMethod: cached.paymentMethod || 'Paystack',
-                    payment_provider: cached.payment_provider || (String(cached.paymentMethod || '').toLowerCase().includes('moolre') ? 'moolre' : 'paystack'),
+                    payment_provider: 'paystack',
                     paymentReference: cached.paymentReference || orderId,
                     amountPaid: cached.amountPaid,
                     paymentTimestamp: cached.paymentTimestamp || new Date().toISOString(),
                     verifiedByBackend: true,
-                    ...(cached.paidAfterDeclined ? {
-                        paidAfterDeclined: true,
-                        paymentReviewRequired: true,
-                        paymentReviewStatus: cached.paymentReviewStatus || 'pending_review',
-                        paymentReviewReason: cached.paymentReviewReason || 'paid_after_declined',
-                    } : {}),
                 });
                 continue;
             }
 
-            // Skip manual MoMo direct orders (they are confirmed manually, not via gateway)
+            // Skip manual MoMo direct orders (they are confirmed manually, not via Paystack gateway)
             const methodLower = String(item?.paymentMethod || '').toLowerCase().trim();
-            const providerLower = String(item?.payment_provider || '').toLowerCase().trim();
             if (methodLower === 'momo_direct' || methodLower === 'momo' || methodLower === 'manual_momo') {
                 continue;
             }
 
-            const isMoolreOrder =
-                providerLower === 'moolre' ||
-                methodLower.includes('moolre') ||
-                payRef.startsWith('DGN_MLR_');
-
-            // Live gateway verification for recent pending orders (within 48h)
+            // Live Paystack verification for recent pending orders (within 48h)
             const ageMs = item?.createdAtMs ? (Date.now() - Number(item.createdAtMs)) : 0;
             if (ageMs > 48 * 60 * 60 * 1000) continue;
             if (liveGatewayChecks >= MAX_LIVE_CHECKS) continue;
-
-            if (isMoolreOrder) {
-                if (!isMoolreStagingAdminFirestoreReady()) {
-                    continue;
-                }
-                const moolreRef = String(
-                    item?.moolreExternalRef ||
-                    item?.externalReference ||
-                    payRef ||
-                    getActiveOrderLedger().get(orderId)?.orderData?.externalReference ||
-                    ''
-                ).trim();
-                if (!moolreRef) {
-                    continue;
-                }
-                liveGatewayChecks++;
-                const verifyOut = await moolrePaymentService.verifyAndSyncPayment({
-                    orderId,
-                    externalref: moolreRef,
-                    source: 'admin_sync',
-                });
-                const vBody = verifyOut.body || {};
-                if (verifyOut.statusCode === 200 && vBody.verified) {
-                    verifiedUpdates.push({
-                        orderId,
-                        status: vBody.status || 'paid',
-                        paymentStatus: 'success',
-                        paymentMethod: vBody.paymentMethod || 'Moolre Mobile Money',
-                        payment_provider: 'moolre',
-                        paymentReference: moolreRef,
-                        amountPaid: vBody.amountPaid,
-                        paymentTimestamp: new Date().toISOString(),
-                        verifiedByBackend: true,
-                        ...(vBody.paidAfterDeclined ? {
-                            paidAfterDeclined: true,
-                            paymentReviewRequired: true,
-                            paymentReviewStatus: 'pending_review',
-                            paymentReviewReason: 'paid_after_declined',
-                        } : {}),
-                    });
-                }
-                continue;
-            }
-
-            if (isMoolreStagingMode()) {
-                // Strict staging isolation: never invoke Paystack verification in MOOLRE_STAGING_MODE
-                continue;
-            }
 
             liveGatewayChecks++;
             let verifyResult = await verifyPaystackReference(orderId);
@@ -3182,9 +2329,9 @@ app.post('/api/admin/sync-payments', async (req, res) => {
                     continue;
                 }
 
-                const ledgerStatus = String(getActiveOrderLedger().get(orderId)?.orderData?.status || '').toLowerCase().trim();
+                const ledgerStatus = String(localOrderLedger.get(orderId)?.orderData?.status || '').toLowerCase().trim();
                 const preservedStatus = ACTIVE_FULFILLMENT_STATUSES.has(ledgerStatus)
-                    ? getActiveOrderLedger().get(orderId)!.orderData.status
+                    ? localOrderLedger.get(orderId)!.orderData.status
                     : 'paid';
 
                 const updatePayload = {
@@ -3206,7 +2353,7 @@ app.post('/api/admin/sync-payments', async (req, res) => {
         // Also surface any recent server-ledger orders not yet present in Firestore
         const missingOrders: any[] = [];
         const cutoffMs = Date.now() - 48 * 60 * 60 * 1000;
-        for (const entry of getActiveOrderLedger().values()) {
+        for (const entry of localOrderLedger.values()) {
             if (!entry?.id || knownOrderIds.has(entry.id)) continue;
             if ((entry.savedAtMs || 0) < cutoffMs) continue;
             const merged = getMergedOrderData(entry.id, entry.orderData) || entry.orderData;
@@ -3223,9 +2370,6 @@ app.post('/api/admin/sync-payments', async (req, res) => {
             missingOrders
         });
     } catch (err: any) {
-        if (err instanceof MoolreStorageUnavailableError) {
-            return res.status(503).json({ success: false, error: err.message });
-        }
         console.error('[Admin Sync Payments Error]:', err.message || err);
         return res.status(500).json({ success: false, error: 'Failed to sync pending payments' });
     }
@@ -3258,11 +2402,7 @@ const ORDER_FULFILLMENT_STATUS_MAP: Record<string, string> = {
 
 const orderStatusLocks = new Map<string, Promise<void>>();
 
-async function withOrderUpdateLock<T>(
-    orderId: string,
-    fn: (lease: OrderLockLease) => Promise<T>,
-    options?: { operation?: string; requireMoolreDistributedLock?: boolean }
-): Promise<T> {
+async function withOrderUpdateLock<T>(orderId: string, fn: () => Promise<T>): Promise<T> {
     const prev = orderStatusLocks.get(orderId) || Promise.resolve();
     let release!: () => void;
     const current = new Promise<void>((resolve) => {
@@ -3272,34 +2412,7 @@ async function withOrderUpdateLock<T>(
     orderStatusLocks.set(orderId, chained);
     try {
         await prev.catch(() => {});
-        const useMoolreDistributedLock = options?.requireMoolreDistributedLock
-            ? isAdminFirestoreConfigured()
-            : isMoolreStagingAdminFirestoreReady();
-        if (useMoolreDistributedLock) {
-            return await runWithDistributedOrderLease(
-                orderId,
-                options?.operation || 'order_lock',
-                fn
-            );
-        }
-        if (isMoolreStagingMode() || options?.requireMoolreDistributedLock) {
-            throw new MoolreStorageUnavailableError(
-                options?.requireMoolreDistributedLock
-                    ? 'Distributed order lock unavailable: dedicated moolre-staging Firestore is not configured.'
-                    : 'Distributed order lock unavailable in MOOLRE_STAGING_MODE: dedicated moolre-staging Firestore is not configured.'
-            );
-        }
-        const localLease: OrderLockLease = {
-            orderId,
-            ownerToken: `local_${crypto.randomUUID()}`,
-            generation: 0,
-            leaseExpiresAtMs: Date.now() + 20_000,
-            distributed: false,
-            aborted: false,
-            isExpired: () => localLease.aborted || Date.now() >= localLease.leaseExpiresAtMs,
-            assertValid: () => {},
-        };
-        return await fn(localLease);
+        return await fn();
     } finally {
         release();
         if (orderStatusLocks.get(orderId) === chained) {
@@ -3355,7 +2468,7 @@ async function getAdminFirestoreDoc(
     docId: string,
     idToken: string
 ): Promise<{ exists: boolean; id: string; data: Record<string, any>; updateTime?: string }> {
-    if (isDefaultAdminFirestoreConfigured()) {
+    if (admin.apps.length > 0 && process.env.FIREBASE_SERVICE_ACCOUNT) {
         const { getFirestore: getAdminFirestore } = await import('firebase-admin/firestore');
         const adminDb =
             fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
@@ -3406,7 +2519,7 @@ async function patchAdminFirestoreDoc(
     expectedUpdateTime?: string
 ): Promise<{ id: string; data: Record<string, any>; updateTime?: string }> {
     const fieldKeys = Object.keys(updates).filter((k) => updates[k] !== undefined);
-    if (isDefaultAdminFirestoreConfigured()) {
+    if (admin.apps.length > 0 && process.env.FIREBASE_SERVICE_ACCOUNT) {
         const { getFirestore: getAdminFirestore, Timestamp: AdminTimestamp } = await import('firebase-admin/firestore');
         const adminDb =
             fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
@@ -3489,7 +2602,7 @@ async function upsertAdminFirestoreDoc(
     idToken: string
 ): Promise<{ id: string; data: Record<string, any>; updateTime?: string }> {
     const fieldKeys = Object.keys(updates).filter((k) => updates[k] !== undefined);
-    if (isDefaultAdminFirestoreConfigured()) {
+    if (admin.apps.length > 0 && process.env.FIREBASE_SERVICE_ACCOUNT) {
         const { getFirestore: getAdminFirestore, Timestamp: AdminTimestamp } = await import('firebase-admin/firestore');
         const adminDb =
             fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
@@ -3625,7 +2738,7 @@ async function handleAdminUpdateChristmasSettings(req: express.Request, res: exp
         if (!authUser) {
             return res.status(401).json({ success: false, error: 'Authentication required' });
         }
-        if (!getEffectiveAdminEmails().includes(authUser.email.toLowerCase().trim())) {
+        if (!ADMIN_EMAILS_LIST.includes(authUser.email.toLowerCase().trim())) {
             return res.status(403).json({ success: false, error: 'Admin authorization required' });
         }
 
@@ -3666,7 +2779,7 @@ async function incrementAdminAgentProfitBalance(
 ): Promise<void> {
     if (!agentId || !Number.isFinite(deltaAmount) || deltaAmount === 0) return;
 
-    if (isDefaultAdminFirestoreConfigured()) {
+    if (admin.apps.length > 0 && process.env.FIREBASE_SERVICE_ACCOUNT) {
         const { getFirestore: getAdminFirestore, FieldValue } = await import('firebase-admin/firestore');
         const adminDb =
             fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
@@ -3720,212 +2833,13 @@ const serverAdminOrderOps = {
     incrementAgentProfit: incrementAdminAgentProfitBalance,
 };
 
-async function executeFencedAdminOrderUpdate(params: {
-    orderId: string;
-    requestedStatus: string;
-    baseFulfillmentUpdatedAtMs: number;
-    agentUnlockAction?: 'grant' | 'relock';
-    revertAgentProfit: boolean;
-    adminEmail: string;
-    lease: OrderLockLease;
-}) {
-    const {
-        orderId,
-        requestedStatus,
-        baseFulfillmentUpdatedAtMs,
-        agentUnlockAction,
-        revertAgentProfit,
-        adminEmail,
-        lease,
-    } = params;
-
-    const db = await getMoolreDbAdapter();
-    const txOutcome = await db.runTransaction(async (tx) => {
-        await verifyFencingLeaseInTx(tx, db, orderId, lease);
-
-        const orderRef = db.doc('orders', orderId);
-        const agentOrderRef = db.doc('agent_orders', orderId);
-        const efOrderRef = db.doc('efootballOrders', orderId);
-
-        const [existingSnap, agentOrderSnap, efOrderSnap] = await Promise.all([
-            tx.get(orderRef),
-            tx.get(agentOrderRef),
-            tx.get(efOrderRef),
-        ]);
-
-        if (!existingSnap.exists) {
-            return { statusCode: 404 as const, body: { success: false, error: `Order ${orderId} not found in Firestore` } };
-        }
-
-        const existingData = existingSnap.data() || {};
-        const existingFulfillUpdatedMs = Number(existingData.fulfillmentUpdatedAtMs || 0);
-        if (
-            baseFulfillmentUpdatedAtMs > 0 &&
-            existingFulfillUpdatedMs > baseFulfillmentUpdatedAtMs &&
-            String(existingData.status || '').toLowerCase().trim() !== requestedStatus
-        ) {
-            return {
-                statusCode: 409 as const,
-                body: {
-                    success: false,
-                    conflict: true,
-                    error: 'Order was updated more recently in the database. Latest status preserved.',
-                    order: { id: orderId, ...existingData },
-                },
-            };
-        }
-
-        const targetUserId = String(existingData.userId || '').trim();
-        const shouldReadUser =
-            Boolean(targetUserId) &&
-            (agentUnlockAction === 'grant' ||
-                agentUnlockAction === 'relock' ||
-                (requestedStatus === 'delivered' && existingData.bundle === 'AGENT ACCESS UNLOCK'));
-        const userRef = shouldReadUser ? db.doc('users', targetUserId) : null;
-        const userSnap = userRef ? await tx.get(userRef) : null;
-
-        const agentIdVal = String(existingData.agent_id || existingData.agentId || '').trim();
-        const agentProfitVal = Number(existingData.agent_profit || existingData.profit || 0);
-        const isAlreadyCredited = existingData.profit_credited === true || existingData.profitAwarded === true;
-        const willCreditProfit = requestedStatus === 'delivered' && Boolean(agentIdVal) && agentProfitVal > 0 && !isAlreadyCredited;
-        const willRevertProfit = revertAgentProfit && Boolean(agentIdVal) && agentProfitVal > 0;
-
-        const agentRef = (willCreditProfit || willRevertProfit) && agentIdVal ? db.doc('agents', agentIdVal) : null;
-        const agentSnap = agentRef ? await tx.get(agentRef) : null;
-
-        const fulfillmentStatus = ORDER_FULFILLMENT_STATUS_MAP[requestedStatus] || requestedStatus.toUpperCase();
-        const nowIso = new Date().toISOString();
-        const nextFulfillmentUpdatedAtMs = Math.max(Date.now(), existingFulfillUpdatedMs + 1);
-
-        const existingRawStatus = String(existingData.status || '').toLowerCase().trim();
-        const existingPayStatus = String(existingData.paymentStatus || '').toLowerCase().trim();
-        const preservedPaymentStatus =
-            existingPayStatus ||
-            (existingRawStatus === 'paid' || existingRawStatus === 'success' || existingRawStatus === 'successful'
-                ? 'success'
-                : undefined);
-
-        const orderUpdates: Record<string, any> = {
-            status: requestedStatus,
-            fulfillmentStatus,
-            adminStatus: fulfillmentStatus,
-            fulfillmentUpdatedAtMs: nextFulfillmentUpdatedAtMs,
-            updatedAt: db.serverTimestamp(),
-            updatedBy: adminEmail,
-            ...(preservedPaymentStatus && !existingData.paymentStatus ? { paymentStatus: preservedPaymentStatus } : {}),
-        };
-
-        if (revertAgentProfit) {
-            orderUpdates.profit_credited = false;
-            orderUpdates.profitAwarded = false;
-        }
-
-        let profitCredited = 0;
-        let profitReverted = 0;
-        if (willCreditProfit) {
-            orderUpdates.profit_credited = true;
-            orderUpdates.profitAwarded = true;
-            if (agentRef && agentSnap?.exists) {
-                tx.update(agentRef, { profit_balance: db.increment(agentProfitVal) });
-            }
-            profitCredited = agentProfitVal;
-        } else if (willRevertProfit) {
-            if (agentRef && agentSnap?.exists) {
-                tx.update(agentRef, { profit_balance: db.increment(-agentProfitVal) });
-            }
-            profitReverted = agentProfitVal;
-        }
-
-        tx.update(orderRef, orderUpdates);
-
-        if (agentOrderSnap.exists) {
-            tx.update(agentOrderRef, {
-                status: requestedStatus,
-                fulfillmentStatus,
-                adminStatus: fulfillmentStatus,
-                fulfillmentUpdatedAtMs: nextFulfillmentUpdatedAtMs,
-                ...(willCreditProfit ? { profit_credited: true } : {}),
-                ...(revertAgentProfit ? { profit_credited: false } : {}),
-            });
-        }
-
-        if (efOrderSnap.exists) {
-            tx.update(efOrderRef, {
-                status: requestedStatus,
-                fulfillmentStatus,
-                adminStatus: fulfillmentStatus,
-                fulfillmentUpdatedAtMs: nextFulfillmentUpdatedAtMs,
-                updatedAt: db.serverTimestamp(),
-            });
-        }
-
-        let agentUnlocked = false;
-        let agentRelocked = false;
-        if (userRef && userSnap?.exists) {
-            if (agentUnlockAction === 'grant' || (requestedStatus === 'delivered' && existingData.bundle === 'AGENT ACCESS UNLOCK')) {
-                tx.update(userRef, { isAgent: true });
-                agentUnlocked = true;
-            } else if (agentUnlockAction === 'relock') {
-                tx.update(userRef, { isAgent: false });
-                agentRelocked = true;
-            }
-        }
-
-        const confirmedOrderData: Record<string, any> = {
-            id: orderId,
-            ...existingData,
-            ...orderUpdates,
-            updatedAt: nowIso,
-        };
-
-        return {
-            statusCode: 200 as const,
-            confirmedOrderData,
-            fulfillmentStatus,
-            nextFulfillmentUpdatedAtMs,
-            agentUnlocked,
-            agentRelocked,
-            profitCredited,
-            profitReverted,
-        };
-    });
-
-    if (txOutcome.statusCode !== 200) {
-        return { statusCode: txOutcome.statusCode, body: txOutcome.body };
-    }
-
-    recordAdminOrderStatusInLedger(orderId, {
-        status: txOutcome.confirmedOrderData.status || requestedStatus,
-        fulfillmentStatus: txOutcome.fulfillmentStatus,
-        adminStatus: txOutcome.fulfillmentStatus,
-        fulfillmentUpdatedAtMs: txOutcome.nextFulfillmentUpdatedAtMs,
-        ...(txOutcome.confirmedOrderData.paymentStatus ? { paymentStatus: txOutcome.confirmedOrderData.paymentStatus } : {}),
-        ...(txOutcome.confirmedOrderData.profit_credited !== undefined ? { profit_credited: txOutcome.confirmedOrderData.profit_credited } : {}),
-        ...(txOutcome.confirmedOrderData.profitAwarded !== undefined ? { profitAwarded: txOutcome.confirmedOrderData.profitAwarded } : {}),
-    });
-
-    return {
-        statusCode: 200,
-        body: {
-            success: true,
-            confirmed: true,
-            orderId,
-            order: txOutcome.confirmedOrderData,
-            agentUnlocked: txOutcome.agentUnlocked,
-            agentRelocked: txOutcome.agentRelocked,
-            profitCredited: txOutcome.profitCredited,
-            profitReverted: txOutcome.profitReverted,
-        },
-    };
-}
-
 async function handleAdminUpdateOrderStatus(req: express.Request, res: express.Response) {
     try {
         const authUser = await verifyRequestUser(req);
         if (!authUser) {
             return res.status(401).json({ success: false, error: 'Authentication required' });
         }
-        if (!getEffectiveAdminEmails().includes(authUser.email.toLowerCase().trim())) {
+        if (!ADMIN_EMAILS_LIST.includes(authUser.email.toLowerCase().trim())) {
             return res.status(403).json({ success: false, error: 'Admin authorization required' });
         }
 
@@ -3947,213 +2861,185 @@ async function handleAdminUpdateOrderStatus(req: express.Request, res: express.R
         const agentUnlockAction = req.body?.agentUnlockAction as 'grant' | 'relock' | undefined;
         const revertAgentProfit = Boolean(req.body?.revertAgentProfit);
 
-        const result = await withOrderUpdateLock(
-            orderId,
-            async (lease) => {
-                if (lease.distributed && isMoolreStagingAdminFirestoreReady()) {
-                    return executeFencedAdminOrderUpdate({
-                        orderId,
-                        requestedStatus,
-                        baseFulfillmentUpdatedAtMs,
-                        agentUnlockAction,
-                        revertAgentProfit,
-                        adminEmail: authUser.email,
-                        lease,
-                    });
-                }
+        const result = await withOrderUpdateLock(orderId, async () => {
+            const existingSnap = await serverAdminOrderOps.getDoc('orders', orderId, idToken);
+            if (!existingSnap.exists) {
+                return { statusCode: 404, body: { success: false, error: `Order ${orderId} not found in Firestore` } };
+            }
 
-                if (isMoolreStagingMode()) {
-                    throw new MoolreStorageUnavailableError(
-                        'Admin order updates in MOOLRE_STAGING_MODE require distributed moolre-staging Firestore storage.'
+            const existingData = existingSnap.data || {};
+            const existingFulfillUpdatedMs = Number(existingData.fulfillmentUpdatedAtMs || 0);
+            if (
+                baseFulfillmentUpdatedAtMs > 0 &&
+                existingFulfillUpdatedMs > baseFulfillmentUpdatedAtMs &&
+                String(existingData.status || '').toLowerCase().trim() !== requestedStatus
+            ) {
+                return {
+                    statusCode: 409,
+                    body: {
+                        success: false,
+                        conflict: true,
+                        error: 'Order was updated more recently in the database. Latest status preserved.',
+                        order: { id: orderId, ...existingData },
+                    },
+                };
+            }
+
+            const fulfillmentStatus = ORDER_FULFILLMENT_STATUS_MAP[requestedStatus] || requestedStatus.toUpperCase();
+            const nowIso = new Date().toISOString();
+            const nextFulfillmentUpdatedAtMs = Math.max(Date.now(), existingFulfillUpdatedMs + 1);
+
+            // Preserve paymentStatus separately from fulfillment status
+            const existingRawStatus = String(existingData.status || '').toLowerCase().trim();
+            const existingPayStatus = String(existingData.paymentStatus || '').toLowerCase().trim();
+            const preservedPaymentStatus =
+                existingPayStatus ||
+                (existingRawStatus === 'paid' || existingRawStatus === 'success' || existingRawStatus === 'successful'
+                    ? 'success'
+                    : undefined);
+
+            const orderUpdates: Record<string, any> = {
+                status: requestedStatus,
+                fulfillmentStatus,
+                adminStatus: fulfillmentStatus,
+                fulfillmentUpdatedAtMs: nextFulfillmentUpdatedAtMs,
+                updatedAt: { __firestoreTimestamp: nowIso },
+                updatedBy: authUser.email,
+                ...(preservedPaymentStatus && !existingData.paymentStatus ? { paymentStatus: preservedPaymentStatus } : {}),
+            };
+
+            if (revertAgentProfit) {
+                orderUpdates.profit_credited = false;
+                orderUpdates.profitAwarded = false;
+            }
+
+            const patchedOrder = await serverAdminOrderOps.patchDoc(
+                'orders',
+                orderId,
+                orderUpdates,
+                idToken,
+                existingSnap.updateTime
+            );
+
+            let confirmedOrderData: Record<string, any> = {
+                id: patchedOrder.id,
+                ...patchedOrder.data,
+            };
+
+            // Sync agent_orders if document exists
+            try {
+                const agentOrderSnap = await serverAdminOrderOps.getDoc('agent_orders', orderId, idToken);
+                if (agentOrderSnap.exists) {
+                    const agentOrderUpdates: Record<string, any> = {
+                        status: requestedStatus,
+                        fulfillmentStatus,
+                        adminStatus: fulfillmentStatus,
+                        fulfillmentUpdatedAtMs: nextFulfillmentUpdatedAtMs,
+                        ...(revertAgentProfit ? { profit_credited: false } : {}),
+                    };
+                    await serverAdminOrderOps.patchDoc(
+                        'agent_orders',
+                        orderId,
+                        agentOrderUpdates,
+                        idToken,
+                        agentOrderSnap.updateTime
                     );
                 }
+            } catch (agentOrderErr: any) {
+                console.warn(`[Admin Order Status] agent_orders sync notice for ${orderId}:`, agentOrderErr?.message || agentOrderErr);
+            }
 
-                const existingSnap = await serverAdminOrderOps.getDoc('orders', orderId, idToken);
-                if (!existingSnap.exists) {
-                    return { statusCode: 404, body: { success: false, error: `Order ${orderId} not found in Firestore` } };
-                }
-
-                const existingData = existingSnap.data || {};
-                const existingFulfillUpdatedMs = Number(existingData.fulfillmentUpdatedAtMs || 0);
-                if (
-                    baseFulfillmentUpdatedAtMs > 0 &&
-                    existingFulfillUpdatedMs > baseFulfillmentUpdatedAtMs &&
-                    String(existingData.status || '').toLowerCase().trim() !== requestedStatus
-                ) {
-                    return {
-                        statusCode: 409,
-                        body: {
-                            success: false,
-                            conflict: true,
-                            error: 'Order was updated more recently in the database. Latest status preserved.',
-                            order: { id: orderId, ...existingData },
-                        },
-                    };
-                }
-
-                const fulfillmentStatus = ORDER_FULFILLMENT_STATUS_MAP[requestedStatus] || requestedStatus.toUpperCase();
-                const nowIso = new Date().toISOString();
-                const nextFulfillmentUpdatedAtMs = Math.max(Date.now(), existingFulfillUpdatedMs + 1);
-
-                // Preserve paymentStatus separately from fulfillment status
-                const existingRawStatus = String(existingData.status || '').toLowerCase().trim();
-                const existingPayStatus = String(existingData.paymentStatus || '').toLowerCase().trim();
-                const preservedPaymentStatus =
-                    existingPayStatus ||
-                    (existingRawStatus === 'paid' || existingRawStatus === 'success' || existingRawStatus === 'successful'
-                        ? 'success'
-                        : undefined);
-
-                const orderUpdates: Record<string, any> = {
-                    status: requestedStatus,
-                    fulfillmentStatus,
-                    adminStatus: fulfillmentStatus,
-                    fulfillmentUpdatedAtMs: nextFulfillmentUpdatedAtMs,
-                    updatedAt: { __firestoreTimestamp: nowIso },
-                    updatedBy: authUser.email,
-                    ...(preservedPaymentStatus && !existingData.paymentStatus ? { paymentStatus: preservedPaymentStatus } : {}),
-                };
-
-                if (revertAgentProfit) {
-                    orderUpdates.profit_credited = false;
-                    orderUpdates.profitAwarded = false;
-                }
-
-                const patchedOrder = await serverAdminOrderOps.patchDoc(
-                    'orders',
-                    orderId,
-                    orderUpdates,
-                    idToken,
-                    existingSnap.updateTime
-                );
-
-                let confirmedOrderData: Record<string, any> = {
-                    id: patchedOrder.id,
-                    ...patchedOrder.data,
-                };
-
-                // Sync agent_orders if document exists
-                try {
-                    const agentOrderSnap = await serverAdminOrderOps.getDoc('agent_orders', orderId, idToken);
-                    if (agentOrderSnap.exists) {
-                        const agentOrderUpdates: Record<string, any> = {
+            // Sync efootballOrders if document exists
+            try {
+                const efOrderSnap = await serverAdminOrderOps.getDoc('efootballOrders', orderId, idToken);
+                if (efOrderSnap.exists) {
+                    await serverAdminOrderOps.patchDoc(
+                        'efootballOrders',
+                        orderId,
+                        {
                             status: requestedStatus,
                             fulfillmentStatus,
                             adminStatus: fulfillmentStatus,
                             fulfillmentUpdatedAtMs: nextFulfillmentUpdatedAtMs,
-                            ...(revertAgentProfit ? { profit_credited: false } : {}),
-                        };
-                        await serverAdminOrderOps.patchDoc(
-                            'agent_orders',
-                            orderId,
-                            agentOrderUpdates,
-                            idToken,
-                            agentOrderSnap.updateTime
-                        );
-                    }
-                } catch (agentOrderErr: any) {
-                    console.warn(`[Admin Order Status] agent_orders sync notice for ${orderId}:`, agentOrderErr?.message || agentOrderErr);
-                }
-
-                // Sync efootballOrders if document exists
-                try {
-                    const efOrderSnap = await serverAdminOrderOps.getDoc('efootballOrders', orderId, idToken);
-                    if (efOrderSnap.exists) {
-                        await serverAdminOrderOps.patchDoc(
-                            'efootballOrders',
-                            orderId,
-                            {
-                                status: requestedStatus,
-                                fulfillmentStatus,
-                                adminStatus: fulfillmentStatus,
-                                fulfillmentUpdatedAtMs: nextFulfillmentUpdatedAtMs,
-                                updatedAt: { __firestoreTimestamp: nowIso },
-                            },
-                            idToken,
-                            efOrderSnap.updateTime
-                        );
-                    }
-                } catch (efErr: any) {
-                    console.warn(`[Admin Order Status] efootballOrders sync notice for ${orderId}:`, efErr?.message || efErr);
-                }
-
-                // Handle Agent Access Unlock / Relock
-                let agentUnlocked = false;
-                let agentRelocked = false;
-                const targetUserId = String(existingData.userId || '').trim();
-                if (targetUserId && (agentUnlockAction === 'grant' || (requestedStatus === 'delivered' && existingData.bundle === 'AGENT ACCESS UNLOCK'))) {
-                    await serverAdminOrderOps.patchDoc('users', targetUserId, { isAgent: true }, idToken);
-                    agentUnlocked = true;
-                } else if (targetUserId && agentUnlockAction === 'relock') {
-                    await serverAdminOrderOps.patchDoc('users', targetUserId, { isAgent: false }, idToken);
-                    agentRelocked = true;
-                }
-
-                // Handle Agent profit crediting or reverting atomically
-                let profitCredited = 0;
-                let profitReverted = 0;
-                const agentIdVal = String(existingData.agent_id || existingData.agentId || '').trim();
-                const agentProfitVal = Number(existingData.agent_profit || existingData.profit || 0);
-                const isAlreadyCredited = existingData.profit_credited === true || existingData.profitAwarded === true;
-
-                if (requestedStatus === 'delivered' && agentIdVal && agentProfitVal > 0 && !isAlreadyCredited) {
-                    await serverAdminOrderOps.incrementAgentProfit(agentIdVal, agentProfitVal, idToken);
-                    const profitPatched = await serverAdminOrderOps.patchDoc(
-                        'orders',
-                        orderId,
-                        { profit_credited: true, profitAwarded: true },
-                        idToken
+                            updatedAt: { __firestoreTimestamp: nowIso },
+                        },
+                        idToken,
+                        efOrderSnap.updateTime
                     );
-                    confirmedOrderData = { id: profitPatched.id, ...profitPatched.data };
-                    try {
-                        const agentOrderSnap = await serverAdminOrderOps.getDoc('agent_orders', orderId, idToken);
-                        if (agentOrderSnap.exists) {
-                            await serverAdminOrderOps.patchDoc('agent_orders', orderId, { profit_credited: true }, idToken);
-                        }
-                    } catch {}
-                    profitCredited = agentProfitVal;
-                } else if (revertAgentProfit && agentIdVal && agentProfitVal > 0) {
-                    await serverAdminOrderOps.incrementAgentProfit(agentIdVal, -agentProfitVal, idToken);
-                    profitReverted = agentProfitVal;
                 }
+            } catch (efErr: any) {
+                console.warn(`[Admin Order Status] efootballOrders sync notice for ${orderId}:`, efErr?.message || efErr);
+            }
 
-                // Keep server-side localOrderLedger & localVerifiedPayments in sync so background sync never reverts status
-                recordAdminOrderStatusInLedger(orderId, {
-                    status: confirmedOrderData.status || requestedStatus,
-                    fulfillmentStatus: confirmedOrderData.fulfillmentStatus || fulfillmentStatus,
-                    adminStatus: confirmedOrderData.adminStatus || fulfillmentStatus,
-                    fulfillmentUpdatedAtMs: confirmedOrderData.fulfillmentUpdatedAtMs || nextFulfillmentUpdatedAtMs,
-                    ...(confirmedOrderData.paymentStatus ? { paymentStatus: confirmedOrderData.paymentStatus } : {}),
-                    ...(confirmedOrderData.profit_credited !== undefined ? { profit_credited: confirmedOrderData.profit_credited } : {}),
-                    ...(confirmedOrderData.profitAwarded !== undefined ? { profitAwarded: confirmedOrderData.profitAwarded } : {}),
-                });
+            // Handle Agent Access Unlock / Relock
+            let agentUnlocked = false;
+            let agentRelocked = false;
+            const targetUserId = String(existingData.userId || '').trim();
+            if (targetUserId && (agentUnlockAction === 'grant' || (requestedStatus === 'delivered' && existingData.bundle === 'AGENT ACCESS UNLOCK'))) {
+                await serverAdminOrderOps.patchDoc('users', targetUserId, { isAgent: true }, idToken);
+                agentUnlocked = true;
+            } else if (targetUserId && agentUnlockAction === 'relock') {
+                await serverAdminOrderOps.patchDoc('users', targetUserId, { isAgent: false }, idToken);
+                agentRelocked = true;
+            }
 
-                return {
-                    statusCode: 200,
-                    body: {
-                        success: true,
-                        confirmed: true,
-                        orderId,
-                        order: confirmedOrderData,
-                        agentUnlocked,
-                        agentRelocked,
-                        profitCredited,
-                        profitReverted,
-                    },
-                };
-            },
-            { operation: 'admin_order_status_update' }
-        );
+            // Handle Agent profit crediting or reverting atomically
+            let profitCredited = 0;
+            let profitReverted = 0;
+            const agentIdVal = String(existingData.agent_id || existingData.agentId || '').trim();
+            const agentProfitVal = Number(existingData.agent_profit || existingData.profit || 0);
+            const isAlreadyCredited = existingData.profit_credited === true || existingData.profitAwarded === true;
+
+            if (requestedStatus === 'delivered' && agentIdVal && agentProfitVal > 0 && !isAlreadyCredited) {
+                await serverAdminOrderOps.incrementAgentProfit(agentIdVal, agentProfitVal, idToken);
+                const profitPatched = await serverAdminOrderOps.patchDoc(
+                    'orders',
+                    orderId,
+                    { profit_credited: true, profitAwarded: true },
+                    idToken
+                );
+                confirmedOrderData = { id: profitPatched.id, ...profitPatched.data };
+                try {
+                    const agentOrderSnap = await serverAdminOrderOps.getDoc('agent_orders', orderId, idToken);
+                    if (agentOrderSnap.exists) {
+                        await serverAdminOrderOps.patchDoc('agent_orders', orderId, { profit_credited: true }, idToken);
+                    }
+                } catch {}
+                profitCredited = agentProfitVal;
+            } else if (revertAgentProfit && agentIdVal && agentProfitVal > 0) {
+                await serverAdminOrderOps.incrementAgentProfit(agentIdVal, -agentProfitVal, idToken);
+                profitReverted = agentProfitVal;
+            }
+
+            // Keep server-side localOrderLedger & localVerifiedPayments in sync so background sync never reverts status
+            recordAdminOrderStatusInLedger(orderId, {
+                status: confirmedOrderData.status || requestedStatus,
+                fulfillmentStatus: confirmedOrderData.fulfillmentStatus || fulfillmentStatus,
+                adminStatus: confirmedOrderData.adminStatus || fulfillmentStatus,
+                fulfillmentUpdatedAtMs: confirmedOrderData.fulfillmentUpdatedAtMs || nextFulfillmentUpdatedAtMs,
+                ...(confirmedOrderData.paymentStatus ? { paymentStatus: confirmedOrderData.paymentStatus } : {}),
+                ...(confirmedOrderData.profit_credited !== undefined ? { profit_credited: confirmedOrderData.profit_credited } : {}),
+                ...(confirmedOrderData.profitAwarded !== undefined ? { profitAwarded: confirmedOrderData.profitAwarded } : {}),
+            });
+
+            return {
+                statusCode: 200,
+                body: {
+                    success: true,
+                    confirmed: true,
+                    orderId,
+                    order: confirmedOrderData,
+                    agentUnlocked,
+                    agentRelocked,
+                    profitCredited,
+                    profitReverted,
+                },
+            };
+        });
 
         return res.status(result.statusCode).json(result.body);
     } catch (err: any) {
-        if (err instanceof MoolreStorageUnavailableError) {
-            return res.status(503).json({
-                success: false,
-                error: err.message,
-            });
-        }
-        const httpStatus = err instanceof FencingLockError ? 409 : Number(err?.httpStatus || 500);
+        const httpStatus = Number(err?.httpStatus || 500);
         const safeStatus = httpStatus === 409 || httpStatus === 412 ? 409 : httpStatus >= 400 && httpStatus < 500 ? httpStatus : 500;
         console.error(`[Admin Order Status Update Error] orderId=${req.params?.orderId}:`, err?.message || err);
         return res.status(safeStatus).json({
@@ -4748,10 +3634,7 @@ async function updateFirestoreOrderPaymentStatus(
                         : paymentStatus;
                 await updateFirestoreDoc('agent_orders', targetId, {
                     status: preservedAgentStatus,
-                    paymentStatus: paymentStatus,
-                    ...(extraMeta?.payment_provider ? { payment_provider: extraMeta.payment_provider } : {}),
-                    ...(extraMeta?.paymentMethod ? { paymentMethod: extraMeta.paymentMethod } : {}),
-                    ...(extraMeta?.paymentReference ? { paymentReference: extraMeta.paymentReference } : {}),
+                    paymentStatus: paymentStatus
                 });
                 console.log(`[Server Firestore] Successfully updated agent_orders document ${targetId} to status: ${preservedAgentStatus}`);
             }
@@ -4785,9 +3668,6 @@ async function updateFirestoreOrderPaymentStatus(
                         status: newEfStatus,
                         fulfillmentStatus: newFulfillmentStatus,
                         adminStatus: newFulfillmentStatus,
-                        ...(extraMeta?.payment_provider ? { payment_provider: extraMeta.payment_provider } : {}),
-                        ...(extraMeta?.paymentMethod ? { paymentMethod: extraMeta.paymentMethod } : {}),
-                        ...(extraMeta?.paymentReference ? { paymentReference: extraMeta.paymentReference } : {}),
                         ...(paymentStatus === "success" && !efData?.paidAt ? { paidAt: clientServerTimestamp() } : {}),
                         updatedAt: clientServerTimestamp()
                     });
@@ -5318,7 +4198,7 @@ async function handlePaystackVerificationRequest(req: express.Request, res: expr
             success: true,
             message: "Payment Verified Successfully ✅",
             verified: true,
-            verifiedPayment: getActiveVerifiedPayments().get(resolvedId) || {
+            verifiedPayment: localVerifiedPayments.get(resolvedId) || {
                 orderId: resolvedId,
                 status: ACTIVE_FULFILLMENT_STATUSES.has(String(existingData?.status || '').toLowerCase().trim()) ? existingData.status : 'paid',
                 paymentStatus: 'success',
@@ -5537,213 +4417,6 @@ app.post('/api/paystack-webhook', async (req, res) => {
         return res.status(500).json({ status: false, error: err.message || 'Internal webhook error' });
     }
 });
-
-// ============================================================================
-// MOOLRE MOBILE MONEY COLLECTION INTEGRATION (Second Provider Alongside Paystack)
-// ============================================================================
-
-const moolreHttpClient: MoolreHttpClient = {
-    post: (url: string, data?: any, config?: any) => defaultMoolreHttpClient.post(url, data, config),
-};
-
-async function moolreCreditReferralAtomicHelper(orderId: string, orderData: any): Promise<void> {
-    const referralCode = orderData?.referredBy;
-    const purchaserUid = orderData?.userId;
-    if (!referralCode || !purchaserUid) {
-        // Permanent business-rule skip: order has no referral attribution
-        return;
-    }
-
-    const cleanRefCode = String(referralCode).trim().toUpperCase();
-    const db = await getMoolreDbAdapter();
-    const matches = await db.queryWhereEqual('users', 'referralCode', cleanRefCode, 1);
-    if (!matches.length) {
-        // Permanent business-rule skip: referral code does not match any referrer account
-        return;
-    }
-
-    const referrerUid = matches[0].id;
-    if (!referrerUid || referrerUid === purchaserUid) {
-        // Permanent business-rule skip: invalid or self-referral
-        return;
-    }
-
-    const referralRecordId = `ref_${referrerUid}_${purchaserUid}`;
-    await db.runTransaction(async (tx) => {
-        const refDoc = db.doc('referrals', referralRecordId);
-        const referrerDoc = db.doc('users', referrerUid);
-        const [existingRef, referrerSnap] = await Promise.all([tx.get(refDoc), tx.get(referrerDoc)]);
-        // Idempotent guard: already credited for this referrer + purchaser pair
-        if (existingRef.exists) return;
-
-        tx.set(refDoc, {
-            id: referralRecordId,
-            referrerUid,
-            referrerCode: cleanRefCode,
-            purchaserUid,
-            purchaserEmail: orderData.email || 'Customer',
-            purchaserName: orderData.customerName || 'Customer',
-            orderId,
-            orderAmount: orderData.amount || 0,
-            bundle: orderData.bundle || 'Data Bundle',
-            status: 'successful',
-            rewardEarned: true,
-            rewardDelivered: false,
-            rewardStatus: 'pending_delivery',
-            createdAt: db.serverTimestamp(),
-        }, { merge: false });
-
-        if (referrerSnap.exists) {
-            tx.update(referrerDoc, {
-                referralCount: db.increment(1),
-                updatedAt: db.serverTimestamp(),
-            });
-        }
-    });
-}
-
-async function moolreFulfillBookingCodeHelper(params: {
-    orderId: string;
-    orderData: any;
-    externalref: string;
-    paymentMethod: string;
-    amountPaid: number;
-}): Promise<void> {
-    const targetBcId = params.orderData?.bookingCodeId;
-    if (!targetBcId) return;
-
-    const db = await getMoolreDbAdapter();
-    await db.runTransaction(async (tx) => {
-        const bcRef = db.doc('booking_codes', targetBcId);
-        const purchaseRef = db.doc('booking_code_purchases', params.orderId);
-        const orderRef = db.doc('orders', params.orderId);
-
-        const [bcSnap, purchaseSnap, orderSnap] = await Promise.all([
-            tx.get(bcRef),
-            tx.get(purchaseRef),
-            tx.get(orderRef),
-        ]);
-
-        // Permanent business-rule skip: booking code product does not exist
-        if (!bcSnap.exists) {
-            console.warn(`[Moolre Booking Code] Permanent skip: booking_codes/${targetBcId} not found for order ${params.orderId}.`);
-            return;
-        }
-
-        // Idempotent guard inside transaction: never create duplicate purchase or double-increment totalPurchases
-        if (purchaseSnap.exists) {
-            if (orderSnap.exists && orderSnap.data()?.bookingCodeRevealed !== true) {
-                tx.update(orderRef, { bookingCodeRevealed: true });
-            }
-            return;
-        }
-
-        const bcData = bcSnap.data() || {};
-        tx.set(purchaseRef, {
-            id: params.orderId,
-            bookingCodeId: bcSnap.id,
-            userId: params.orderData.userId || '',
-            customerName: params.orderData.customerName || 'Royal Customer',
-            customerEmail: params.orderData.email || '',
-            customerPhone: params.orderData.phone || '',
-            title: bcData.title || 'VIP Booking Code',
-            bookmaker: bcData.bookmaker || 'SportyBet',
-            code: bcData.code || '',
-            odds: Number(bcData.odds) || 1.0,
-            price: params.amountPaid || Number(bcData.price) || 0,
-            paymentMethod: params.paymentMethod,
-            payment_provider: 'moolre',
-            paymentReference: params.externalref,
-            status: 'paid',
-            verifiedByBackend: true,
-            createdAt: db.serverTimestamp(),
-        }, { merge: true });
-
-        tx.set(bcRef, {
-            totalPurchases: db.increment(1),
-            updatedAt: db.serverTimestamp(),
-        }, { merge: true });
-
-        if (orderSnap.exists) {
-            tx.update(orderRef, { bookingCodeRevealed: true });
-        }
-    });
-}
-
-const moolrePaymentService = new MoolrePaymentService({
-    getConfig: getMoolreConfig,
-    httpClient: moolreHttpClient,
-    resolveOrderDocByReference,
-    withOrderUpdateLock: (orderId, fn, options) =>
-        withOrderUpdateLock(orderId, fn, { ...options, requireMoolreDistributedLock: true }),
-    recordVerifiedPayment,
-    recordAdminOrderStatusInLedger,
-    syncPendingMoolreOrderMeta: async (orderId, meta) => {
-        const db = await getMoolreDbAdapter();
-        const ledgerEntry = getActiveOrderLedger().get(orderId);
-        if (ledgerEntry?.orderData && !isProtectedPaidOrFulfilledState(ledgerEntry.orderData)) {
-            ledgerEntry.orderData.payment_provider = 'moolre';
-            ledgerEntry.orderData.paymentMethod = meta.paymentMethod;
-            ledgerEntry.orderData.paymentReference = meta.externalref;
-            ledgerEntry.orderData.externalReference = meta.externalref;
-            ledgerEntry.orderData.moolreExternalRef = meta.externalref;
-            ledgerEntry.orderData.updatedAtIso = new Date().toISOString();
-            persistLocalLedgerToDisk();
-        }
-        await db.runTransaction(async (tx) => {
-            const orderRef = db.doc('orders', orderId);
-            const snap = await tx.get(orderRef);
-            if (!snap.exists) return;
-            const d = snap.data() || {};
-            if (isProtectedPaidOrFulfilledState(d)) return;
-            tx.update(orderRef, {
-                payment_provider: 'moolre',
-                paymentMethod: meta.paymentMethod,
-                paymentReference: meta.externalref,
-                externalReference: meta.externalref,
-                moolreExternalRef: meta.externalref,
-                updatedAt: db.serverTimestamp(),
-            });
-        });
-    },
-    creditReferralIfEligible: moolreCreditReferralAtomicHelper,
-    fulfillBookingCodePurchase: moolreFulfillBookingCodeHelper,
-    isServiceStocked: (network) => isServiceStocked(network),
-    timingSafeCompareStrings,
-});
-
-const moolreCallbackService = new MoolreCallbackService(moolrePaymentService);
-
-app.use(
-    '/api/payments/moolre',
-    (req, res, next) => {
-        if (!isProductionMoolreTemporarilyDisabled()) {
-            return next();
-        }
-        const subPath = String(req.path || '').toLowerCase().replace(/\/+$/, '') || '/';
-        if (
-            subPath === '/initialize' ||
-            subPath === '/verify-otp' ||
-            subPath === '/verify' ||
-            subPath === '/status' ||
-            subPath.startsWith('/status/') ||
-            subPath === '/callback'
-        ) {
-            return sendMoolreTemporarilyDisabled(res);
-        }
-        return next();
-    },
-    createMoolreRouter({
-        paymentService: moolrePaymentService,
-        callbackService: moolreCallbackService,
-        resolveOrderDocByReference,
-        verifyRequestUser,
-        isAdminEmail: (email?: string) => getEffectiveAdminEmails().includes(String(email || '').toLowerCase().trim()),
-        timingSafeCompareStrings,
-        checkRateLimit,
-        getClientIpKey,
-    })
-);
 
 // Firebase ID Token Verification Helper
 async function verifyFirebaseIdToken(authHeader?: string) {
@@ -6162,25 +4835,8 @@ async function startServer() {
   console.log("[Startup] Checking payment gateway configuration...");
   const hasPaystackSecret = Boolean(getPaystackSecretKey());
   const hasPaystackPublic = Boolean(getPaystackPublicKey());
-  const moolreReadiness = getMoolreReadiness();
-  const moolreFirebaseReadiness = getMoolreFirebaseReadiness();
   console.log(`[Startup] PAYSTACK_SECRET_KEY Configured: ${hasPaystackSecret ? "YES" : "NO"}`);
   console.log(`[Startup] PAYSTACK_PUBLIC_KEY Configured: ${hasPaystackPublic ? "YES" : "NO"}`);
-  console.log(`[Startup] MOOLRE_ENVIRONMENT: ${moolreReadiness.environment}, STAGING_MODE: ${moolreReadiness.stagingMode ? "YES" : "NO"}, Collection Configured: ${moolreReadiness.collectionConfigured ? "YES" : "NO"}, Callback Secret: ${moolreReadiness.callbackConfigured ? "YES" : "NO"}`);
-  console.log(`[Startup] Moolre Firebase Isolation: App=${moolreFirebaseReadiness.appName}, Configured=${moolreFirebaseReadiness.configured ? "YES" : "NO"}, Project=${moolreFirebaseReadiness.projectId || "UNCONFIGURED"}, Database=${moolreFirebaseReadiness.databaseId}`);
-
-  if (isMoolreStagingMode()) {
-    console.log("[Startup] Frontend SPA serving DISABLED (backend-only Moolre staging mode).");
-    app.use((req, res) => {
-      return res.status(403).json({
-        success: false,
-        stagingMode: true,
-        error: "Frontend SPA is disabled in MOOLRE_STAGING_MODE (backend-only staging service).",
-      });
-    });
-    app.listen(3000, "0.0.0.0", () => console.log('Moolre staging backend-only server running on 3000'));
-    return;
-  }
 
   const isProd = process.env.NODE_ENV === "production" || (typeof __filename !== 'undefined' && __filename.includes('dist'));
 
@@ -6265,31 +4921,14 @@ export {
   serverAdminOrderOps,
   serverAuthOps,
   gatewayHttpClient,
-  moolreHttpClient,
-  moolrePaymentService,
-  moolreCallbackService,
-  withOrderUpdateLock,
-  executeFencedAdminOrderUpdate,
-  initializeFirebaseAdminFromEnv,
-  initializeDefaultFirebaseAdmin,
-  isDefaultAdminFirestoreConfigured,
-  isMoolreStagingAdminFirestoreReady,
   isProtectedPaidOrFulfilledState,
   resetRateLimits,
   sanitizeOrderForCustomerHistory,
   deriveSeparatedOrderStatuses,
   localOrderLedger,
   localVerifiedPayments,
-  stagingOrderLedger,
-  stagingVerifiedPayments,
-  STAGING_ORDER_LEDGER_FILE,
-  getEffectiveAdminEmails,
-  calculateAuthoritativePrice,
-  isServiceStocked,
-  resolveOrderDocByReference,
   recordLocalOrder,
   recordVerifiedPayment,
   recordAdminOrderStatusInLedger,
-  serverChristmasOps,
-  serverResultCheckerOps
+  serverChristmasOps
 };
