@@ -75,7 +75,7 @@ const formSchema = z
       
     const isPCGame = data.recipientNetwork === "PC Games";
 
-    if (!isGame && !isPCGame) {
+    if (!isGame) {
       if (!data.recipientPhone || !/^0\d{9}$/.test(data.recipientPhone)) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
@@ -84,7 +84,7 @@ const formSchema = z
           path: ["recipientPhone"],
         });
       }
-    } else if (isGame) {
+    } else if (isGame && !isPCGame) {
       if (!data.fcUserId || data.fcUserId.trim() === "") {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
@@ -295,6 +295,9 @@ export default function CheckoutForm({
     watchNetwork === "FC Mobile Silver" ||
     watchNetwork === "FC Mobile";
 
+  const isPCGameBundle =
+    watchNetwork === "PC Games" || bundle?.network === "PC Games";
+
   // Context check: Wholesale vs Retail
   const isAgentStorePurchase = !!agentContext;
   const isWholesaleContext = isAgentStorePurchase || isAgentBuyingFromOwnStore || isAgentBuyingOnHomePage || isAgentUser;
@@ -316,7 +319,7 @@ export default function CheckoutForm({
       if (isMTN) networkHiddenCharge = Number(chargeSettings.wholesaleMTNCharge) || 0;
       else if (isTelecel) networkHiddenCharge = Number(chargeSettings.wholesaleTelecelCharge) || 0;
       else if (isAirtelTigo) networkHiddenCharge = Number(chargeSettings.wholesaleAirtelTigoCharge) || 0;
-      else if (isGame) networkHiddenCharge = Number(chargeSettings.wholesaleGameCharge) || 0;
+      else if (isGame || isPCGameBundle) networkHiddenCharge = Number(chargeSettings.wholesaleGameCharge) || 0;
     }
   } else {
     // Retail (non-agent main store) context
@@ -326,7 +329,7 @@ export default function CheckoutForm({
       if (isMTN) networkHiddenCharge = Number(chargeSettings.retailMTNCharge) || 0;
       else if (isTelecel) networkHiddenCharge = Number(chargeSettings.retailTelecelCharge) || 0;
       else if (isAirtelTigo) networkHiddenCharge = Number(chargeSettings.retailAirtelTigoCharge) || 0;
-      else if (isGame) networkHiddenCharge = Number(chargeSettings.retailGameCharge) || 0;
+      else if (isGame || isPCGameBundle) networkHiddenCharge = Number(chargeSettings.retailGameCharge) || 0;
     }
   }
 
@@ -388,18 +391,6 @@ export default function CheckoutForm({
   }, [profile, bundle, setValue]);
 
   useEffect(() => {
-    if (
-      bundle?.network === "PC Games" &&
-      !isServiceUnavailable &&
-      auth.currentUser &&
-      !auth.currentUser.isAnonymous &&
-      !isSubmitting
-    ) {
-      handleSubmit(onSubmit)();
-    }
-  }, [bundle, auth.currentUser, isServiceUnavailable]);
-
-  useEffect(() => {
     let interval: any;
     let unsubscribe: (() => void) | undefined;
 
@@ -413,9 +404,6 @@ export default function CheckoutForm({
             const data = await res.json();
             if (data.status === "delivered" || data.status === "success" || data.status === "paid") {
               setOrderStatus("success");
-              if (bundle?.network === "PC Games") {
-                setTimeout(() => onClose(), 1500);
-              }
             } else if (data.status === "declined" || data.status === "failed") {
               toast.error("Order was declined or failed.");
               onClose();
@@ -436,9 +424,6 @@ export default function CheckoutForm({
             const data = docSnap.data();
             if (data.status === "delivered" || data.status === "success" || data.status === "paid") {
               setOrderStatus("success");
-              if (bundle?.network === "PC Games") {
-                setTimeout(() => onClose(), 1500);
-              }
             } else if (data.status === "declined" || data.status === "failed") {
               toast.error("Order was declined or failed.");
               onClose();
@@ -483,15 +468,16 @@ export default function CheckoutForm({
       const capturedRef = typeof window !== 'undefined'
         ? (localStorage.getItem('dgn_referred_by') || sessionStorage.getItem('dgn_referred_by') || profile?.referredBy || '')
         : (profile?.referredBy || '');
-      const includeFcFields = isFcDetailsNetwork(data.recipientNetwork);
+      const isPcGame = data.recipientNetwork === 'PC Games' || bundle.network === 'PC Games';
+      const includeFcFields = !isPcGame && isFcDetailsNetwork(data.recipientNetwork);
       const cleanFcUserId = includeFcFields ? String(data.fcUserId || "").trim() : "";
       const cleanFcUsername = includeFcFields ? String(data.fcUsername || "").trim() : "";
       setMoolreBasePayload({
-        productType: 'data',
+        productType: isPcGame ? 'pc_game' : 'data',
         bundleId: bundle.id,
         recipientPhone: cleanPhone,
-        recipientNetwork: data.recipientNetwork,
-        fastDelivery: Boolean(isFastDeliveryPermitted && isFastDelivery),
+        recipientNetwork: isPcGame ? 'PC Games' : data.recipientNetwork,
+        fastDelivery: isPcGame ? false : Boolean(isFastDeliveryPermitted && isFastDelivery),
         ...(cleanFcUserId ? { fcUserId: cleanFcUserId } : {}),
         ...(cleanFcUsername ? { fcUsername: cleanFcUsername } : {}),
         referredBy: capturedRef ? capturedRef.trim().toUpperCase() : undefined,
@@ -873,21 +859,7 @@ export default function CheckoutForm({
   return (
     <Dialog open={!!bundle} onOpenChange={(open) => !open && onClose()}>
       <DialogContent className="sm:max-w-[550px] w-full max-h-full overflow-y-auto overflow-x-hidden overscroll-contain rounded-[2rem] sm:rounded-[2.5rem] border-2 sm:border-4 border-slate-100 dark:border-slate-800 bg-background shadow-2xl p-0">
-        {bundle.network === "PC Games" && isSubmitting ? (
-          <div className="py-16 sm:py-24 text-center space-y-6 sm:space-y-8 px-6 bg-slate-50/50 dark:bg-slate-900/50">
-            <div className="w-20 h-20 sm:w-24 sm:h-24 bg-primary/10 text-primary rounded-full flex items-center justify-center mx-auto mb-4 border-4 border-primary/20">
-              <Loader2 className="w-10 h-10 sm:w-12 sm:h-12 animate-spin" />
-            </div>
-            <div className="space-y-2 sm:space-y-3">
-              <h2 className="text-2xl sm:text-3xl font-black tracking-tight text-foreground dark:text-white uppercase">
-                Redirecting to Payment...
-              </h2>
-              <p className="text-slate-500 dark:text-slate-400 font-bold max-w-xs mx-auto text-xs sm:text-sm leading-relaxed lowercase italic opacity-80">
-                Please complete your payment to get your game.
-              </p>
-            </div>
-          </div>
-        ) : orderStatus === "processing" ? (
+        {orderStatus === "processing" ? (
           <div className="py-16 sm:py-24 text-center space-y-6 sm:space-y-8 px-6 bg-slate-50/50 dark:bg-slate-900/50">
             <div className="w-20 h-20 sm:w-24 sm:h-24 bg-primary/10 text-primary rounded-full flex items-center justify-center mx-auto mb-4 border-4 border-primary/20">
               <Loader2 className="w-10 h-10 sm:w-12 sm:h-12 animate-spin" />
@@ -913,7 +885,7 @@ export default function CheckoutForm({
               <div className="space-y-3 max-w-md mx-auto">
                 <p className="text-slate-700 dark:text-slate-200 font-bold text-sm sm:text-base leading-relaxed">
                   {bundle.network === "PC Games" ? (
-                    <span>Your game <strong>{bundle.name}</strong> is ready. Redirecting you to the download page...</span>
+                    <span>Payment confirmed for <strong>{bundle.name}</strong>. Your order is awaiting admin delivery and download access will unlock once processed. 👑</span>
                   ) : (
                     <span><strong>{bundle.network} {bundle.dataAmount}</strong> will be received shortly. If the order delays, please contact the admin on support. 👑</span>
                   )}
@@ -1299,7 +1271,7 @@ export default function CheckoutForm({
                 <div className="bg-primary/5 p-3 sm:p-6 rounded-xl sm:rounded-[2.5rem] border-2 border-primary/20 flex items-center justify-between">
                   <div>
                     <p className="text-[8px] sm:text-[10px] font-black text-primary uppercase tracking-widest">
-                      Bundle
+                      {isPCGameBundle ? "PC Game" : "Bundle"}
                     </p>
                     <p className="font-black text-foreground dark:text-white text-sm sm:text-lg leading-none">
                       {bundle.name}
@@ -1319,7 +1291,7 @@ export default function CheckoutForm({
                 <div className="bg-slate-50 dark:bg-slate-900 border-2 border-slate-100 dark:border-slate-800 rounded-xl sm:rounded-2xl p-3 sm:p-4 space-y-2 relative overflow-hidden">
                   <div className="absolute top-0 right-0 w-16 h-16 bg-primary/5 rounded-full -mr-8 -mt-8" />
                   <div className="flex justify-between items-center text-xs font-bold text-slate-500">
-                    <span>Base Package Price</span>
+                    <span>{isPCGameBundle ? "Game Price" : "Base Package Price"}</span>
                     <span className="font-mono">GHS {applicableBasePrice.toFixed(2)}</span>
                   </div>
 
@@ -1388,6 +1360,8 @@ export default function CheckoutForm({
                           ? "Telecel Network Charges"
                           : isAirtelTigo
                           ? "AirtelTigo Charges"
+                          : isPCGameBundle
+                          ? "PC Game Processing Fee"
                           : "Game Processing Fee"}
                       </span>
                       <span className="font-mono">+ GHS {networkHiddenCharge.toFixed(2)}</span>
@@ -1480,42 +1454,55 @@ export default function CheckoutForm({
                         )}
                       </div>
 
-                      <div className="space-y-1">
-                        <Label
-                          htmlFor="recipientNetwork"
-                          className="text-[8px] sm:text-[10px] font-black uppercase tracking-[0.2em] text-slate-400 dark:text-slate-500 ml-1"
-                        >
-                          Network
-                        </Label>
-                        <Select
-                          defaultValue={bundle.network}
-                          value={watchNetwork}
-                          onValueChange={(v) =>
-                            setValue(
-                              "recipientNetwork",
-                              v as "MTN" | "Telecel" | "AirtelTigo",
-                            )
-                          }
-                        >
-                          <SelectTrigger className="rounded-lg sm:rounded-[1.25rem] h-11 sm:h-14 bg-slate-50 dark:bg-slate-900 border-2 border-slate-100 dark:border-slate-800 focus:border-primary/50 font-black text-sm sm:text-lg text-foreground">
-                            <SelectValue placeholder="Network" />
-                          </SelectTrigger>
-                          <SelectContent className="rounded-xl border-2 dark:bg-slate-950 dark:border-slate-800">
-                            <SelectItem value="MTN" className="font-black">
-                              MTN
-                            </SelectItem>
-                            <SelectItem value="Telecel" className="font-black">
-                              Telecel
-                            </SelectItem>
-                            <SelectItem
-                              value="AirtelTigo"
-                              className="font-black"
-                            >
-                              AirtelTigo
-                            </SelectItem>
-                          </SelectContent>
-                        </Select>
-                      </div>
+                      {isPCGameBundle ? (
+                        <div className="space-y-1">
+                          <Label
+                            className="text-[8px] sm:text-[10px] font-black uppercase tracking-[0.2em] text-slate-400 dark:text-slate-500 ml-1"
+                          >
+                            Product Category
+                          </Label>
+                          <div className="rounded-lg sm:rounded-[1.25rem] h-11 sm:h-14 px-4 bg-slate-50 dark:bg-slate-900 border-2 border-slate-100 dark:border-slate-800 flex items-center font-black text-sm sm:text-lg text-foreground">
+                            PC Games
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="space-y-1">
+                          <Label
+                            htmlFor="recipientNetwork"
+                            className="text-[8px] sm:text-[10px] font-black uppercase tracking-[0.2em] text-slate-400 dark:text-slate-500 ml-1"
+                          >
+                            Network
+                          </Label>
+                          <Select
+                            defaultValue={bundle.network}
+                            value={watchNetwork}
+                            onValueChange={(v) =>
+                              setValue(
+                                "recipientNetwork",
+                                v as "MTN" | "Telecel" | "AirtelTigo",
+                              )
+                            }
+                          >
+                            <SelectTrigger className="rounded-lg sm:rounded-[1.25rem] h-11 sm:h-14 bg-slate-50 dark:bg-slate-900 border-2 border-slate-100 dark:border-slate-800 focus:border-primary/50 font-black text-sm sm:text-lg text-foreground">
+                              <SelectValue placeholder="Network" />
+                            </SelectTrigger>
+                            <SelectContent className="rounded-xl border-2 dark:bg-slate-950 dark:border-slate-800">
+                              <SelectItem value="MTN" className="font-black">
+                                MTN
+                              </SelectItem>
+                              <SelectItem value="Telecel" className="font-black">
+                                Telecel
+                              </SelectItem>
+                              <SelectItem
+                                value="AirtelTigo"
+                                className="font-black"
+                              >
+                                AirtelTigo
+                              </SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      )}
                     </>
                   )}
                 </div>
@@ -1636,7 +1623,11 @@ export default function CheckoutForm({
       <MoolrePaymentModal
         isOpen={moolreModalOpen}
         onClose={() => setMoolreModalOpen(false)}
-        productLabel={`${bundle?.network || ''} ${bundle?.name || ''}`.trim()}
+        productLabel={
+          bundle?.network === 'PC Games'
+            ? (bundle?.name || 'PC Game')
+            : `${bundle?.network || ''} ${bundle?.name || ''}`.trim()
+        }
         displayAmount={finalAmountToCharge}
         initialPhone={savedFormData?.recipientPhone || ''}
         basePayload={moolreBasePayload}

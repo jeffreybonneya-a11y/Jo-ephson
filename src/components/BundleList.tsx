@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { useServiceStatus } from "@/src/hooks/useServiceStatus";
+import { getPcGameCatalogItem } from "@/src/lib/pcGamesCatalog";
 import { getServiceIdForProduct, ServiceId } from "@/src/lib/serviceStatus";
 import { resolveBundleDisplayPricing } from "@/src/lib/bundlePricing";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -666,17 +667,24 @@ export default function BundleList({
     },
   ];
 
-  const pcGameItem = {
-    id: "fc_26_pc_game",
-    network: "PC Games",
-    category: "FC 26",
-    dataAmount: "FC 26 PC Game",
-    price: 50.0,
-    originalPrice: 50.0,
+  const fc26CatalogFallback = getPcGameCatalogItem("fc_26_pc_game")!;
+  const fc26FromDb = processedBundles.find(
+    (b) =>
+      b.id === "fc_26_pc_game" ||
+      (b.network === "PC Games" && String(b.name || "").toLowerCase().includes("fc 26"))
+  );
+  const pcGameItem = fc26FromDb || {
+    id: fc26CatalogFallback.id,
+    network: fc26CatalogFallback.network,
+    category: fc26CatalogFallback.category,
+    dataAmount: fc26CatalogFallback.dataAmount,
+    price: fc26CatalogFallback.price,
+    originalPrice: fc26CatalogFallback.price,
     isDiscounted: false,
-    active: true,
-    name: "FC 26 PC Game",
+    active: fc26CatalogFallback.active,
+    name: fc26CatalogFallback.name,
   };
+  const isFc26Unavailable = isPcGamesOutOfStock || pcGameItem.active === false;
 
   const hasFCPointsInDB = processedBundles.some(
     (b) => b.category === "FC Mobile Points",
@@ -2105,29 +2113,24 @@ export default function BundleList({
                             </div>
 
                             <Button
-                              disabled={isPcGamesOutOfStock}
+                              disabled={isFc26Unavailable}
                               className={`w-full sm:w-auto h-12 sm:h-16 px-8 sm:px-12 text-lg sm:text-xl font-black rounded-2xl transition-all shadow-xl uppercase ${
-                                isPcGamesOutOfStock
+                                isFc26Unavailable
                                   ? "bg-slate-800 text-red-400 border border-red-500/40 cursor-not-allowed"
                                   : "bg-white text-black hover:bg-primary cursor-pointer"
                               }`}
                               onClick={() => {
-                                if (isPcGamesOutOfStock) {
+                                if (isFc26Unavailable) {
                                   toast.error("PC Games is temporarily Out of Stock.");
                                   return;
                                 }
                                 onSelectBundle({
-                                  id: "fc_26_pc_game",
-                                  network: "PC Games",
-                                  category: "FC 26",
-                                  dataAmount: "FC 26 PC Game",
-                                  price: 50.0,
-                                  active: true,
-                                  name: "FC 26 PC Game",
+                                  ...pcGameItem,
+                                  price: Number(pcGameItem.price),
                                 } as any);
                               }}
                             >
-                              {isPcGamesOutOfStock ? "Out of Stock" : "BUY NOW FOR 50 GHC"}
+                              {isFc26Unavailable ? "Out of Stock" : `BUY NOW FOR ${Number(pcGameItem.price)} GHC`}
                             </Button>
                           </div>
                         </div>

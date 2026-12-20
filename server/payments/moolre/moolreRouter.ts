@@ -27,6 +27,7 @@ export interface MoolreRouterDeps {
 
 const VALID_PRODUCT_TYPES = new Set<MoolreProductType>([
   'data',
+  'pc_game',
   'results_checker',
   'booking_code',
   'efootball',

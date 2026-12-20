@@ -4,6 +4,7 @@ export type PaymentGatewayChoice = 'paystack' | 'moolre';
 export type MoolreChannel = 'MTN' | 'TELECEL' | 'AT';
 export type MoolreProductType =
   | 'data'
+  | 'pc_game'
   | 'results_checker'
   | 'booking_code'
   | 'efootball'

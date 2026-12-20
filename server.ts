@@ -12,6 +12,7 @@ import { renderSeoHtml } from './src/lib/serverSeoHtml';
 import { processUssdRequest } from './src/server/ussd';
 import { normalizeGhanaPhone, getGhanaPhoneVariants, phonesMatch } from './src/lib/phoneUtils';
 import { isFcDetailsProduct } from './src/lib/orderDisplay';
+import { getPcGameCatalogItem, isPcGameIdentifier } from './src/lib/pcGamesCatalog';
 import { createMoolreRouter } from './server/payments/moolre/moolreRouter';
 import { configureMoolreFirebaseTarget } from './server/payments/moolre/moolreFirestore';
 import { configureMoolreLedgerHooks } from './server/payments/moolre/moolrePaymentService';
@@ -872,6 +873,13 @@ async function calculateAuthoritativePrice(params: {
         } catch (e) {}
     }
 
+    if (!bundleDoc && isPcGameIdentifier({ recipientNetwork: params.recipientNetwork, bundleId: params.bundleId })) {
+        const catalogPcGame = getPcGameCatalogItem(params.bundleId);
+        if (catalogPcGame) {
+            bundleDoc = { ...catalogPcGame };
+        }
+    }
+
     if (bundleDoc) {
         basePrice = Number(bundleDoc.price) || 0;
         wholesalePrice = Number(bundleDoc.wholesalePrice || bundleDoc.price) || basePrice;
@@ -1001,7 +1009,12 @@ app.post('/api/orders/create', async (req, res) => {
         }
 
         const cleanPhone = (recipientPhone || '').replace(/[^0-9]/g, '').trim();
-        const isGame = recipientNetwork.includes('FC Mobile') || recipientNetwork.includes('PUBG') || recipientNetwork === 'PC Games';
+        const isPcGameOrder = isPcGameIdentifier({
+            recipientNetwork,
+            serviceType: req.body.serviceType,
+            bundleId,
+        });
+        const isGame = recipientNetwork.includes('FC Mobile') || recipientNetwork.includes('PUBG');
         
         if (!isGame && (!cleanPhone || !/^0[0-9]{9}$/.test(cleanPhone))) {
             return res.status(400).json({
@@ -1013,9 +1026,36 @@ app.post('/api/orders/create', async (req, res) => {
         const pricing = await calculateAuthoritativePrice({
             bundleId,
             recipientNetwork,
-            isFastDelivery: Boolean(fastDelivery),
+            isFastDelivery: isPcGameOrder ? false : Boolean(fastDelivery),
             agentId
         });
+
+        if (isPcGameOrder) {
+            if (!pricing.bundleDoc) {
+                return res.status(404).json({
+                    success: false,
+                    error: 'Selected PC Game could not be found or is unavailable.'
+                });
+            }
+            if (
+                pricing.bundleDoc.active === false ||
+                pricing.bundleDoc.inStock === false ||
+                pricing.bundleDoc.isOutOfStock === true ||
+                pricing.bundleDoc.outOfStock === true ||
+                pricing.bundleDoc.available === false
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    error: 'Selected PC Game is currently unavailable.'
+                });
+            }
+            if (Number(pricing.finalAmount) <= 0) {
+                return res.status(400).json({
+                    success: false,
+                    error: 'Selected PC Game has an invalid price or is unavailable.'
+                });
+            }
+        }
 
         const authUser = await verifyRequestUser(req);
         const generatedRef = 'DGN_' + Date.now() + '_' + crypto.randomBytes(4).toString('hex').toUpperCase();
@@ -1031,8 +1071,10 @@ app.post('/api/orders/create', async (req, res) => {
         const nowMs = Date.now();
         const nowIso = new Date(nowMs).toISOString();
 
-        const orderBundleTitle = pricing.bundleName ? `${recipientNetwork} ${pricing.bundleName}` : `${recipientNetwork} Bundle`;
-        const allowsFcDetails = isFcDetailsProduct({
+        const orderBundleTitle = isPcGameOrder
+            ? (pricing.bundleName || 'PC Game')
+            : (pricing.bundleName ? `${recipientNetwork} ${pricing.bundleName}` : `${recipientNetwork} Bundle`);
+        const allowsFcDetails = !isPcGameOrder && isFcDetailsProduct({
             network: recipientNetwork,
             category: pricing.category,
             bundle: orderBundleTitle,
@@ -1047,16 +1089,17 @@ app.post('/api/orders/create', async (req, res) => {
             orderAccessToken: orderAccessToken,
             email: customerEmail,
             phone: cleanPhone || "",
-            network: recipientNetwork,
+            network: isPcGameOrder ? "PC Games" : recipientNetwork,
             bundle: orderBundleTitle,
+            ...(isPcGameOrder ? { bundleName: orderBundleTitle, category: pricing.category || 'PC Games', serviceType: 'pc_games', customerPhone: cleanPhone || "" } : {}),
             bundleId: bundleId || "",
             amount: pricing.finalAmount,
             basePrice: pricing.basePrice,
             hiddenFee: pricing.hiddenFee,
             finalPrice: pricing.finalAmount,
-            fastDelivery: pricing.fastDelivery,
-            fastDeliveryFee: pricing.fastDeliveryFee,
-            ...(pricing.fastDelivery ? { fastDeliveryType: pricing.fastDeliveryType } : {}),
+            fastDelivery: isPcGameOrder ? false : pricing.fastDelivery,
+            fastDeliveryFee: isPcGameOrder ? 0 : pricing.fastDeliveryFee,
+            ...(!isPcGameOrder && pricing.fastDelivery ? { fastDeliveryType: pricing.fastDeliveryType } : {}),
             status: "pending",
             paymentStatus: "pending",
             paymentMethod: paymentMethod,

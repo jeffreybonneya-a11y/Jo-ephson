@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { normalizeGhanaPhone } from '../../../src/lib/phoneUtils';
 import { isFcDetailsProduct } from '../../../src/lib/orderDisplay';
+import { getPcGameCatalogItem, isPcGameIdentifier } from '../../../src/lib/pcGamesCatalog';
 import {
   MoolreError,
   normalizeMoolreChannel,
@@ -38,6 +39,7 @@ export function setMoolreClientForTests(client: MoolreClientInterface | null): v
 
 export type MoolreProductType =
   | 'data'
+  | 'pc_game'
   | 'results_checker'
   | 'booking_code'
   | 'efootball'
@@ -261,7 +263,199 @@ async function buildAuthoritativeOrder(input: MoolreInitializeInput): Promise<{
   let bookingOrderData: Record<string, any> | null = null;
   let referenceLabel = 'DataGhanaNow Order';
 
-  if (input.productType === 'data') {
+  const isPcGameRequest =
+    input.productType === 'pc_game' ||
+    (input.productType === 'data' &&
+      isPcGameIdentifier({
+        recipientNetwork: input.recipientNetwork,
+        bundleId: input.bundleId,
+      }));
+
+  if (isPcGameRequest) {
+    await assertServiceInStock('pc_games');
+
+    const recipPhone = normalizeGhanaPhone(input.recipientPhone);
+    if (!recipPhone) {
+      throw new MoolreError('Phone must start with 0 and be 10 digits total (e.g., 05XXXXXXXX).', 400, 'INVALID_RECIPIENT_PHONE');
+    }
+
+    const requestedGameId = String(input.bundleId || '').trim();
+    if (!requestedGameId) {
+      throw new MoolreError('A valid PC Game product ID is required.', 400, 'MISSING_BUNDLE_ID');
+    }
+
+    // 1. Always check authoritative Firestore `bundles` collection first
+    let gameDoc: Record<string, any> | null = null;
+    let resolvedGameId = requestedGameId;
+    const directSnap = await db.doc('bundles', requestedGameId).get();
+    if (directSnap.exists) {
+      gameDoc = directSnap.data() || null;
+      resolvedGameId = directSnap.id;
+    } else {
+      const pcMatches = await db.queryByField('bundles', 'network', 'PC Games', 100);
+      const reqLower = requestedGameId.toLowerCase();
+      const matched = pcMatches.find((d) => {
+        const data = d.data() || {};
+        return (
+          d.id.toLowerCase() === reqLower ||
+          String(data.productId || '').trim().toLowerCase() === reqLower ||
+          String(data.slug || '').trim().toLowerCase() === reqLower ||
+          String(data.name || '').trim().toLowerCase() === reqLower ||
+          String(data.dataAmount || '').trim().toLowerCase() === reqLower
+        );
+      });
+      if (matched) {
+        gameDoc = matched.data() || null;
+        resolvedGameId = matched.id;
+      }
+    }
+
+    // 2. Fallback to single shared authoritative PC Games catalog registry
+    //    (used when Firestore `bundles` does not yet contain the storefront catalog doc)
+    if (!gameDoc) {
+      const catalogItem = getPcGameCatalogItem(requestedGameId);
+      if (catalogItem) {
+        gameDoc = { ...catalogItem };
+        resolvedGameId = catalogItem.id;
+      }
+    }
+
+    if (!gameDoc) {
+      throw new MoolreError('Selected PC Game could not be found or is unavailable.', 404, 'BUNDLE_NOT_FOUND');
+    }
+
+    if (
+      gameDoc.active === false ||
+      gameDoc.inStock === false ||
+      gameDoc.isOutOfStock === true ||
+      gameDoc.outOfStock === true ||
+      gameDoc.available === false
+    ) {
+      throw new MoolreError('Selected PC Game is currently unavailable.', 400, 'GAME_UNAVAILABLE');
+    }
+
+    let basePrice = roundMoney(Number(gameDoc.price || 0));
+    if (!Number.isFinite(basePrice) || basePrice <= 0) {
+      throw new MoolreError('Selected PC Game has an invalid price or is unavailable.', 400, 'INVALID_AMOUNT');
+    }
+    const wholesalePrice = roundMoney(Number(gameDoc.wholesalePrice || gameDoc.price) || basePrice);
+    const gameName = String(gameDoc.name || gameDoc.dataAmount || resolvedGameId).trim();
+    const gameCategory = String(gameDoc.category || 'PC Games').trim();
+
+    let hiddenFee = 0;
+    const hcSnap = await db.doc('settings', 'hidden_charges').get();
+    if (hcSnap.exists) {
+      const hc = hcSnap.data() || {};
+      if (input.agentId) {
+        if (gameDoc.wholesaleHiddenFee != null) hiddenFee = Number(gameDoc.wholesaleHiddenFee) || 0;
+        else hiddenFee = Number(hc.wholesaleGameCharge) || 0;
+      } else {
+        if (gameDoc.retailHiddenFee != null) hiddenFee = Number(gameDoc.retailHiddenFee) || 0;
+        else hiddenFee = Number(hc.retailGameCharge || hc.gameCharge || hc.mainStoreGameCharge) || 0;
+      }
+      if (input.agentId && hc.agentStoreCharge) {
+        hiddenFee += Number(hc.agentStoreCharge) || 0;
+      }
+    }
+
+    const agentDetails = await resolveAgentDetails(input.agentId);
+    let agentPrice = 0;
+    let agentProfit = 0;
+    if (agentDetails) {
+      const customP = Number(agentDetails.prices?.[resolvedGameId]);
+      if (!isNaN(customP) && customP >= wholesalePrice) {
+        basePrice = customP;
+      }
+      agentPrice = basePrice;
+      agentProfit = roundMoney(Math.max(0, agentPrice - wholesalePrice));
+    }
+
+    const finalAmount = roundMoney(basePrice + hiddenFee);
+    if (finalAmount <= 0) {
+      throw new MoolreError('Calculated order total must be greater than zero.', 400, 'INVALID_AMOUNT');
+    }
+    referenceLabel = gameName.slice(0, 60);
+
+    orderData = {
+      id: orderId,
+      reference: orderId,
+      paymentReference: externalref,
+      moolreExternalRef: externalref,
+      moolreChannel: channel,
+      moolrePayerPhone: payerPhone,
+      moolreStage: 'init_pending',
+      orderAccessToken,
+      email: customerEmail,
+      phone: recipPhone,
+      customerPhone: recipPhone,
+      network: 'PC Games',
+      category: gameCategory,
+      serviceType: 'pc_games',
+      bundle: gameName,
+      bundleName: gameName,
+      bundleId: resolvedGameId,
+      amount: finalAmount,
+      basePrice,
+      hiddenFee,
+      finalPrice: finalAmount,
+      fastDelivery: false,
+      fastDeliveryFee: 0,
+      status: 'pending',
+      paymentStatus: 'pending',
+      fulfillmentStatus: 'AWAITING_FULFILLMENT',
+      adminStatus: 'AWAITING_FULFILLMENT',
+      paymentMethod: 'Moolre',
+      payment_provider: 'moolre',
+      userId,
+      customerName,
+      verifiedByBackend: false,
+      ...(referredBy ? { referredBy } : {}),
+      createdAt: nowTs,
+      updatedAt: nowTs,
+      createdAtIso: nowIso,
+    };
+
+    if (agentDetails) {
+      const resolvedAgentId = String(agentDetails.id || input.agentId);
+      const resolvedAgentName = String(agentDetails.agent_name || 'Agent');
+      orderData.isAgentOrder = true;
+      orderData.agentId = resolvedAgentId;
+      orderData.agent_id = resolvedAgentId;
+      orderData.agentName = resolvedAgentName;
+      orderData.agent_name = resolvedAgentName;
+      orderData.wholesalePrice = wholesalePrice;
+      orderData.wholesale_price = wholesalePrice;
+      orderData.agentPrice = agentPrice;
+      orderData.agent_price = agentPrice;
+      orderData.profit = agentProfit;
+      orderData.agent_profit = agentProfit;
+      orderData.profitAwarded = false;
+      orderData.profit_credited = false;
+
+      agentOrderData = {
+        id: orderId,
+        agent_id: resolvedAgentId,
+        customer_details: {
+          name: customerName,
+          email: customerEmail,
+          phone: recipPhone,
+          network: 'PC Games',
+        },
+        wholesale_price: wholesalePrice,
+        agent_price: agentPrice,
+        profit: agentProfit,
+        basePrice,
+        finalPrice: finalAmount,
+        status: 'pending',
+        paymentStatus: 'pending',
+        paymentMethod: 'Moolre',
+        payment_provider: 'moolre',
+        paymentReference: externalref,
+        profit_credited: false,
+        created_at: nowTs,
+      };
+    }
+  } else if (input.productType === 'data') {
     const recipientNetwork = String(input.recipientNetwork || '').trim();
     if (!recipientNetwork) {
       throw new MoolreError('recipientNetwork is required.', 400, 'MISSING_NETWORK');

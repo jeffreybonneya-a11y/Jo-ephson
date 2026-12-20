@@ -6,6 +6,7 @@ export type OrderProductCategory =
   | "results_checker"
   | "booking_code"
   | "efootball"
+  | "pc_game"
   | "gaming_fc"
   | "data"
   | "other";
@@ -122,6 +123,21 @@ export function getOrderProductCategory(order: any): OrderProductCategory {
     Boolean(order.bookingCodeId)
   ) {
     return "booking_code";
+  }
+
+  if (
+    serviceType === "pc_games" ||
+    serviceType === "pc_game" ||
+    network === "pc games" ||
+    network === "pc game" ||
+    network === "pc_games" ||
+    category === "pc games" ||
+    category === "pc game" ||
+    category === "fc 26" ||
+    bundle.includes("pc game") ||
+    normalizeText(order.bundleId) === "fc_26_pc_game"
+  ) {
+    return "pc_game";
   }
 
   if (
@@ -249,4 +265,19 @@ export function getEFootballDisplay(order: any): {
       ? Number(order.coinAmount)
       : null;
   return { identifier, identifierLabel, platform, coinAmount };
+}
+
+/**
+ * Extracts clean PC Game metadata for display in dashboards.
+ */
+export function getPcGameDisplay(order: any): {
+  gameName: string;
+  category: string;
+  productId: string;
+} {
+  const rawName = String(order?.bundleName || order?.bundle || order?.productName || "PC Game").trim();
+  const gameName = rawName.replace(/^PC Games\s+/i, "").trim() || "PC Game";
+  const category = String(order?.category || "PC Games").trim();
+  const productId = String(order?.bundleId || "").trim();
+  return { gameName, category, productId };
 }

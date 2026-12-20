@@ -41,6 +41,7 @@ import {
   getResultsCheckerDisplay,
   getBookingCodeDisplay,
   getEFootballDisplay,
+  getPcGameDisplay,
 } from "@/src/lib/orderDisplay";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -3157,6 +3158,24 @@ export default function AdminDashboard() {
                                           {ef.coinAmount != null && (
                                             <div className="text-slate-700 dark:text-slate-200 font-semibold">
                                               Coins: <span className="font-mono font-black">{ef.coinAmount.toLocaleString()}</span>
+                                            </div>
+                                          )}
+                                        </div>
+                                      );
+                                    }
+                                    if (productCat === "pc_game") {
+                                      const pc = getPcGameDisplay(order);
+                                      return (
+                                        <div className="mt-1.5 p-2 rounded-lg bg-indigo-500/10 border border-indigo-500/25 text-[10px] space-y-0.5 max-w-xs">
+                                          <div className="font-black text-indigo-700 dark:text-indigo-400 uppercase text-[9px]">
+                                            PC Game Details
+                                          </div>
+                                          <div className="text-slate-700 dark:text-slate-200 font-semibold">
+                                            Game: <span className="font-black">{pc.gameName}</span>
+                                          </div>
+                                          {pc.category && pc.category !== "PC Games" && (
+                                            <div className="text-slate-700 dark:text-slate-200 font-semibold">
+                                              Category: <span className="font-black">{pc.category}</span>
                                             </div>
                                           )}
                                         </div>
@@ -6451,6 +6470,14 @@ export default function AdminDashboard() {
                                         return (
                                           <p className="text-[10px] font-bold text-yellow-700 dark:text-yellow-400 mt-1 font-mono">
                                             {ef.identifierLabel}: {ef.identifier}
+                                          </p>
+                                        );
+                                      }
+                                      if (cat === "pc_game") {
+                                        const pc = getPcGameDisplay(o);
+                                        return (
+                                          <p className="text-[10px] font-bold text-indigo-700 dark:text-indigo-400 mt-1">
+                                            PC Game: {pc.gameName}
                                           </p>
                                         );
                                       }
