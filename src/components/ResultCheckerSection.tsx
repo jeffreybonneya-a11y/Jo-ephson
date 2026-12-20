@@ -28,6 +28,9 @@ import { getApiUrl, getOptionalAuthHeaders, getRequiredAuthHeaders } from '../li
 import { openPaystackPopup } from "../lib/paystack";
 import { useServiceStatus } from "../hooks/useServiceStatus";
 import ViewportModal from './ViewportModal';
+import PaymentMethodSelector from './PaymentMethodSelector';
+import MoolrePaymentModal from './MoolrePaymentModal';
+import type { PaymentGatewayChoice, MoolreInitPayload } from '../lib/moolre';
 
 interface ResultCheckerSectionProps {
   agentContext?: any;
@@ -61,7 +64,9 @@ export default function ResultCheckerSection({ agentContext, isAgentUser }: Resu
 
   // Payment flow steps
   const [checkoutStep, setCheckoutStep] = useState<'form' | 'select_method' | 'momo_pay' | 'momo_sent'>('form');
-  const [selectedPaymentMethod, setSelectedPaymentMethod] = useState<'paystack'>('paystack');
+  const [selectedPaymentMethod, setSelectedPaymentMethod] = useState<PaymentGatewayChoice>('paystack');
+  const [moolreModalOpen, setMoolreModalOpen] = useState<boolean>(false);
+  const [moolreBasePayload, setMoolreBasePayload] = useState<Omit<MoolreInitPayload, 'payerPhone' | 'moolreNetwork'> | null>(null);
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [orderId, setOrderId] = useState<string>('');
 
@@ -209,6 +214,18 @@ export default function ResultCheckerSection({ agentContext, isAgentUser }: Resu
     const phoneClean = mobileNumber.trim().replace(/\s/g, '');
     if (!/^\d{10,15}$/.test(phoneClean)) {
       toast.error("Please enter a valid mobile number.");
+      return;
+    }
+
+    if (selectedPaymentMethod === 'moolre') {
+      setMoolreBasePayload({
+        productType: 'results_checker',
+        examType: activeCheckerTab,
+        quantity,
+        recipientPhone: phoneClean,
+        agentId: agentContext?.id || undefined,
+      });
+      setMoolreModalOpen(true);
       return;
     }
 
@@ -759,12 +776,25 @@ export default function ResultCheckerSection({ agentContext, isAgentUser }: Resu
                     )}
                   </div>
 
+                  {/* Payment Method Selector */}
+                  <div className="pt-1">
+                    <PaymentMethodSelector
+                      value={selectedPaymentMethod}
+                      onChange={setSelectedPaymentMethod}
+                      compact
+                    />
+                  </div>
+
                   {/* One-Tap Action Button */}
                   <div className="pt-2">
                     <Button
                       disabled={!mobileNumber.trim() || isSubmitting || isOutOfStock}
                       onClick={handleFormSubmit}
-                      className="w-full h-12 sm:h-13 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-black uppercase text-xs sm:text-sm tracking-wider shadow-lg flex items-center justify-center gap-2 transition-all active:scale-95 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                      className={`w-full h-12 sm:h-13 rounded-2xl text-white font-black uppercase text-xs sm:text-sm tracking-wider shadow-lg flex items-center justify-center gap-2 transition-all active:scale-95 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                        selectedPaymentMethod === 'moolre'
+                          ? 'bg-emerald-600 hover:bg-emerald-700'
+                          : 'bg-indigo-600 hover:bg-indigo-700'
+                      }`}
                     >
                       {isOutOfStock ? (
                         <span>Out of Stock</span>
@@ -774,7 +804,10 @@ export default function ResultCheckerSection({ agentContext, isAgentUser }: Resu
                         </>
                       ) : (
                         <>
-                          <span>Pay GH₵ {totalAmount.toFixed(2)} Now</span>
+                          <span>
+                            Pay GH₵ {finalAmountToCharge.toFixed(2)}{' '}
+                            {selectedPaymentMethod === 'moolre' ? 'via Moolre' : 'Now'}
+                          </span>
                           <ChevronRight className="w-4 h-4" />
                         </>
                       )}
@@ -1075,6 +1108,24 @@ export default function ResultCheckerSection({ agentContext, isAgentUser }: Resu
                     </div>
                   )}
       </ViewportModal>
+      <MoolrePaymentModal
+        isOpen={moolreModalOpen}
+        onClose={() => setMoolreModalOpen(false)}
+        productLabel={`${activeCheckerTab} Results Checker (x${quantity})`}
+        displayAmount={finalAmountToCharge}
+        initialPhone={mobileNumber}
+        basePayload={moolreBasePayload}
+        onPaid={(res) => {
+          if (res.orderId) setOrderId(res.orderId);
+          setMoolreModalOpen(false);
+          setShowSuccessScreen(true);
+        }}
+        onSwitchToPaystack={() => {
+          setMoolreModalOpen(false);
+          setSelectedPaymentMethod('paystack');
+          processPaystackPayment();
+        }}
+      />
     </div>
   );
 }

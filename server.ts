@@ -11,6 +11,9 @@ import { getSeoPageData } from './src/data/seoPages';
 import { renderSeoHtml } from './src/lib/serverSeoHtml';
 import { processUssdRequest } from './src/server/ussd';
 import { normalizeGhanaPhone, getGhanaPhoneVariants, phonesMatch } from './src/lib/phoneUtils';
+import { createMoolreRouter } from './server/payments/moolre/moolreRouter';
+import { configureMoolreFirebaseTarget } from './server/payments/moolre/moolreFirestore';
+import { configureMoolreLedgerHooks } from './server/payments/moolre/moolrePaymentService';
 import admin from 'firebase-admin';
 import { initializeApp as initClientApp } from 'firebase/app';
 import { 
@@ -601,7 +604,7 @@ app.use(cors({
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'x-paystack-signature', 'Accept']
+    allowedHeaders: ['Content-Type', 'Authorization', 'x-paystack-signature', 'x-moolre-signature', 'x-moolre-event-id', 'x-order-access-token', 'Accept']
 }));
 
 app.use(express.json({
@@ -2173,6 +2176,26 @@ function determineServiceId(payload: {
     return null;
 }
 
+// Mount dedicated production Moolre payment gateway module (isolated from Paystack)
+configureMoolreFirebaseTarget({
+    projectId: fbClientConfig.projectId,
+    firestoreDatabaseId: fbClientConfig.firestoreDatabaseId,
+});
+configureMoolreLedgerHooks({
+    recordLocalOrder,
+    recordVerifiedPayment,
+    determineServiceId,
+});
+app.use(
+    '/api/payments/moolre',
+    createMoolreRouter({
+        verifyRequestUser,
+        checkRateLimit,
+        getClientIpKey,
+        adminEmails: ADMIN_EMAILS_LIST,
+    })
+);
+
 // GET /api/service-status
 app.get('/api/service-status', async (req, res) => {
     try {
@@ -2290,7 +2313,7 @@ app.post('/api/admin/sync-payments', async (req, res) => {
                     status: preservedStatus,
                     paymentStatus: 'success',
                     paymentMethod: cached.paymentMethod || 'Paystack',
-                    payment_provider: 'paystack',
+                    payment_provider: cached.payment_provider || (String(cached.paymentMethod || '').toLowerCase() === 'moolre' ? 'moolre' : 'paystack'),
                     paymentReference: cached.paymentReference || orderId,
                     amountPaid: cached.amountPaid,
                     paymentTimestamp: cached.paymentTimestamp || new Date().toISOString(),
@@ -2299,9 +2322,16 @@ app.post('/api/admin/sync-payments', async (req, res) => {
                 continue;
             }
 
-            // Skip manual MoMo direct orders (they are confirmed manually, not via Paystack gateway)
+            // Skip manual MoMo direct and Moolre orders (Moolre has its own verification & callback module)
             const methodLower = String(item?.paymentMethod || '').toLowerCase().trim();
-            if (methodLower === 'momo_direct' || methodLower === 'momo' || methodLower === 'manual_momo') {
+            const providerLower = String(item?.payment_provider || '').toLowerCase().trim();
+            if (
+                methodLower === 'momo_direct' ||
+                methodLower === 'momo' ||
+                methodLower === 'manual_momo' ||
+                methodLower === 'moolre' ||
+                providerLower === 'moolre'
+            ) {
                 continue;
             }
 

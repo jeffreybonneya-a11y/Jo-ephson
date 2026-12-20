@@ -25,6 +25,9 @@ import {
 import { getApiUrl, getOptionalAuthHeaders, getRequiredAuthHeaders } from "@/src/lib/api";
 import { openPaystackPopup } from "@/src/lib/paystack";
 import { notifyPostPurchasePaymentVerified } from "@/src/lib/postPurchaseWhatsApp";
+import PaymentMethodSelector from "@/src/components/PaymentMethodSelector";
+import MoolrePaymentModal from "@/src/components/MoolrePaymentModal";
+import type { PaymentGatewayChoice, MoolreInitPayload } from "@/src/lib/moolre";
 
 interface AirtimeSectionProps {
   profile?: any;
@@ -50,6 +53,9 @@ export default function AirtimeSection({ profile, agentContext }: AirtimeSection
   const [customAmountInput, setCustomAmountInput] = useState<string>("10");
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [completedOrder, setCompletedOrder] = useState<any | null>(null);
+  const [selectedPaymentMethod, setSelectedPaymentMethod] = useState<PaymentGatewayChoice>("paystack");
+  const [moolreModalOpen, setMoolreModalOpen] = useState<boolean>(false);
+  const [moolreBasePayload, setMoolreBasePayload] = useState<Omit<MoolreInitPayload, "payerPhone" | "moolreNetwork"> | null>(null);
 
   // Listen for real-time Airtime Settings from Firestore
   useEffect(() => {
@@ -146,6 +152,19 @@ export default function AirtimeSection({ profile, agentContext }: AirtimeSection
         description: "You must be signed in with your Google account to order.",
       });
       window.dispatchEvent(new CustomEvent("OPEN_AUTH_MODAL"));
+      return;
+    }
+
+    if (selectedPaymentMethod === "moolre") {
+      localStorage.setItem("last_recipient_phone", cleanPhone);
+      setMoolreBasePayload({
+        productType: "airtime",
+        recipientPhone: cleanPhone,
+        airtimeAmount,
+        customerEmail: currentUser.email || profile?.email || undefined,
+        customerName: profile?.fullName || currentUser.displayName || undefined,
+      });
+      setMoolreModalOpen(true);
       return;
     }
 
@@ -590,11 +609,21 @@ export default function AirtimeSection({ profile, agentContext }: AirtimeSection
                   </p>
                 </div>
 
+                <PaymentMethodSelector
+                  value={selectedPaymentMethod}
+                  onChange={setSelectedPaymentMethod}
+                  compact
+                />
+
                 <Button
                   id="airtime-submit-pay-btn"
                   disabled={isSubmitting || !airtimeSettings.enabled || !isPhoneValid || airtimeAmount < 1}
                   onClick={handleInitiatePayment}
-                  className="w-full h-12 rounded-2xl bg-amber-400 hover:bg-amber-500 text-slate-950 font-black text-xs uppercase tracking-widest shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                  className={`w-full h-12 rounded-2xl font-black text-xs uppercase tracking-widest shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                    selectedPaymentMethod === "moolre"
+                      ? "bg-emerald-600 hover:bg-emerald-700 text-white"
+                      : "bg-amber-400 hover:bg-amber-500 text-slate-950"
+                  }`}
                 >
                   {isSubmitting ? (
                     <>
@@ -603,7 +632,8 @@ export default function AirtimeSection({ profile, agentContext }: AirtimeSection
                     </>
                   ) : (
                     <>
-                      PAY GH₵{totalAmountToPay.toFixed(2)} WITH PAYSTACK
+                      PAY GH₵{totalAmountToPay.toFixed(2)} WITH{" "}
+                      {selectedPaymentMethod === "moolre" ? "MOOLRE" : "PAYSTACK"}
                       <ArrowRight className="w-4 h-4" />
                     </>
                   )}
@@ -613,6 +643,29 @@ export default function AirtimeSection({ profile, agentContext }: AirtimeSection
           </div>
         </div>
       )}
+      <MoolrePaymentModal
+        isOpen={moolreModalOpen}
+        onClose={() => setMoolreModalOpen(false)}
+        productLabel={`MTN Airtime - GH₵${airtimeAmount.toFixed(2)}`}
+        displayAmount={totalAmountToPay}
+        initialPhone={cleanPhone}
+        basePayload={moolreBasePayload}
+        onPaid={(res) => {
+          setMoolreModalOpen(false);
+          if (res.orderId) notifyPostPurchasePaymentVerified(res.orderId);
+          setCompletedOrder({
+            id: res.orderId || "",
+            recipientPhone: cleanPhone,
+            airtimeAmount,
+            serviceFee,
+            totalAmount: Number(res.amount || totalAmountToPay),
+          });
+        }}
+        onSwitchToPaystack={() => {
+          setMoolreModalOpen(false);
+          setSelectedPaymentMethod("paystack");
+        }}
+      />
     </div>
   );
 }

@@ -830,13 +830,22 @@ export default function AdminDashboard() {
 
         const nextStatus = preservedFulfillment ? existing.status : (u.status || "paid");
 
+        const resolvedProvider =
+          u.payment_provider ||
+          existing?.payment_provider ||
+          (String(u.paymentMethod || existing?.paymentMethod || "").toLowerCase().includes("moolre") ? "moolre" : "paystack");
+        const resolvedMethod =
+          u.paymentMethod ||
+          existing?.paymentMethod ||
+          (resolvedProvider === "moolre" ? "Moolre" : "Paystack");
+
         await setDoc(
           doc(db, "orders", u.orderId),
           {
             ...(preservedFulfillment ? {} : { status: nextStatus }),
             paymentStatus: "success",
-            paymentMethod: u.paymentMethod || existing?.paymentMethod || "Paystack",
-            payment_provider: u.payment_provider || "paystack",
+            paymentMethod: resolvedMethod,
+            payment_provider: resolvedProvider,
             paymentReference: u.paymentReference || existing?.paymentReference || u.orderId,
             ...(u.amountPaid != null ? { amountPaid: Number(u.amountPaid) } : {}),
             ...(u.paymentTimestamp ? { paymentTimestamp: u.paymentTimestamp } : {}),
@@ -851,12 +860,23 @@ export default function AdminDashboard() {
             const agentRef = doc(db, "agent_orders", u.orderId);
             const agentSnap = await getDoc(agentRef);
             if (agentSnap.exists()) {
-              const agentStatus = String(agentSnap.data()?.status || "").toLowerCase().trim();
+              const agentData = agentSnap.data() || {};
+              const agentStatus = String(agentData.status || "").toLowerCase().trim();
+              const agentProvider =
+                u.payment_provider ||
+                agentData.payment_provider ||
+                existing?.payment_provider ||
+                (String(u.paymentMethod || agentData.paymentMethod || existing?.paymentMethod || "").toLowerCase().includes("moolre") ? "moolre" : "paystack");
+              const agentMethod =
+                u.paymentMethod ||
+                agentData.paymentMethod ||
+                existing?.paymentMethod ||
+                (agentProvider === "moolre" ? "Moolre" : "Paystack");
               await updateDoc(agentRef, {
                 ...(ACTIVE_FULFILLMENT.has(agentStatus) ? {} : { status: "success" }),
                 paymentStatus: "success",
-                paymentMethod: u.paymentMethod || "Paystack",
-                payment_provider: "paystack",
+                paymentMethod: agentMethod,
+                payment_provider: agentProvider,
                 paymentReference: u.paymentReference || u.orderId,
               });
             }
@@ -1851,6 +1871,43 @@ export default function AdminDashboard() {
     } catch (e) {
       toast.error("Failed to lock stream");
     }
+  };
+
+  const renderPaymentMethodBadge = (paymentMethod?: string, paymentProvider?: string) => {
+    const provider = String(paymentProvider || "").toLowerCase().trim();
+    const method = String(paymentMethod || "").toLowerCase().trim();
+    const isMoolre = provider === "moolre" || method.includes("moolre");
+    const isPaystack = provider === "paystack" || method.includes("paystack");
+
+    if (isMoolre) {
+      return (
+        <Badge
+          variant="outline"
+          className="w-fit bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-900/20 dark:text-emerald-400 dark:border-emerald-800/60 font-bold text-[9px] uppercase tracking-wider"
+        >
+          Moolre MoMo
+        </Badge>
+      );
+    }
+    if (isPaystack) {
+      return (
+        <Badge
+          variant="outline"
+          className="w-fit bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-900/20 dark:text-indigo-300 dark:border-indigo-800/60 font-bold text-[9px] uppercase tracking-wider"
+        >
+          Paystack
+        </Badge>
+      );
+    }
+    if (!paymentMethod && !paymentProvider) return null;
+    return (
+      <Badge
+        variant="outline"
+        className="w-fit bg-slate-50 text-slate-600 border-slate-200 dark:bg-slate-800/40 dark:text-slate-300 dark:border-slate-700 font-bold text-[9px] uppercase tracking-wider"
+      >
+        {paymentMethod || paymentProvider}
+      </Badge>
+    );
   };
 
   const getStatusBadge = (status: string, paymentStatus?: string, fulfillmentStatus?: string) => {
@@ -3069,6 +3126,15 @@ export default function AdminDashboard() {
                           <TableCell>
                             <div className="flex flex-col gap-1">
                               {getStatusBadge(order.status, order.paymentStatus, order.fulfillmentStatus)}
+                              {renderPaymentMethodBadge(order.paymentMethod, order.payment_provider)}
+                              {order.paymentReviewRequired && (
+                                <Badge
+                                  variant="outline"
+                                  className="w-fit bg-amber-50 text-amber-700 border-amber-300 dark:bg-amber-900/20 dark:text-amber-300 dark:border-amber-700/60 font-bold text-[9px] uppercase"
+                                >
+                                  Payment Review
+                                </Badge>
+                              )}
                               {order.createdAt && (
                                 <span className="text-[9px] font-mono text-slate-400 dark:text-slate-500">
                                   {formatCustomerDateTime(order.createdAt)}
@@ -6271,7 +6337,10 @@ export default function AdminDashboard() {
                                   ).toFixed(2)}
                                 </TableCell>
                                 <TableCell className="text-right p-4">
-                                  {getStatusBadge(o.status, o.paymentStatus, o.fulfillmentStatus)}
+                                  <div className="flex flex-col items-end gap-1">
+                                    {getStatusBadge(o.status, o.paymentStatus, o.fulfillmentStatus)}
+                                    {renderPaymentMethodBadge(o.paymentMethod, o.payment_provider)}
+                                  </div>
                                 </TableCell>
                                 <TableCell className="text-right p-4">
                                   <div className="flex justify-end gap-2">
@@ -6555,7 +6624,10 @@ export default function AdminDashboard() {
                                   ).toFixed(2)}
                                 </TableCell>
                                 <TableCell>
-                                  {getStatusBadge(o.status, o.paymentStatus, o.fulfillmentStatus)}
+                                  <div className="flex flex-col gap-1">
+                                    {getStatusBadge(o.status, o.paymentStatus, o.fulfillmentStatus)}
+                                    {renderPaymentMethodBadge(o.paymentMethod, o.payment_provider)}
+                                  </div>
                                 </TableCell>
                                 <TableCell className="text-right p-4">
                                   <div className="flex justify-end gap-2 items-center">

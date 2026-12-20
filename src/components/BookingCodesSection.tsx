@@ -45,6 +45,9 @@ import { motion, AnimatePresence } from "motion/react";
 import { getApiUrl, getOptionalAuthHeaders, getRequiredAuthHeaders } from "@/src/lib/api";
 import { openPaystackPopup } from "@/src/lib/paystack";
 import { notifyPostPurchasePaymentVerified } from "@/src/lib/postPurchaseWhatsApp";
+import PaymentMethodSelector from "@/src/components/PaymentMethodSelector";
+import MoolrePaymentModal from "@/src/components/MoolrePaymentModal";
+import type { PaymentGatewayChoice, MoolreInitPayload } from "@/src/lib/moolre";
 import { useServiceStatus } from "@/src/hooks/useServiceStatus";
 import {
   PlatformLogo,
@@ -82,6 +85,9 @@ export default function BookingCodesSection({
   const [customerEmail, setCustomerEmail] = useState<string>("");
   const [isProcessingPayment, setIsProcessingPayment] = useState(false);
   const [paystackAuthUrl, setPaystackAuthUrl] = useState<string | null>(null);
+  const [selectedPaymentMethod, setSelectedPaymentMethod] = useState<PaymentGatewayChoice>("paystack");
+  const [moolreModalOpen, setMoolreModalOpen] = useState(false);
+  const [moolreBasePayload, setMoolreBasePayload] = useState<Omit<MoolreInitPayload, "payerPhone" | "moolreNetwork"> | null>(null);
 
   // Success / Revealed Code Modal
   const [revealedCodeData, setRevealedCodeData] = useState<{
@@ -424,6 +430,17 @@ export default function BookingCodesSection({
     if (expiryStatus.isExpired) {
       toast.error("This booking code just expired. Purchase was aborted.");
       setCheckoutCode(null);
+      return;
+    }
+
+    if (Number(checkoutCode.price) > 0 && selectedPaymentMethod === "moolre") {
+      setMoolreBasePayload({
+        productType: "booking_code",
+        bookingCodeId: checkoutCode.id,
+        customerEmail: emailToUse,
+        recipientPhone: phoneToUse,
+      });
+      setMoolreModalOpen(true);
       return;
     }
 
@@ -1331,7 +1348,15 @@ export default function BookingCodesSection({
                   </Button>
                 </div>
               ) : (
-                <div className="pt-2 flex flex-col gap-2">
+                <div className="pt-2 flex flex-col gap-3">
+                  {Number(checkoutCode.price) > 0 && (
+                    <PaymentMethodSelector
+                      value={selectedPaymentMethod}
+                      onChange={setSelectedPaymentMethod}
+                      variant="dark"
+                      compact
+                    />
+                  )}
                   <Button
                     onClick={handleProceedToPayment}
                     disabled={isProcessingPayment || isBookingOutOfStock}
@@ -1340,6 +1365,8 @@ export default function BookingCodesSection({
                         ? "bg-slate-800 text-red-400 border border-red-500/40 cursor-not-allowed"
                         : Number(checkoutCode.price) === 0
                         ? "bg-gradient-to-r from-emerald-400 via-green-400 to-teal-400 text-slate-950 border border-emerald-300/40 shadow-[0_2px_20px_rgba(16,185,129,0.3)] hover:brightness-110 cursor-pointer"
+                        : selectedPaymentMethod === "moolre"
+                        ? "bg-emerald-600 hover:bg-emerald-700 text-white border border-emerald-400/40 cursor-pointer"
                         : "bg-gradient-to-r from-amber-400 via-amber-300 to-yellow-500 text-slate-950 border border-amber-300/40 shadow-[0_2px_20px_rgba(245,158,11,0.25)] hover:brightness-110 cursor-pointer"
                     }`}
                   >
@@ -1351,6 +1378,8 @@ export default function BookingCodesSection({
                         : "Connecting to Paystack..."
                       : Number(checkoutCode.price) === 0
                       ? "Claim & Reveal Code Free"
+                      : selectedPaymentMethod === "moolre"
+                      ? `Pay GH₵ ${Number(checkoutCode.price).toFixed(2)} via Moolre`
                       : `Pay GH₵ ${Number(checkoutCode.price).toFixed(2)} & Reveal Code`}
                   </Button>
 
@@ -1558,6 +1587,35 @@ export default function BookingCodesSection({
           )}
         </DialogContent>
       </Dialog>
+      <MoolrePaymentModal
+        isOpen={moolreModalOpen}
+        onClose={() => setMoolreModalOpen(false)}
+        productLabel={checkoutCode ? `${checkoutCode.bookmaker} - ${checkoutCode.title}` : "Booking Code"}
+        displayAmount={Number(checkoutCode?.price || 0)}
+        initialPhone={customerPhone || profile?.phoneNumber || profile?.phone || ""}
+        basePayload={moolreBasePayload}
+        onPaid={(res) => {
+          setMoolreModalOpen(false);
+          if (res.bookingCode) {
+            if (res.orderId) notifyPostPurchasePaymentVerified(res.orderId);
+            const pCfg = getPlatformConfig(res.bookingCode.bookmaker || checkoutCode?.bookmaker || "SportyBet");
+            setRevealedCodeData({
+              code: res.bookingCode.code,
+              title: res.bookingCode.title || checkoutCode?.title || "Booking Code",
+              bookmaker: res.bookingCode.bookmaker || checkoutCode?.bookmaker || "SportyBet",
+              odds: Number(res.bookingCode.odds || checkoutCode?.odds || 1),
+              reference: res.bookingCode.reference || res.orderId || "",
+              price: Number(res.bookingCode.price || checkoutCode?.price || 0),
+              officialUrl: pCfg?.officialUrl,
+            });
+            setCheckoutCode(null);
+          }
+        }}
+        onSwitchToPaystack={() => {
+          setMoolreModalOpen(false);
+          setSelectedPaymentMethod("paystack");
+        }}
+      />
     </div>
   );
 }

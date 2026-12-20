@@ -35,6 +35,9 @@ import { openPaystackPopup } from '../lib/paystack';
 import { getApiUrl, getOptionalAuthHeaders, getRequiredAuthHeaders } from '../lib/api';
 import { toast } from 'sonner';
 import { useServiceStatus } from '../hooks/useServiceStatus';
+import PaymentMethodSelector from './PaymentMethodSelector';
+import MoolrePaymentModal from './MoolrePaymentModal';
+import type { PaymentGatewayChoice, MoolreInitPayload } from '../lib/moolre';
 
 interface EFootballOrderModalProps {
   isOpen: boolean;
@@ -60,6 +63,9 @@ export default function EFootballOrderModal({
   const [showGuideModal, setShowGuideModal] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [step, setStep] = useState<'details' | 'confirmation'>('details');
+  const [selectedPaymentMethod, setSelectedPaymentMethod] = useState<PaymentGatewayChoice>('paystack');
+  const [moolreModalOpen, setMoolreModalOpen] = useState(false);
+  const [moolreBasePayload, setMoolreBasePayload] = useState<Omit<MoolreInitPayload, 'payerPhone' | 'moolreNetwork'> | null>(null);
   const { isOutOfStock } = useServiceStatus();
   const isGameCoinsOutOfStock = isOutOfStock('game_coins');
 
@@ -139,6 +145,20 @@ export default function EFootballOrderModal({
 
     if (!isConfirmedCorrect) {
       toast.error('Please check the confirmation box verifying your account information.');
+      return;
+    }
+
+    if (selectedPaymentMethod === 'moolre') {
+      setMoolreBasePayload({
+        productType: 'efootball',
+        efootballProductId: product.id,
+        platform: normalizedPlatform,
+        accountIdentifier: trimmedId,
+        recipientPhone: customerPhone.trim(),
+        customerEmail: userEmail,
+        customerName: userName,
+      });
+      setMoolreModalOpen(true);
       return;
     }
 
@@ -552,6 +572,13 @@ export default function EFootballOrderModal({
                     </div>
                   )}
 
+                  <PaymentMethodSelector
+                    value={selectedPaymentMethod}
+                    onChange={setSelectedPaymentMethod}
+                    variant="dark"
+                    compact
+                  />
+
                   <div className="flex items-center gap-3 pt-1">
                     <Button
                       type="button"
@@ -566,13 +593,19 @@ export default function EFootballOrderModal({
                       type="button"
                       onClick={handleConfirmAndPay}
                       disabled={!trimmedId || !isConfirmedCorrect || isSubmitting || isGameCoinsOutOfStock}
-                      className="flex-1 h-12 bg-yellow-400 hover:bg-yellow-300 disabled:opacity-50 text-slate-950 font-black rounded-xl text-xs uppercase tracking-wider shadow-xl transition-all cursor-pointer flex items-center justify-center gap-2"
+                      className={`flex-1 h-12 disabled:opacity-50 font-black rounded-xl text-xs uppercase tracking-wider shadow-xl transition-all cursor-pointer flex items-center justify-center gap-2 ${
+                        selectedPaymentMethod === 'moolre'
+                          ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                          : 'bg-yellow-400 hover:bg-yellow-300 text-slate-950'
+                      }`}
                     >
                       {isSubmitting ? (
                         <>
                           <Loader2 className="w-4 h-4 animate-spin" />
-                          Creating Order & Connecting Paystack...
+                          {selectedPaymentMethod === 'moolre' ? 'Starting Moolre Payment...' : 'Creating Order & Connecting Paystack...'}
                         </>
+                      ) : selectedPaymentMethod === 'moolre' ? (
+                        <>Pay GH¢ {product.price.toFixed(2)} via Moolre</>
                       ) : isGameCoinsOutOfStock ? (
                         <>
                           OUT OF STOCK
@@ -596,6 +629,23 @@ export default function EFootballOrderModal({
         isOpen={showGuideModal}
         onClose={() => setShowGuideModal(false)}
         defaultPlatform={normalizedPlatform}
+      />
+      <MoolrePaymentModal
+        isOpen={moolreModalOpen}
+        onClose={() => setMoolreModalOpen(false)}
+        productLabel={`${product.coinAmount.toLocaleString()} eFootball Coins (${normalizedPlatform})`}
+        displayAmount={product.price}
+        initialPhone={customerPhone}
+        basePayload={moolreBasePayload}
+        onPaid={(res) => {
+          setMoolreModalOpen(false);
+          toast.success(`Payment Received for Order #${res.orderId || ''}! Your coins are awaiting delivery.`);
+          onClose();
+        }}
+        onSwitchToPaystack={() => {
+          setMoolreModalOpen(false);
+          setSelectedPaymentMethod('paystack');
+        }}
       />
     </>
   );

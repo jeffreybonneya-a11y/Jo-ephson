@@ -8,6 +8,9 @@ import { getApiUrl, getOptionalAuthHeaders } from "@/src/lib/api";
 import { openPaystackPopup } from "@/src/lib/paystack";
 import { useServiceStatus } from "@/src/hooks/useServiceStatus";
 import { getServiceIdForProduct } from "@/src/lib/serviceStatus";
+import PaymentMethodSelector from "@/src/components/PaymentMethodSelector";
+import MoolrePaymentModal from "@/src/components/MoolrePaymentModal";
+import type { PaymentGatewayChoice, MoolreInitPayload } from "@/src/lib/moolre";
 import {
   doc,
   onSnapshot,
@@ -124,7 +127,9 @@ export default function CheckoutForm({
   const [checkoutStep, setCheckoutStep] = useState<
     "form" | "select_method" | "momo_pay" | "momo_sent"
   >("form");
-  const [selectedPaymentMethod, setSelectedPaymentMethod] = useState<'paystack'>('paystack');
+  const [selectedPaymentMethod, setSelectedPaymentMethod] = useState<PaymentGatewayChoice>('paystack');
+  const [moolreModalOpen, setMoolreModalOpen] = useState(false);
+  const [moolreBasePayload, setMoolreBasePayload] = useState<Omit<MoolreInitPayload, 'payerPhone' | 'moolreNetwork'> | null>(null);
   const [savedFormData, setSavedFormData] = useState<z.infer<
     typeof formSchema
   > | null>(null);
@@ -460,6 +465,31 @@ export default function CheckoutForm({
     setSavedFormData(data);
     if (selectedPaymentMethod === "paystack") {
       processPaystackPayment(data);
+    } else if (selectedPaymentMethod === "moolre") {
+      const activeUser = await ensureUser();
+      const cleanPhone = (data.recipientPhone || "").replace(/[^0-9]/g, '').trim();
+      const guestEmail = cleanPhone ? `${cleanPhone}@gmail.com` : "customer@gmail.com";
+      const currentEmail = (profile?.email && profile.email.includes("@"))
+        ? profile.email
+        : (activeUser?.email || guestEmail);
+      const currentName = profile?.fullName || activeUser?.displayName || (cleanPhone ? `Customer (${cleanPhone})` : "Customer");
+      const capturedRef = typeof window !== 'undefined'
+        ? (localStorage.getItem('dgn_referred_by') || sessionStorage.getItem('dgn_referred_by') || profile?.referredBy || '')
+        : (profile?.referredBy || '');
+      setMoolreBasePayload({
+        productType: 'data',
+        bundleId: bundle.id,
+        recipientPhone: cleanPhone,
+        recipientNetwork: data.recipientNetwork,
+        fastDelivery: Boolean(isFastDeliveryPermitted && isFastDelivery),
+        fcUserId: data.fcUserId,
+        fcUsername: data.fcUsername,
+        referredBy: capturedRef ? capturedRef.trim().toUpperCase() : undefined,
+        agentId: agentContext?.id || (isAgentUser ? profile?.uid : undefined),
+        customerEmail: currentEmail,
+        customerName: currentName,
+      });
+      setMoolreModalOpen(true);
     } else {
       processMoMoDirectPayment(data);
     }
@@ -1218,7 +1248,9 @@ export default function CheckoutForm({
                 SECURE TRANSACTION
               </h3>
               <p className="text-[10px] sm:text-xs text-slate-500 dark:text-slate-400 leading-relaxed font-bold lowercase opacity-70 relative z-10">
-                You will be redirected to paystack for payment.
+                {selectedPaymentMethod === 'moolre'
+                  ? 'Pay directly with MTN, Telecel, or AT Mobile Money via Moolre.'
+                  : 'Pay securely with Paystack (Card or Mobile Money).'}
               </p>
             </div>
 
@@ -1470,25 +1502,13 @@ export default function CheckoutForm({
                   )}
                 </div>
 
-                {/* Payment Method Selector (Fixed to Paystack) */}
-                <div className="space-y-2 pt-2">
-                  <Label className="text-[8px] sm:text-[10px] font-black uppercase tracking-[0.2em] text-slate-400 dark:text-slate-500 ml-1">
-                    Payment Method
-                  </Label>
-                  <div
-                    className={`p-2.5 sm:p-3 rounded-xl border-2 transition-all flex items-center justify-between gap-1.5 border-amber-500 bg-amber-500/10 dark:bg-amber-500/20 shadow-sm ring-1 ring-amber-500`}
-                  >
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <CreditCard className={`w-3.5 h-3.5 shrink-0 text-amber-500`} />
-                      <div className="min-w-0">
-                        <p className="font-black text-[11px] text-foreground truncate uppercase">Paystack</p>
-                        <p className="text-[8px] text-slate-500 dark:text-slate-400 font-bold truncate">Card / MoMo</p>
-                      </div>
-                    </div>
-                    <span className="bg-amber-400 text-slate-950 text-[7px] font-black px-1 py-0.5 rounded shrink-0 uppercase tracking-wider">
-                      MAIN ⚡
-                    </span>
-                  </div>
+                {/* Payment Method Selector (Paystack or Moolre Mobile Money) */}
+                <div className="pt-2">
+                  <PaymentMethodSelector
+                    value={selectedPaymentMethod}
+                    onChange={setSelectedPaymentMethod}
+                    compact
+                  />
                 </div>
               </div>
 
@@ -1594,6 +1614,26 @@ export default function CheckoutForm({
           </div>
         )}
       </DialogContent>
+
+      <MoolrePaymentModal
+        isOpen={moolreModalOpen}
+        onClose={() => setMoolreModalOpen(false)}
+        productLabel={`${bundle?.network || ''} ${bundle?.name || ''}`.trim()}
+        displayAmount={finalAmountToCharge}
+        initialPhone={savedFormData?.recipientPhone || ''}
+        basePayload={moolreBasePayload}
+        onPaid={(res) => {
+          if (res.orderId) setOrderId(res.orderId);
+          if (res.orderAccessToken) setOrderAccessToken(res.orderAccessToken);
+          setMoolreModalOpen(false);
+          setOrderStatus('success');
+        }}
+        onSwitchToPaystack={() => {
+          setMoolreModalOpen(false);
+          setSelectedPaymentMethod('paystack');
+          if (savedFormData) processPaystackPayment(savedFormData);
+        }}
+      />
     </Dialog>
   );
 }

@@ -16,6 +16,9 @@ import { isOrderSuccessfullyPaid } from '../lib/orderDeduplication';
 import { getAgentStoreUrl } from '../lib/siteUrl';
 import { useServiceStatus } from '../hooks/useServiceStatus';
 import { ServiceId } from '../lib/serviceStatus';
+import PaymentMethodSelector from './PaymentMethodSelector';
+import MoolrePaymentModal from './MoolrePaymentModal';
+import type { PaymentGatewayChoice } from '../lib/moolre';
 
 interface AgentStoreProps {
   profile: any;
@@ -41,6 +44,8 @@ const parseDataAmountToMB = (amountStr: string): number => {
 export default function AgentStore({ profile, onSelectBundle }: AgentStoreProps) {
   const { isOutOfStock } = useServiceStatus();
   const [isPaying, setIsPaying] = useState(false);
+  const [unlockPaymentMethod, setUnlockPaymentMethod] = useState<PaymentGatewayChoice>('paystack');
+  const [moolreUnlockOpen, setMoolreUnlockOpen] = useState(false);
   const [isRegistering, setIsRegistering] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [isWithdrawing, setIsWithdrawing] = useState(false);
@@ -237,6 +242,12 @@ export default function AgentStore({ profile, onSelectBundle }: AgentStoreProps)
         await updateDoc(doc(db, 'users', auth.currentUser.uid), { isAgent: true });
         toast.success("Agent Access Unlocked! Welcome");
         setIsPaying(false);
+        return;
+      }
+
+      if (unlockPaymentMethod === 'moolre') {
+        setIsPaying(false);
+        setMoolreUnlockOpen(true);
         return;
       }
 
@@ -640,8 +651,22 @@ Reference Code: ${refCode}
                 Become a verified independent retail agent to unlock <span className="text-primary uppercase tracking-widest font-black">exclusive wholesale discounts</span>.
              </p>
 
+             {agentStorePrice > 0 && (
+               <div className="mb-5 text-left">
+                 <PaymentMethodSelector
+                   value={unlockPaymentMethod}
+                   onChange={setUnlockPaymentMethod}
+                   compact
+                 />
+               </div>
+             )}
+
              <Button 
-               className="w-full h-14 sm:h-16 text-lg sm:text-xl font-black rounded-xl sm:rounded-2xl bg-slate-900 text-white hover:bg-black transition-all gap-3 shadow-[0_10px_30px_rgba(0,0,0,0.1)] cursor-pointer"
+               className={`w-full h-14 sm:h-16 text-lg sm:text-xl font-black rounded-xl sm:rounded-2xl text-white transition-all gap-3 shadow-[0_10px_30px_rgba(0,0,0,0.1)] cursor-pointer ${
+                 agentStorePrice > 0 && unlockPaymentMethod === 'moolre'
+                   ? 'bg-emerald-600 hover:bg-emerald-700'
+                   : 'bg-slate-900 hover:bg-black'
+               }`}
                onClick={handlePayForAccess}
                disabled={isPaying}
              >
@@ -662,6 +687,27 @@ Reference Code: ${refCode}
                 )}
              </Button>
           </div>
+          <MoolrePaymentModal
+            isOpen={moolreUnlockOpen}
+            onClose={() => setMoolreUnlockOpen(false)}
+            productLabel="Agent Access Unlock"
+            displayAmount={agentStorePrice}
+            initialPhone={profile?.phoneNumber || ''}
+            basePayload={{
+              productType: 'agent_unlock',
+              customerEmail: profile?.email || auth.currentUser?.email || undefined,
+              customerName: profile?.fullName || auth.currentUser?.displayName || undefined,
+            }}
+            onPaid={() => {
+              setMoolreUnlockOpen(false);
+              toast.success('Agent Access Unlocked! Refreshing...');
+              window.location.reload();
+            }}
+            onSwitchToPaystack={() => {
+              setMoolreUnlockOpen(false);
+              setUnlockPaymentMethod('paystack');
+            }}
+          />
       </div>
     );
   }
