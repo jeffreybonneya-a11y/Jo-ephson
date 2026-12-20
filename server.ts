@@ -60,13 +60,27 @@ const serverClientDb = getClientFirestore(serverClientApp, fbClientConfig.firest
 console.log(`[Server Firestore] Successfully initialized Firestore database: ${fbClientConfig.firestoreDatabaseId}`);
 
 // Optional Firebase Admin initialization if service account exists
+let serverAdminServiceAccountValid = false;
 try {
     if (admin.apps.length === 0) {
         const adminConfig: admin.AppOptions = { projectId: fbClientConfig.projectId };
         if (process.env.FIREBASE_SERVICE_ACCOUNT) {
             try {
                 const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
-                adminConfig.credential = admin.credential.cert(serviceAccount);
+                if (
+                    serviceAccount &&
+                    typeof serviceAccount === 'object' &&
+                    serviceAccount.project_id === fbClientConfig.projectId &&
+                    serviceAccount.client_email &&
+                    serviceAccount.private_key
+                ) {
+                    adminConfig.credential = admin.credential.cert(serviceAccount);
+                    serverAdminServiceAccountValid = true;
+                } else {
+                    console.warn(
+                        `[Firebase Admin] FIREBASE_SERVICE_ACCOUNT project_id does not match configured project (${fbClientConfig.projectId}); skipping Admin credential.`
+                    );
+                }
             } catch (saErr: any) {
                 console.log("[Firebase Admin] Service Account notice:", saErr.message);
             }
@@ -2381,11 +2395,16 @@ app.post('/api/admin/sync-payments', async (req, res) => {
         }
 
         // Also surface any recent server-ledger orders not yet present in Firestore
+        // Skip Moolre orders here because Moolre writes durably via Firebase Admin SDK
+        // before calling the gateway, so a missing Moolre order was deleted by an admin.
         const missingOrders: any[] = [];
         const cutoffMs = Date.now() - 48 * 60 * 60 * 1000;
         for (const entry of localOrderLedger.values()) {
             if (!entry?.id || knownOrderIds.has(entry.id)) continue;
             if ((entry.savedAtMs || 0) < cutoffMs) continue;
+            const entryProvider = String(entry.orderData?.payment_provider || '').toLowerCase().trim();
+            const entryMethod = String(entry.orderData?.paymentMethod || '').toLowerCase().trim();
+            if (entryProvider === 'moolre' || entryMethod === 'moolre') continue;
             const merged = getMergedOrderData(entry.id, entry.orderData) || entry.orderData;
             missingOrders.push({
                 orderId: entry.id,
@@ -2493,27 +2512,94 @@ function getFirestoreRestBaseUrl() {
     };
 }
 
+function hasMatchingAdminServiceAccount(): boolean {
+    if (serverAdminServiceAccountValid) return true;
+    const raw = process.env.FIREBASE_SERVICE_ACCOUNT;
+    if (!raw || !raw.trim()) return false;
+    try {
+        const parsed = JSON.parse(raw.trim());
+        return Boolean(
+            parsed &&
+            typeof parsed === 'object' &&
+            parsed.project_id === fbClientConfig.projectId &&
+            typeof parsed.client_email === 'string' &&
+            typeof parsed.private_key === 'string'
+        );
+    } catch {
+        return false;
+    }
+}
+
+function isAdminSdkPermissionError(err: any): boolean {
+    const code = err?.code;
+    const msg = String(err?.message || '');
+    return code === 7 || code === 'permission-denied' || /PERMISSION_DENIED/i.test(msg);
+}
+
+function getResolvedAdminApp(): admin.app.App | null {
+    if (!hasMatchingAdminServiceAccount()) return null;
+    const defaultApp = admin.apps.find((a) => a?.name === '[DEFAULT]');
+    if (defaultApp) return defaultApp;
+    return admin.apps.find((a) => a?.name === 'dgn-moolre-prod') || null;
+}
+
+/**
+ * Formats a Firestore Timestamp with exact nanosecond precision (RFC 3339).
+ * Prevents JS Date millisecond rounding from producing an updateTime greater
+ * than the stored document version during optimistic-concurrency updates.
+ */
+function formatExactFirestoreTimestamp(ts: { seconds: number; nanoseconds: number }): string {
+    const secs = Math.floor(Number(ts.seconds) || 0);
+    const nanos = Math.max(0, Math.min(999_999_999, Math.floor(Number(ts.nanoseconds) || 0)));
+    const baseIso = new Date(secs * 1000).toISOString();
+    return baseIso.replace(/\.000Z$/, `.${String(nanos).padStart(9, '0')}Z`);
+}
+
+function parseExactFirestoreTimestamp(
+    isoString: string,
+    AdminTimestampCtor: any
+): any | null {
+    const raw = String(isoString || '').trim();
+    const match = raw.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$/);
+    if (match) {
+        const secs = Math.floor(new Date(`${match[1]}Z`).getTime() / 1000);
+        const nanos = parseInt((match[2] || '').padEnd(9, '0'), 10) || 0;
+        return new AdminTimestampCtor(secs, nanos);
+    }
+    const parsedDate = new Date(raw);
+    if (isNaN(parsedDate.getTime())) return null;
+    return AdminTimestampCtor.fromDate(parsedDate);
+}
+
 async function getAdminFirestoreDoc(
     collectionName: string,
     docId: string,
     idToken: string
 ): Promise<{ exists: boolean; id: string; data: Record<string, any>; updateTime?: string }> {
-    if (admin.apps.length > 0 && process.env.FIREBASE_SERVICE_ACCOUNT) {
-        const { getFirestore: getAdminFirestore } = await import('firebase-admin/firestore');
-        const adminDb =
-            fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
-                ? getAdminFirestore(admin.app(), fbClientConfig.firestoreDatabaseId)
-                : getAdminFirestore(admin.app());
-        const snap = await adminDb.collection(collectionName).doc(docId).get();
-        if (!snap.exists) {
-            return { exists: false, id: docId, data: {} };
+    const adminApp = getResolvedAdminApp();
+    if (adminApp) {
+        try {
+            const { getFirestore: getAdminFirestore } = await import('firebase-admin/firestore');
+            const adminDb =
+                fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
+                    ? getAdminFirestore(adminApp, fbClientConfig.firestoreDatabaseId)
+                    : getAdminFirestore(adminApp);
+            const snap = await adminDb.collection(collectionName).doc(docId).get();
+            if (!snap.exists) {
+                return { exists: false, id: docId, data: {} };
+            }
+            return {
+                exists: true,
+                id: snap.id,
+                data: snap.data() || {},
+                updateTime: snap.updateTime ? formatExactFirestoreTimestamp(snap.updateTime) : undefined,
+            };
+        } catch (adminErr: any) {
+            if (!idToken || !isAdminSdkPermissionError(adminErr)) {
+                throw adminErr;
+            }
+            console.warn(`[Admin Firestore Read] Admin SDK returned PERMISSION_DENIED for ${collectionName}/${docId}; retrying with verified admin ID token.`);
         }
-        return {
-            exists: true,
-            id: snap.id,
-            data: snap.data() || {},
-            updateTime: snap.updateTime ? snap.updateTime.toDate().toISOString() : undefined,
-        };
     }
 
     const { baseDocsUrl } = getFirestoreRestBaseUrl();
@@ -2549,33 +2635,44 @@ async function patchAdminFirestoreDoc(
     expectedUpdateTime?: string
 ): Promise<{ id: string; data: Record<string, any>; updateTime?: string }> {
     const fieldKeys = Object.keys(updates).filter((k) => updates[k] !== undefined);
-    if (admin.apps.length > 0 && process.env.FIREBASE_SERVICE_ACCOUNT) {
-        const { getFirestore: getAdminFirestore, Timestamp: AdminTimestamp } = await import('firebase-admin/firestore');
-        const adminDb =
-            fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
-                ? getAdminFirestore(admin.app(), fbClientConfig.firestoreDatabaseId)
-                : getAdminFirestore(admin.app());
-        const docRef = adminDb.collection(collectionName).doc(docId);
-        const payload: Record<string, any> = {};
-        for (const k of fieldKeys) {
-            const v = updates[k];
-            if (v && typeof v === 'object' && v.__firestoreTimestamp) {
-                payload[k] = AdminTimestamp.fromDate(new Date(String(v.__firestoreTimestamp)));
-            } else {
-                payload[k] = v;
+    const adminApp = getResolvedAdminApp();
+    if (adminApp) {
+        try {
+            const { getFirestore: getAdminFirestore, Timestamp: AdminTimestamp } = await import('firebase-admin/firestore');
+            const adminDb =
+                fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
+                    ? getAdminFirestore(adminApp, fbClientConfig.firestoreDatabaseId)
+                    : getAdminFirestore(adminApp);
+            const docRef = adminDb.collection(collectionName).doc(docId);
+            const payload: Record<string, any> = {};
+            for (const k of fieldKeys) {
+                const v = updates[k];
+                if (v && typeof v === 'object' && v.__firestoreTimestamp) {
+                    payload[k] = parseExactFirestoreTimestamp(String(v.__firestoreTimestamp), AdminTimestamp) || AdminTimestamp.fromDate(new Date(String(v.__firestoreTimestamp)));
+                } else {
+                    payload[k] = v;
+                }
             }
+            const exactPrecondition = expectedUpdateTime
+                ? parseExactFirestoreTimestamp(expectedUpdateTime, AdminTimestamp)
+                : null;
+            if (exactPrecondition) {
+                await docRef.update(payload, { lastUpdateTime: exactPrecondition });
+            } else {
+                await docRef.update(payload);
+            }
+            const refreshed = await docRef.get();
+            return {
+                id: refreshed.id,
+                data: refreshed.data() || {},
+                updateTime: refreshed.updateTime ? formatExactFirestoreTimestamp(refreshed.updateTime) : undefined,
+            };
+        } catch (adminErr: any) {
+            if (!idToken || !isAdminSdkPermissionError(adminErr)) {
+                throw adminErr;
+            }
+            console.warn(`[Admin Firestore Patch] Admin SDK returned PERMISSION_DENIED for ${collectionName}/${docId}; retrying with verified admin ID token.`);
         }
-        if (expectedUpdateTime) {
-            await docRef.update(payload, { lastUpdateTime: AdminTimestamp.fromDate(new Date(expectedUpdateTime)) });
-        } else {
-            await docRef.update(payload);
-        }
-        const refreshed = await docRef.get();
-        return {
-            id: refreshed.id,
-            data: refreshed.data() || {},
-            updateTime: refreshed.updateTime ? refreshed.updateTime.toDate().toISOString() : undefined,
-        };
     }
 
     const { baseDocsUrl } = getFirestoreRestBaseUrl();
@@ -2632,29 +2729,37 @@ async function upsertAdminFirestoreDoc(
     idToken: string
 ): Promise<{ id: string; data: Record<string, any>; updateTime?: string }> {
     const fieldKeys = Object.keys(updates).filter((k) => updates[k] !== undefined);
-    if (admin.apps.length > 0 && process.env.FIREBASE_SERVICE_ACCOUNT) {
-        const { getFirestore: getAdminFirestore, Timestamp: AdminTimestamp } = await import('firebase-admin/firestore');
-        const adminDb =
-            fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
-                ? getAdminFirestore(admin.app(), fbClientConfig.firestoreDatabaseId)
-                : getAdminFirestore(admin.app());
-        const docRef = adminDb.collection(collectionName).doc(docId);
-        const payload: Record<string, any> = {};
-        for (const k of fieldKeys) {
-            const v = updates[k];
-            if (v && typeof v === 'object' && v.__firestoreTimestamp) {
-                payload[k] = AdminTimestamp.fromDate(new Date(String(v.__firestoreTimestamp)));
-            } else {
-                payload[k] = v;
+    const adminApp = getResolvedAdminApp();
+    if (adminApp) {
+        try {
+            const { getFirestore: getAdminFirestore, Timestamp: AdminTimestamp } = await import('firebase-admin/firestore');
+            const adminDb =
+                fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
+                    ? getAdminFirestore(adminApp, fbClientConfig.firestoreDatabaseId)
+                    : getAdminFirestore(adminApp);
+            const docRef = adminDb.collection(collectionName).doc(docId);
+            const payload: Record<string, any> = {};
+            for (const k of fieldKeys) {
+                const v = updates[k];
+                if (v && typeof v === 'object' && v.__firestoreTimestamp) {
+                    payload[k] = parseExactFirestoreTimestamp(String(v.__firestoreTimestamp), AdminTimestamp) || AdminTimestamp.fromDate(new Date(String(v.__firestoreTimestamp)));
+                } else {
+                    payload[k] = v;
+                }
             }
+            await docRef.set(payload, { merge: true });
+            const refreshed = await docRef.get();
+            return {
+                id: refreshed.id,
+                data: refreshed.data() || {},
+                updateTime: refreshed.updateTime ? formatExactFirestoreTimestamp(refreshed.updateTime) : undefined,
+            };
+        } catch (adminErr: any) {
+            if (!idToken || !isAdminSdkPermissionError(adminErr)) {
+                throw adminErr;
+            }
+            console.warn(`[Admin Firestore Upsert] Admin SDK returned PERMISSION_DENIED for ${collectionName}/${docId}; retrying with verified admin ID token.`);
         }
-        await docRef.set(payload, { merge: true });
-        const refreshed = await docRef.get();
-        return {
-            id: refreshed.id,
-            data: refreshed.data() || {},
-            updateTime: refreshed.updateTime ? refreshed.updateTime.toDate().toISOString() : undefined,
-        };
     }
 
     const { baseDocsUrl } = getFirestoreRestBaseUrl();
@@ -2809,16 +2914,24 @@ async function incrementAdminAgentProfitBalance(
 ): Promise<void> {
     if (!agentId || !Number.isFinite(deltaAmount) || deltaAmount === 0) return;
 
-    if (admin.apps.length > 0 && process.env.FIREBASE_SERVICE_ACCOUNT) {
-        const { getFirestore: getAdminFirestore, FieldValue } = await import('firebase-admin/firestore');
-        const adminDb =
-            fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
-                ? getAdminFirestore(admin.app(), fbClientConfig.firestoreDatabaseId)
-                : getAdminFirestore(admin.app());
-        await adminDb.collection('agents').doc(agentId).update({
-            profit_balance: FieldValue.increment(deltaAmount),
-        });
-        return;
+    const adminApp = getResolvedAdminApp();
+    if (adminApp) {
+        try {
+            const { getFirestore: getAdminFirestore, FieldValue } = await import('firebase-admin/firestore');
+            const adminDb =
+                fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
+                    ? getAdminFirestore(adminApp, fbClientConfig.firestoreDatabaseId)
+                    : getAdminFirestore(adminApp);
+            await adminDb.collection('agents').doc(agentId).update({
+                profit_balance: FieldValue.increment(deltaAmount),
+            });
+            return;
+        } catch (adminErr: any) {
+            if (!idToken || !isAdminSdkPermissionError(adminErr)) {
+                throw adminErr;
+            }
+            console.warn(`[Admin Profit Update] Admin SDK returned PERMISSION_DENIED for agents/${agentId}; retrying with verified admin ID token.`);
+        }
     }
 
     const { baseDocsUrl, documentPrefix } = getFirestoreRestBaseUrl();
@@ -4960,5 +5073,7 @@ export {
   recordLocalOrder,
   recordVerifiedPayment,
   recordAdminOrderStatusInLedger,
-  serverChristmasOps
+  serverChristmasOps,
+  formatExactFirestoreTimestamp,
+  parseExactFirestoreTimestamp
 };

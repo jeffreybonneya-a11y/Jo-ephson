@@ -188,7 +188,7 @@ async function main() {
         console.log(`PASS [${passed}] ${name}`);
       });
 
-  const { app } = await import('../server');
+  const { app, formatExactFirestoreTimestamp, parseExactFirestoreTimestamp, serverAdminOrderOps } = await import('../server');
   const { server: realServer, baseUrl: realBaseUrl } = await listenEphemeral(app);
 
   const mockApp = express();
@@ -678,6 +678,87 @@ async function main() {
       });
       assert.equal(okStatus.paymentStatus, 'success');
       assert.equal(okStatus.orderId, dataOrderId);
+    });
+
+    await check('Exact nanosecond updateTime round-trips without rounding above stored version', async () => {
+      const { Timestamp } = await import('firebase-admin/firestore');
+      const samples = [
+        new Timestamp(1766217600, 123600000),
+        new Timestamp(1766217600, 999999999),
+        new Timestamp(1766217600, 100),
+        new Timestamp(1766217600, 500000),
+        new Timestamp(1766217600, 0),
+      ];
+      for (const orig of samples) {
+        const formatted = formatExactFirestoreTimestamp(orig);
+        const parsed = parseExactFirestoreTimestamp(formatted, Timestamp);
+        assert.ok(parsed, `Failed to parse ${formatted}`);
+        assert.equal(parsed.seconds, orig.seconds, `seconds mismatch for ${formatted}`);
+        assert.equal(parsed.nanoseconds, orig.nanoseconds, `nanoseconds mismatch for ${formatted}`);
+      }
+      assert.equal(typeof serverAdminOrderOps.patchDoc, 'function');
+    });
+
+    await check('Admin accept (processing) and delete are never overwritten or resurrected by Moolre', async () => {
+      collectMode = 'tr099_direct';
+      const ord = await initializeMoolrePayment({
+        productType: 'data',
+        payerPhone: '0241234567',
+        recipientPhone: '0241234567',
+        recipientNetwork: 'MTN',
+        bundleId: 'mtn_1gb',
+        authUser: { uid: 'user_1', email: 'tester@example.com', phoneNumber: '0241234567' },
+      });
+
+      // Simulate admin accepting order -> processing while payment confirms
+      const pendingDoc = store.get(`orders/${ord.orderId}`)!;
+      store.set(`orders/${ord.orderId}`, {
+        ...pendingDoc,
+        status: 'processing',
+        fulfillmentStatus: 'PROCESSING',
+        adminStatus: 'PROCESSING',
+      });
+      statusMap.set(ord.externalref, 1);
+      await verifyMoolreOrderPayment({
+        orderId: ord.orderId,
+        orderAccessToken: ord.orderAccessToken,
+        authUser: { uid: 'user_1', email: 'tester@example.com' },
+        adminEmails: [],
+      });
+      const afterAcceptPay = store.get(`orders/${ord.orderId}`)!;
+      assert.equal(afterAcceptPay.status, 'processing');
+      assert.equal(afterAcceptPay.fulfillmentStatus, 'PROCESSING');
+      assert.equal(afterAcceptPay.paymentStatus, 'success');
+
+      // Simulate admin deleting order -> subsequent Moolre verify/callback must NOT recreate it
+      store.delete(`orders/${ord.orderId}`);
+      await assert.rejects(
+        () =>
+          verifyMoolreOrderPayment({
+            orderId: ord.orderId,
+            orderAccessToken: ord.orderAccessToken,
+            authUser: { uid: 'user_1', email: 'tester@example.com' },
+            adminEmails: [],
+          }),
+        (err: any) => err?.statusCode === 404 && err?.code === 'ORDER_NOT_FOUND'
+      );
+      assert.equal(store.has(`orders/${ord.orderId}`), false);
+    });
+
+    await check('Moolre order callback uses exact same orders collection and returns order_not_found after delete', async () => {
+      const missingRef = 'MOO_DELETED_00000001';
+      const payload = JSON.stringify({
+        event_id: 'evt_deleted_001',
+        event: 'transaction.completed',
+        data: { externalref: missingRef, txstatus: 1, transactionid: 'TX_DEL_1', amount: '7.00' },
+      });
+      const nowTs = Math.floor(Date.now() / 1000);
+      const validSig = computeMoolreSignature(nowTs, payload, process.env.MOOLRE_SIGNING_SECRET!);
+      const r = await rawJsonRequest(mockBaseUrl, 'POST', '/api/payments/moolre/callback', payload, {
+        'X-Moolre-Signature': `t=${nowTs},v1=${validSig}`,
+      });
+      assert.equal(r.status, 200);
+      assert.equal(r.json?.results?.[0]?.result, 'order_not_found');
     });
 
     // Clean check that crypto randomness works cleanly

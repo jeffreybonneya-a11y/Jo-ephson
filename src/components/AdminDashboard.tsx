@@ -782,6 +782,7 @@ export default function AdminDashboard() {
         paymentReference: o.paymentReference || "",
         amount: o.amount,
         paymentMethod: o.paymentMethod || "",
+        payment_provider: o.payment_provider || "",
         momoSentClicked: Boolean(o.momoSentClicked),
         createdAtMs: getCustomerTimestampMillis(o.createdAt) || now,
       }));
@@ -839,6 +840,8 @@ export default function AdminDashboard() {
           existing?.paymentMethod ||
           (resolvedProvider === "moolre" ? "Moolre" : "Paystack");
 
+        const isDeclinedOrCancelled = curStatus === "declined" || curStatus === "cancelled" || curFulfill === "declined" || curFulfill === "cancelled";
+
         await setDoc(
           doc(db, "orders", u.orderId),
           {
@@ -847,6 +850,12 @@ export default function AdminDashboard() {
             paymentMethod: resolvedMethod,
             payment_provider: resolvedProvider,
             paymentReference: u.paymentReference || existing?.paymentReference || u.orderId,
+            ...(isDeclinedOrCancelled
+              ? {
+                  paymentReviewRequired: true,
+                  paymentReviewReason: existing?.paymentReviewReason || "paid_after_declined",
+                }
+              : {}),
             ...(u.amountPaid != null ? { amountPaid: Number(u.amountPaid) } : {}),
             ...(u.paymentTimestamp ? { paymentTimestamp: u.paymentTimestamp } : {}),
             verifiedByBackend: true,
@@ -3289,15 +3298,22 @@ export default function AdminDashboard() {
                                     variant="outline"
                                     className="h-9 w-9 p-0 rounded-xl border-2 border-slate-100 dark:border-slate-800 text-red-500 hover:bg-red-50 dark:hover:bg-red-950/30 transition-all shadow-sm"
                                     title="Delete Order"
-                                    onClick={() => {
+                                    onClick={async () => {
                                       if (
-                                        window.confirm(
+                                        !window.confirm(
                                           "Royal Decree: Delete this order permanently? 👑",
                                         )
                                       ) {
-                                        deleteDoc(doc(db, "orders", order.id));
+                                        return;
+                                      }
+                                      try {
+                                        await deleteDoc(doc(db, "orders", order.id));
                                         toast.success(
                                           "Order removed from the collection! 👑",
+                                        );
+                                      } catch (err: any) {
+                                        toast.error(
+                                          `Delete failed: ${err?.message || "Could not delete order"}`,
                                         );
                                       }
                                     }}
