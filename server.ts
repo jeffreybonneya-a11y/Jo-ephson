@@ -11,6 +11,7 @@ import { getSeoPageData } from './src/data/seoPages';
 import { renderSeoHtml } from './src/lib/serverSeoHtml';
 import { processUssdRequest } from './src/server/ussd';
 import { normalizeGhanaPhone, getGhanaPhoneVariants, phonesMatch } from './src/lib/phoneUtils';
+import { isFcDetailsProduct } from './src/lib/orderDisplay';
 import { createMoolreRouter } from './server/payments/moolre/moolreRouter';
 import { configureMoolreFirebaseTarget } from './server/payments/moolre/moolreFirestore';
 import { configureMoolreLedgerHooks } from './server/payments/moolre/moolrePaymentService';
@@ -1030,6 +1031,15 @@ app.post('/api/orders/create', async (req, res) => {
         const nowMs = Date.now();
         const nowIso = new Date(nowMs).toISOString();
 
+        const orderBundleTitle = pricing.bundleName ? `${recipientNetwork} ${pricing.bundleName}` : `${recipientNetwork} Bundle`;
+        const allowsFcDetails = isFcDetailsProduct({
+            network: recipientNetwork,
+            category: pricing.category,
+            bundle: orderBundleTitle,
+        });
+        const cleanFcUserId = allowsFcDetails && fcUserId ? String(fcUserId).trim().slice(0, 120) : '';
+        const cleanFcUsername = allowsFcDetails && fcUsername ? String(fcUsername).trim().slice(0, 120) : '';
+
         const serializableOrderData: any = {
             id: orderId,
             reference: orderId,
@@ -1038,7 +1048,7 @@ app.post('/api/orders/create', async (req, res) => {
             email: customerEmail,
             phone: cleanPhone || "",
             network: recipientNetwork,
-            bundle: pricing.bundleName ? `${recipientNetwork} ${pricing.bundleName}` : `${recipientNetwork} Bundle`,
+            bundle: orderBundleTitle,
             bundleId: bundleId || "",
             amount: pricing.finalAmount,
             basePrice: pricing.basePrice,
@@ -1054,8 +1064,8 @@ app.post('/api/orders/create', async (req, res) => {
             customerName: customerName,
             verifiedByBackend: false,
             ...(referredBy ? { referredBy: String(referredBy).trim().toUpperCase() } : {}),
-            ...(fcUserId ? { fcUserId } : {}),
-            ...(fcUsername ? { fcUsername } : {}),
+            ...(cleanFcUserId ? { fcUserId: cleanFcUserId } : {}),
+            ...(cleanFcUsername ? { fcUsername: cleanFcUsername } : {}),
         };
 
         let serializableAgentOrderData: any = null;
@@ -1324,8 +1334,8 @@ function sanitizeOrderForCustomerHistory(id: string, data: any) {
         fulfillmentStatus: statuses.fulfillmentStatus,
         fulfillmentStatusLabel: statuses.fulfillmentStatusLabel,
         paymentMethod: paymentMethodRaw,
-        ...(data.fcUserId ? { fcUserId: String(data.fcUserId) } : {}),
-        ...(data.fcUsername ? { fcUsername: String(data.fcUsername) } : {}),
+        ...(isFcDetailsProduct(data) && data.fcUserId ? { fcUserId: String(data.fcUserId) } : {}),
+        ...(isFcDetailsProduct(data) && data.fcUsername ? { fcUsername: String(data.fcUsername) } : {}),
         ...(data.accountIdentifier ? { accountIdentifier: String(data.accountIdentifier) } : {}),
         ...(data.accountIdentifierType ? { accountIdentifierType: String(data.accountIdentifierType) } : {}),
         ...(data.konamiId ? { konamiId: String(data.konamiId) } : {}),

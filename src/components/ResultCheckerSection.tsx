@@ -625,9 +625,9 @@ export default function ResultCheckerSection({ agentContext, isAgentUser }: Resu
       {/* ONE-TAP INSTRUCTIONS & RECIPIENT DETAILS MODAL */}
       <ViewportModal
         isOpen={isModalOpen}
-        onClose={() => !isSubmitting && !showSuccessScreen && setIsModalOpen(false)}
-        closeOnBackdrop={!isSubmitting && !showSuccessScreen}
-        closeOnEscape={!isSubmitting && !showSuccessScreen}
+        onClose={() => !isSubmitting && !showSuccessScreen && !moolreModalOpen && setIsModalOpen(false)}
+        closeOnBackdrop={!isSubmitting && !showSuccessScreen && !moolreModalOpen}
+        closeOnEscape={!isSubmitting && !showSuccessScreen && !moolreModalOpen}
         id="result-checker-modal-overlay"
         zIndexClass="z-[105]"
         overlayClassName="bg-black/60 backdrop-blur-sm"

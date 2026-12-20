@@ -35,6 +35,13 @@ import {
   isFcOrCoinsOrder,
   isOrderSuccessfullyPaid,
 } from "@/src/lib/orderDeduplication";
+import {
+  getOrderProductCategory,
+  shouldShowFcDetails,
+  getResultsCheckerDisplay,
+  getBookingCodeDisplay,
+  getEFootballDisplay,
+} from "@/src/lib/orderDisplay";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -3015,44 +3022,48 @@ export default function AdminDashboard() {
                                         </Button>
                                       )}
                                     </div>
-                                  {order.fcUserId && order.fcUsername && (
-                                      <div className="bg-[#00FF87]/10 p-2 rounded-md border border-[#00FF87]/20 flex flex-col gap-1 mt-1">
-                                        <span className="text-[10px] font-black text-[#00FF87] uppercase tracking-tighter">
+                                  {shouldShowFcDetails(order) && (
+                                      <div className="bg-[#00FF87]/10 p-2 rounded-md border border-[#00FF87]/30 flex flex-col gap-1 mt-1">
+                                        <span className="text-[10px] font-black text-emerald-700 dark:text-[#00FF87] uppercase tracking-tighter">
                                           FC Details:
                                         </span>
-                                        <div className="flex gap-4 items-center">
-                                          <div className="flex items-center gap-1">
-                                            <span className="text-[10px] font-bold text-white">
-                                              ID: {order.fcUserId}
-                                            </span>
-                                            <Button
-                                              size="sm"
-                                              variant="ghost"
-                                              className="h-5 w-5 p-0 hover:bg-[#00FF87]/20 hover:text-[#00FF87] text-white transition-all rounded-sm"
-                                              onClick={() => {
-                                                navigator.clipboard.writeText(order.fcUserId);
-                                                toast.success(`Copied ID: ${order.fcUserId}`);
-                                              }}
-                                            >
-                                              <Copy className="w-3 h-3" />
-                                            </Button>
-                                          </div>
-                                          <div className="flex items-center gap-1">
-                                            <span className="text-[10px] font-bold text-white">
-                                              User: {order.fcUsername}
-                                            </span>
-                                            <Button
-                                              size="sm"
-                                              variant="ghost"
-                                              className="h-5 w-5 p-0 hover:bg-[#00FF87]/20 hover:text-[#00FF87] text-white transition-all rounded-sm"
-                                              onClick={() => {
-                                                navigator.clipboard.writeText(order.fcUsername);
-                                                toast.success(`Copied User: ${order.fcUsername}`);
-                                              }}
-                                            >
-                                              <Copy className="w-3 h-3" />
-                                            </Button>
-                                          </div>
+                                        <div className="flex flex-wrap gap-4 items-center">
+                                          {order.fcUserId && (
+                                            <div className="flex items-center gap-1">
+                                              <span className="text-[10px] font-bold text-slate-900 dark:text-white">
+                                                ID: {order.fcUserId}
+                                              </span>
+                                              <Button
+                                                size="sm"
+                                                variant="ghost"
+                                                className="h-5 w-5 p-0 hover:bg-[#00FF87]/20 hover:text-emerald-700 dark:hover:text-[#00FF87] text-slate-700 dark:text-white transition-all rounded-sm"
+                                                onClick={() => {
+                                                  navigator.clipboard.writeText(order.fcUserId);
+                                                  toast.success(`Copied ID: ${order.fcUserId}`);
+                                                }}
+                                              >
+                                                <Copy className="w-3 h-3" />
+                                              </Button>
+                                            </div>
+                                          )}
+                                          {order.fcUsername && (
+                                            <div className="flex items-center gap-1">
+                                              <span className="text-[10px] font-bold text-slate-900 dark:text-white">
+                                                User: {order.fcUsername}
+                                              </span>
+                                              <Button
+                                                size="sm"
+                                                variant="ghost"
+                                                className="h-5 w-5 p-0 hover:bg-[#00FF87]/20 hover:text-emerald-700 dark:hover:text-[#00FF87] text-slate-700 dark:text-white transition-all rounded-sm"
+                                                onClick={() => {
+                                                  navigator.clipboard.writeText(order.fcUsername);
+                                                  toast.success(`Copied User: ${order.fcUsername}`);
+                                                }}
+                                              >
+                                                <Copy className="w-3 h-3" />
+                                              </Button>
+                                            </div>
+                                          )}
                                         </div>
                                       </div>
                                     )}
@@ -3068,6 +3079,91 @@ export default function AdminDashboard() {
                                       </span>
                                     )}
                                   </div>
+                                  {(() => {
+                                    const productCat = getOrderProductCategory(order);
+                                    if (productCat === "results_checker") {
+                                      const rc = getResultsCheckerDisplay(order);
+                                      return (
+                                        <div className="mt-1.5 p-2 rounded-lg bg-blue-500/10 border border-blue-500/25 text-[10px] space-y-0.5 max-w-xs">
+                                          <div className="font-black text-blue-700 dark:text-blue-400 uppercase text-[9px]">
+                                            Result Checker Details
+                                          </div>
+                                          <div className="text-slate-700 dark:text-slate-200 font-semibold">
+                                            Exam Type: <span className="font-black">{rc.examType}</span>
+                                          </div>
+                                          {rc.quantity != null && (
+                                            <div className="text-slate-700 dark:text-slate-200 font-semibold">
+                                              Quantity: <span className="font-mono font-black">{rc.quantity}</span>
+                                            </div>
+                                          )}
+                                        </div>
+                                      );
+                                    }
+                                    if (productCat === "booking_code") {
+                                      const bc = getBookingCodeDisplay(order);
+                                      return (
+                                        <div className="mt-1.5 p-2 rounded-lg bg-purple-500/10 border border-purple-500/25 text-[10px] space-y-0.5 max-w-xs">
+                                          <div className="font-black text-purple-700 dark:text-purple-400 uppercase text-[9px]">
+                                            Booking Code Details
+                                          </div>
+                                          {bc.bookmaker && (
+                                            <div className="text-slate-700 dark:text-slate-200 font-semibold">
+                                              Bookmaker: <span className="font-black">{bc.bookmaker}</span>
+                                            </div>
+                                          )}
+                                          {bc.title && (
+                                            <div className="text-slate-700 dark:text-slate-200 font-semibold">
+                                              Product: <span className="font-black">{bc.title}</span>
+                                            </div>
+                                          )}
+                                          {bc.bookingCodeId && (
+                                            <div className="text-slate-600 dark:text-slate-300 font-mono text-[9px]">
+                                              ID: {bc.bookingCodeId}
+                                            </div>
+                                          )}
+                                        </div>
+                                      );
+                                    }
+                                    if (productCat === "efootball") {
+                                      const ef = getEFootballDisplay(order);
+                                      if (!ef.identifier && !ef.platform && ef.coinAmount == null) return null;
+                                      return (
+                                        <div className="mt-1.5 p-2 rounded-lg bg-yellow-500/10 border border-yellow-500/25 text-[10px] space-y-0.5 max-w-xs">
+                                          <div className="font-black text-yellow-700 dark:text-yellow-400 uppercase text-[9px]">
+                                            eFootball Order Details
+                                          </div>
+                                          {ef.identifier && (
+                                            <div className="flex items-center gap-1 text-slate-900 dark:text-white font-semibold">
+                                              <span>{ef.identifierLabel}:</span>
+                                              <span className="font-mono font-black">{ef.identifier}</span>
+                                              <Button
+                                                size="sm"
+                                                variant="ghost"
+                                                className="h-4 w-4 p-0 hover:bg-yellow-500/20 text-slate-700 dark:text-white rounded-sm"
+                                                onClick={() => {
+                                                  navigator.clipboard.writeText(ef.identifier);
+                                                  toast.success(`Copied ${ef.identifierLabel}`);
+                                                }}
+                                              >
+                                                <Copy className="w-2.5 h-2.5" />
+                                              </Button>
+                                            </div>
+                                          )}
+                                          {ef.platform && (
+                                            <div className="text-slate-700 dark:text-slate-200 font-semibold">
+                                              Platform: <span className="font-black">{ef.platform}</span>
+                                            </div>
+                                          )}
+                                          {ef.coinAmount != null && (
+                                            <div className="text-slate-700 dark:text-slate-200 font-semibold">
+                                              Coins: <span className="font-mono font-black">{ef.coinAmount.toLocaleString()}</span>
+                                            </div>
+                                          )}
+                                        </div>
+                                      );
+                                    }
+                                    return null;
+                                  })()}
                                   {(order.serviceType === "airtime" || order.category === "Airtime") && (
                                     <div className="mt-1.5 p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[10px] space-y-1 max-w-xs">
                                       <div className="flex items-center justify-between font-black text-amber-600 dark:text-amber-400 uppercase text-[9px]">
@@ -6286,47 +6382,80 @@ export default function AdminDashboard() {
                                         )}
                                       </div>
                                     </div>
-                                    {o.fcUserId && o.fcUsername && (
-                                      <div className="bg-[#00FF87]/10 p-2 rounded-md border border-[#00FF87]/20 flex flex-col gap-1 mt-2 max-w-xs">
-                                        <span className="text-[10px] font-black text-[#00FF87] uppercase tracking-tighter">
+                                    {shouldShowFcDetails(o) && (
+                                      <div className="bg-[#00FF87]/10 p-2 rounded-md border border-[#00FF87]/30 flex flex-col gap-1 mt-2 max-w-xs">
+                                        <span className="text-[10px] font-black text-emerald-700 dark:text-[#00FF87] uppercase tracking-tighter">
                                           FC Details:
                                         </span>
                                         <div className="flex flex-col gap-2">
-                                          <div className="flex items-center justify-between">
-                                            <span className="text-[10px] font-bold text-white">
-                                              ID: {o.fcUserId}
-                                            </span>
-                                            <Button
-                                              size="sm"
-                                              variant="ghost"
-                                              className="h-5 w-5 p-0 hover:bg-[#00FF87]/20 hover:text-[#00FF87] text-white transition-all rounded-sm"
-                                              onClick={() => {
-                                                navigator.clipboard.writeText(o.fcUserId);
-                                                toast.success(`Copied ID: ${o.fcUserId}`);
-                                              }}
-                                            >
-                                              <Copy className="w-3 h-3" />
-                                            </Button>
-                                          </div>
-                                          <div className="flex items-center justify-between">
-                                            <span className="text-[10px] font-bold text-white">
-                                              User: {o.fcUsername}
-                                            </span>
-                                            <Button
-                                              size="sm"
-                                              variant="ghost"
-                                              className="h-5 w-5 p-0 hover:bg-[#00FF87]/20 hover:text-[#00FF87] text-white transition-all rounded-sm"
-                                              onClick={() => {
-                                                navigator.clipboard.writeText(o.fcUsername);
-                                                toast.success(`Copied User: ${o.fcUsername}`);
-                                              }}
-                                            >
-                                              <Copy className="w-3 h-3" />
-                                            </Button>
-                                          </div>
+                                          {o.fcUserId && (
+                                            <div className="flex items-center justify-between">
+                                              <span className="text-[10px] font-bold text-slate-900 dark:text-white">
+                                                ID: {o.fcUserId}
+                                              </span>
+                                              <Button
+                                                size="sm"
+                                                variant="ghost"
+                                                className="h-5 w-5 p-0 hover:bg-[#00FF87]/20 hover:text-emerald-700 dark:hover:text-[#00FF87] text-slate-700 dark:text-white transition-all rounded-sm"
+                                                onClick={() => {
+                                                  navigator.clipboard.writeText(o.fcUserId);
+                                                  toast.success(`Copied ID: ${o.fcUserId}`);
+                                                }}
+                                              >
+                                                <Copy className="w-3 h-3" />
+                                              </Button>
+                                            </div>
+                                          )}
+                                          {o.fcUsername && (
+                                            <div className="flex items-center justify-between">
+                                              <span className="text-[10px] font-bold text-slate-900 dark:text-white">
+                                                User: {o.fcUsername}
+                                              </span>
+                                              <Button
+                                                size="sm"
+                                                variant="ghost"
+                                                className="h-5 w-5 p-0 hover:bg-[#00FF87]/20 hover:text-emerald-700 dark:hover:text-[#00FF87] text-slate-700 dark:text-white transition-all rounded-sm"
+                                                onClick={() => {
+                                                  navigator.clipboard.writeText(o.fcUsername);
+                                                  toast.success(`Copied User: ${o.fcUsername}`);
+                                                }}
+                                              >
+                                                <Copy className="w-3 h-3" />
+                                              </Button>
+                                            </div>
+                                          )}
                                         </div>
                                       </div>
                                     )}
+                                    {(() => {
+                                      const cat = getOrderProductCategory(o);
+                                      if (cat === "results_checker") {
+                                        const rc = getResultsCheckerDisplay(o);
+                                        return (
+                                          <p className="text-[10px] font-bold text-blue-700 dark:text-blue-400 mt-1">
+                                            {rc.examType}{rc.quantity != null ? ` × ${rc.quantity}` : ""}
+                                          </p>
+                                        );
+                                      }
+                                      if (cat === "booking_code") {
+                                        const bc = getBookingCodeDisplay(o);
+                                        return (
+                                          <p className="text-[10px] font-bold text-purple-700 dark:text-purple-400 mt-1">
+                                            {bc.bookmaker ? `${bc.bookmaker}: ` : ""}{bc.title}
+                                          </p>
+                                        );
+                                      }
+                                      if (cat === "efootball") {
+                                        const ef = getEFootballDisplay(o);
+                                        if (!ef.identifier) return null;
+                                        return (
+                                          <p className="text-[10px] font-bold text-yellow-700 dark:text-yellow-400 mt-1 font-mono">
+                                            {ef.identifierLabel}: {ef.identifier}
+                                          </p>
+                                        );
+                                      }
+                                      return null;
+                                    })()}
                                   </div>
                                 </TableCell>
                                 <TableCell>

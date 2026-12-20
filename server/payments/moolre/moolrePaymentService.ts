@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { normalizeGhanaPhone } from '../../../src/lib/phoneUtils';
+import { isFcDetailsProduct } from '../../../src/lib/orderDisplay';
 import {
   MoolreError,
   normalizeMoolreChannel,
@@ -356,6 +357,14 @@ async function buildAuthoritativeOrder(input: MoolreInitializeInput): Promise<{
     const fullBundleTitle = `${recipientNetwork} ${bundleName}`.trim();
     referenceLabel = fullBundleTitle.slice(0, 60);
 
+    const allowsFcDetails = isFcDetailsProduct({
+      network: recipientNetwork,
+      category: bundleDoc.category,
+      bundle: fullBundleTitle,
+    });
+    const cleanFcUserId = allowsFcDetails && input.fcUserId ? String(input.fcUserId).trim().slice(0, 120) : '';
+    const cleanFcUsername = allowsFcDetails && input.fcUsername ? String(input.fcUsername).trim().slice(0, 120) : '';
+
     orderData = {
       id: orderId,
       reference: orderId,
@@ -387,8 +396,8 @@ async function buildAuthoritativeOrder(input: MoolreInitializeInput): Promise<{
       customerName,
       verifiedByBackend: false,
       ...(referredBy ? { referredBy } : {}),
-      ...(input.fcUserId ? { fcUserId: String(input.fcUserId).trim().slice(0, 120) } : {}),
-      ...(input.fcUsername ? { fcUsername: String(input.fcUsername).trim().slice(0, 120) } : {}),
+      ...(cleanFcUserId ? { fcUserId: cleanFcUserId } : {}),
+      ...(cleanFcUsername ? { fcUsername: cleanFcUsername } : {}),
       createdAt: nowTs,
       updatedAt: nowTs,
       createdAtIso: nowIso,

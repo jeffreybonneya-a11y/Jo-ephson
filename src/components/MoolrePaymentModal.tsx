@@ -1,11 +1,5 @@
 import React, { useEffect, useState, useRef } from 'react';
-import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-  DialogDescription,
-} from '@/components/ui/dialog';
+import ViewportModal from './ViewportModal';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -18,6 +12,7 @@ import {
   RefreshCw,
   KeyRound,
   XCircle,
+  X,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import {
@@ -251,9 +246,29 @@ export default function MoolrePaymentModal({
   }, [isOpen, stage, orderId, accessToken]);
 
   return (
-    <Dialog open={isOpen} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="sm:max-w-md w-full rounded-3xl bg-white dark:bg-slate-950 border-2 border-slate-200 dark:border-slate-800 p-6 sm:p-8 max-h-[92vh] overflow-y-auto">
-        <DialogHeader className="text-center space-y-2">
+    <ViewportModal
+      isOpen={isOpen}
+      onClose={onClose}
+      id="moolre-payment-modal-overlay"
+      zIndexClass="z-[200]"
+      overlayClassName="bg-black/65 backdrop-blur-sm"
+      closeOnBackdrop={!isBusy}
+      closeOnEscape={!isBusy}
+      ariaLabel="Moolre Mobile Money Payment"
+      dataAttributes={{ 'data-moolre-modal': 'true' }}
+      cardClassName="sm:max-w-md w-full rounded-3xl bg-white dark:bg-slate-950 border-2 border-slate-200 dark:border-slate-800 shadow-2xl p-6 sm:p-8"
+    >
+      <button
+        type="button"
+        onClick={onClose}
+        aria-label="Close"
+        className="absolute top-4 right-4 z-20 inline-flex h-8 w-8 items-center justify-center rounded-full text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white transition-colors cursor-pointer"
+      >
+        <X className="w-4 h-4" />
+      </button>
+
+      <div className="space-y-4">
+        <div className="text-center space-y-2">
           <div className="mx-auto w-12 h-12 rounded-2xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
             {stage === 'paid' ? (
               <CheckCircle2 className="w-6 h-6" />
@@ -265,21 +280,21 @@ export default function MoolrePaymentModal({
               <Smartphone className="w-6 h-6" />
             )}
           </div>
-          <DialogTitle className="text-xl font-black uppercase tracking-tight text-foreground dark:text-white">
+          <h2 className="text-xl font-black uppercase tracking-tight text-foreground dark:text-white">
             {stage === 'enter_details' && 'Moolre Mobile Money'}
             {stage === 'otp_required' && 'Verify Your Phone'}
             {stage === 'awaiting_pin' && 'Approve On Your Phone'}
             {stage === 'paid' && 'Payment Confirmed!'}
             {stage === 'review_required' && 'Payment Under Review'}
             {stage === 'failed' && 'Payment Not Completed'}
-          </DialogTitle>
-          <DialogDescription className="text-xs text-slate-500 dark:text-slate-400 font-medium">
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400 font-medium">
             {productLabel} &bull;{' '}
             <span className="font-black text-foreground dark:text-white font-mono">
               GH₵ {Number(confirmedAmount || displayAmount).toFixed(2)}
             </span>
-          </DialogDescription>
-        </DialogHeader>
+          </p>
+        </div>
 
         {stage === 'enter_details' && (
           <form onSubmit={handleStartPayment} className="space-y-5 pt-2">
@@ -504,7 +519,7 @@ export default function MoolrePaymentModal({
             </div>
           </div>
         )}
-      </DialogContent>
-    </Dialog>
+      </div>
+    </ViewportModal>
   );
 }

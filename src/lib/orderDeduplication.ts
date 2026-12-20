@@ -1,4 +1,5 @@
 import { collection, getDocs, deleteDoc, doc, Firestore } from "firebase/firestore";
+import { getOrderProductCategory, isFcDetailsProduct } from "./orderDisplay";
 
 export interface DuplicateScanResult {
   totalScanned: number;
@@ -37,25 +38,7 @@ export function getOrderTimestamp(order: any): number {
  */
 export function isFcOrCoinsOrder(order: any): boolean {
   if (!order) return false;
-  const net = normalizeStr(order.network);
-  const bundle = normalizeStr(order.bundle || order.bundleName);
-  const cat = normalizeStr(order.category);
-
-  return (
-    net.includes("fc") ||
-    net.includes("fifa") ||
-    net.includes("silver") ||
-    net.includes("coin") ||
-    bundle.includes("fc point") ||
-    bundle.includes("fc silver") ||
-    bundle.includes("fifa") ||
-    bundle.includes("game coin") ||
-    bundle.includes("fc mobile") ||
-    cat.includes("fc") ||
-    cat.includes("silver") ||
-    !!order.fcUserId ||
-    !!order.fcUsername
-  );
+  return isFcDetailsProduct(order) || getOrderProductCategory(order) === "efootball";
 }
 
 /**

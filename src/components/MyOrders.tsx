@@ -8,6 +8,7 @@ import {
 import { db, auth } from "../lib/firebase";
 import { getApiUrl } from "@/src/lib/api";
 import { normalizeGhanaPhone, formatGhanaPhoneDisplay } from "@/src/lib/phoneUtils";
+import { shouldShowFcDetails } from "@/src/lib/orderDisplay";
 import { UserProfile } from "@/src/types";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -818,10 +819,10 @@ export default function MyOrders({ user, profile, onBackHome }: MyOrdersProps) {
                     </div>
 
                     {/* Service Specific Metadata */}
-                    {order.fcUserId && order.fcUsername && (
+                    {shouldShowFcDetails(order) && (
                       <div className="flex flex-wrap items-center gap-4 text-[11px] font-black text-emerald-600 dark:text-[#00FF87] uppercase tracking-wider bg-emerald-500/10 w-fit px-3 py-1.5 rounded-lg border border-emerald-500/20">
-                        <span>FC ID: {order.fcUserId}</span>
-                        <span>User: {order.fcUsername}</span>
+                        {order.fcUserId && <span>FC ID: {order.fcUserId}</span>}
+                        {order.fcUsername && <span>User: {order.fcUsername}</span>}
                       </div>
                     )}
 

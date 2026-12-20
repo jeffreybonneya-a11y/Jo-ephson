@@ -8,6 +8,7 @@ import { getApiUrl, getOptionalAuthHeaders } from "@/src/lib/api";
 import { openPaystackPopup } from "@/src/lib/paystack";
 import { useServiceStatus } from "@/src/hooks/useServiceStatus";
 import { getServiceIdForProduct } from "@/src/lib/serviceStatus";
+import { isFcDetailsNetwork } from "@/src/lib/orderDisplay";
 import PaymentMethodSelector from "@/src/components/PaymentMethodSelector";
 import MoolrePaymentModal from "@/src/components/MoolrePaymentModal";
 import type { PaymentGatewayChoice, MoolreInitPayload } from "@/src/lib/moolre";
@@ -355,6 +356,12 @@ export default function CheckoutForm({
   const finalAmountToCharge = applicableBasePrice + effectiveFastDeliveryFee + totalHiddenCharges;
 
   useEffect(() => {
+    setValue("fcUserId", "");
+    setValue("fcUsername", "");
+    setSavedFormData(null);
+  }, [bundle?.id, bundle?.network, setValue]);
+
+  useEffect(() => {
     if (
       bundle &&
       [
@@ -476,14 +483,17 @@ export default function CheckoutForm({
       const capturedRef = typeof window !== 'undefined'
         ? (localStorage.getItem('dgn_referred_by') || sessionStorage.getItem('dgn_referred_by') || profile?.referredBy || '')
         : (profile?.referredBy || '');
+      const includeFcFields = isFcDetailsNetwork(data.recipientNetwork);
+      const cleanFcUserId = includeFcFields ? String(data.fcUserId || "").trim() : "";
+      const cleanFcUsername = includeFcFields ? String(data.fcUsername || "").trim() : "";
       setMoolreBasePayload({
         productType: 'data',
         bundleId: bundle.id,
         recipientPhone: cleanPhone,
         recipientNetwork: data.recipientNetwork,
         fastDelivery: Boolean(isFastDeliveryPermitted && isFastDelivery),
-        fcUserId: data.fcUserId,
-        fcUsername: data.fcUsername,
+        ...(cleanFcUserId ? { fcUserId: cleanFcUserId } : {}),
+        ...(cleanFcUsername ? { fcUsername: cleanFcUsername } : {}),
         referredBy: capturedRef ? capturedRef.trim().toUpperCase() : undefined,
         agentId: agentContext?.id || (isAgentUser ? profile?.uid : undefined),
         customerEmail: currentEmail,
@@ -527,6 +537,10 @@ export default function CheckoutForm({
 
       const isFastDeliveryActive = Boolean(isFastDeliveryPermitted && isFastDelivery);
 
+      const includeFcFields = isFcDetailsNetwork(data.recipientNetwork);
+      const cleanFcUserId = includeFcFields ? String(data.fcUserId || "").trim() : "";
+      const cleanFcUsername = includeFcFields ? String(data.fcUsername || "").trim() : "";
+
       const authHeaders = await getOptionalAuthHeaders();
       const createRes = await fetch(getApiUrl('/api/orders/create'), {
         method: 'POST',
@@ -537,8 +551,8 @@ export default function CheckoutForm({
           recipientNetwork: data.recipientNetwork,
           paymentMethod: 'momo_direct',
           fastDelivery: isFastDeliveryActive,
-          fcUserId: data.fcUserId,
-          fcUsername: data.fcUsername,
+          ...(cleanFcUserId ? { fcUserId: cleanFcUserId } : {}),
+          ...(cleanFcUsername ? { fcUsername: cleanFcUsername } : {}),
           referredBy: validRefCode,
           agentId: agentContext?.id || (isAgentUser ? profile?.uid : undefined),
           customerEmail: currentEmail,
@@ -630,6 +644,10 @@ export default function CheckoutForm({
 
       const isFastDeliveryActive = Boolean(isFastDeliveryPermitted && isFastDelivery);
 
+      const includeFcFields = isFcDetailsNetwork(data.recipientNetwork);
+      const cleanFcUserId = includeFcFields ? String(data.fcUserId || "").trim() : "";
+      const cleanFcUsername = includeFcFields ? String(data.fcUsername || "").trim() : "";
+
       const authHeaders = await getOptionalAuthHeaders();
       const createRes = await fetch(getApiUrl('/api/orders/create'), {
         method: 'POST',
@@ -640,8 +658,8 @@ export default function CheckoutForm({
           recipientNetwork: data.recipientNetwork,
           paymentMethod: 'paystack',
           fastDelivery: isFastDeliveryActive,
-          fcUserId: data.fcUserId,
-          fcUsername: data.fcUsername,
+          ...(cleanFcUserId ? { fcUserId: cleanFcUserId } : {}),
+          ...(cleanFcUsername ? { fcUsername: cleanFcUsername } : {}),
           referredBy: validPaystackRef,
           agentId: agentContext?.id || (isAgentUser ? profile?.uid : undefined),
           customerEmail: currentEmail,
