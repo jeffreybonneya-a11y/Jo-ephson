@@ -7,6 +7,8 @@ import { onAuthStateChanged, User } from 'firebase/auth';
 import { db, auth } from '../lib/firebase';
 import { openPaystackPopup } from '../lib/paystack';
 import { getApiUrl, getOptionalAuthHeaders } from '../lib/api';
+import { usePaymentAvailability, fetchLivePaymentAvailability } from '../hooks/usePaymentAvailability';
+import { PAYMENTS_UNAVAILABLE_MESSAGE } from '../lib/paymentAvailability';
 import { toast } from 'sonner';
 import ViewportModal from './ViewportModal';
 
@@ -99,7 +101,7 @@ export const GetFreeDataWidget: React.FC = () => {
     return () => window.removeEventListener('OPEN_FREE_DATA_MODAL', handleTrigger);
   }, [currentUser, servicePrice]);
   
-  // Modal Stages: 'pay' | 'spin' | 'win_form' | 'win_success' | 'loss' | 'daily_limit'
+  const { isPaystackAvailable } = usePaymentAvailability();
   const [stage, setStage] = useState<'pay' | 'spin' | 'win_form' | 'win_success' | 'loss' | 'daily_limit'>('pay');
   
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
@@ -205,6 +207,12 @@ export const GetFreeDataWidget: React.FC = () => {
     if (servicePrice <= 0) {
       setStage('spin');
       toast.success("Spin unlocked for FREE!");
+      return;
+    }
+
+    const liveAvailability = await fetchLivePaymentAvailability();
+    if (!liveAvailability.paystack) {
+      toast.error("Paystack is temporarily unavailable. Please try again later.");
       return;
     }
 
@@ -534,11 +542,13 @@ export const GetFreeDataWidget: React.FC = () => {
                     <div className="w-full pt-1 shrink-0">
                       <button
                         type="button"
-                        disabled={isSubmitting}
+                        disabled={isSubmitting || (servicePrice > 0 && !isPaystackAvailable)}
                         onClick={handleInitiatePayment}
-                        className="w-full h-11 sm:h-12 bg-gradient-to-r from-amber-400 via-yellow-400 to-amber-500 hover:brightness-110 text-slate-950 font-black rounded-xl flex items-center justify-center gap-2 shadow-[0_4px_15px_rgba(245,158,11,0.3)] uppercase tracking-wider text-xs sm:text-sm transition-all active:scale-95 disabled:opacity-50 cursor-pointer"
+                        className="w-full h-11 sm:h-12 bg-gradient-to-r from-amber-400 via-yellow-400 to-amber-500 hover:brightness-110 text-slate-950 font-black rounded-xl flex items-center justify-center gap-2 shadow-[0_4px_15px_rgba(245,158,11,0.3)] uppercase tracking-wider text-xs sm:text-sm transition-all active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                       >
-                        {isSubmitting ? (
+                        {servicePrice > 0 && !isPaystackAvailable ? (
+                          <span className="text-[11px] px-2">{PAYMENTS_UNAVAILABLE_MESSAGE}</span>
+                        ) : isSubmitting ? (
                           <>
                             <Loader2 className="w-4 h-4 animate-spin text-slate-950" /> Launching...
                           </>

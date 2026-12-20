@@ -19,6 +19,8 @@ import { ServiceId } from '../lib/serviceStatus';
 import PaymentMethodSelector from './PaymentMethodSelector';
 import MoolrePaymentModal from './MoolrePaymentModal';
 import type { PaymentGatewayChoice } from '../lib/moolre';
+import { usePaymentAvailability, fetchLivePaymentAvailability } from '../hooks/usePaymentAvailability';
+import { getGatewayUnavailableMessage, isGatewayAvailable, resolveSelectedGateway, PAYMENTS_UNAVAILABLE_MESSAGE } from '../lib/paymentAvailability';
 
 interface AgentStoreProps {
   profile: any;
@@ -43,6 +45,7 @@ const parseDataAmountToMB = (amountStr: string): number => {
 
 export default function AgentStore({ profile, onSelectBundle }: AgentStoreProps) {
   const { isOutOfStock } = useServiceStatus();
+  const { bothUnavailable: arePaymentsUnavailable } = usePaymentAvailability();
   const [isPaying, setIsPaying] = useState(false);
   const [unlockPaymentMethod, setUnlockPaymentMethod] = useState<PaymentGatewayChoice>('paystack');
   const [moolreUnlockOpen, setMoolreUnlockOpen] = useState(false);
@@ -241,6 +244,17 @@ export default function AgentStore({ profile, onSelectBundle }: AgentStoreProps)
       if (priceToPay <= 0) {
         await updateDoc(doc(db, 'users', auth.currentUser.uid), { isAgent: true });
         toast.success("Agent Access Unlocked! Welcome");
+        setIsPaying(false);
+        return;
+      }
+
+      const liveAvailability = await fetchLivePaymentAvailability();
+      if (!isGatewayAvailable(unlockPaymentMethod, liveAvailability)) {
+        const fallback = resolveSelectedGateway(unlockPaymentMethod, liveAvailability);
+        if (fallback) {
+          setUnlockPaymentMethod(fallback);
+        }
+        toast.error(getGatewayUnavailableMessage(unlockPaymentMethod, liveAvailability));
         setIsPaying(false);
         return;
       }
@@ -662,15 +676,17 @@ Reference Code: ${refCode}
              )}
 
              <Button 
-               className={`w-full h-14 sm:h-16 text-lg sm:text-xl font-black rounded-xl sm:rounded-2xl text-white transition-all gap-3 shadow-[0_10px_30px_rgba(0,0,0,0.1)] cursor-pointer ${
+               className={`w-full h-14 sm:h-16 text-lg sm:text-xl font-black rounded-xl sm:rounded-2xl text-white transition-all gap-3 shadow-[0_10px_30px_rgba(0,0,0,0.1)] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                  agentStorePrice > 0 && unlockPaymentMethod === 'moolre'
                    ? 'bg-emerald-600 hover:bg-emerald-700'
                    : 'bg-slate-900 hover:bg-black'
                }`}
                onClick={handlePayForAccess}
-               disabled={isPaying}
+               disabled={isPaying || (agentStorePrice > 0 && arePaymentsUnavailable)}
              >
-                {isPaying ? (
+                {agentStorePrice > 0 && arePaymentsUnavailable ? (
+                  <span className="text-xs sm:text-sm leading-tight">{PAYMENTS_UNAVAILABLE_MESSAGE}</span>
+                ) : isPaying ? (
                   <Loader2 className="w-6 h-6 animate-spin" />
                 ) : (
                   <>

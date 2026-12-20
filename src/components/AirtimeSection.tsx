@@ -28,6 +28,8 @@ import { notifyPostPurchasePaymentVerified } from "@/src/lib/postPurchaseWhatsAp
 import PaymentMethodSelector from "@/src/components/PaymentMethodSelector";
 import MoolrePaymentModal from "@/src/components/MoolrePaymentModal";
 import type { PaymentGatewayChoice, MoolreInitPayload } from "@/src/lib/moolre";
+import { usePaymentAvailability, fetchLivePaymentAvailability } from "@/src/hooks/usePaymentAvailability";
+import { getGatewayUnavailableMessage, isGatewayAvailable, resolveSelectedGateway, PAYMENTS_UNAVAILABLE_MESSAGE } from "@/src/lib/paymentAvailability";
 
 interface AirtimeSectionProps {
   profile?: any;
@@ -38,6 +40,7 @@ const MTN_PREFIXES = ["024", "025", "053", "054", "055", "059"];
 const QUICK_AMOUNTS = [5, 10, 20, 50, 100, 200];
 
 export default function AirtimeSection({ profile, agentContext }: AirtimeSectionProps) {
+  const { bothUnavailable: arePaymentsUnavailable } = usePaymentAvailability();
   const [airtimeSettings, setAirtimeSettings] = useState<{
     enabled: boolean;
     serviceCharge: number;
@@ -152,6 +155,16 @@ export default function AirtimeSection({ profile, agentContext }: AirtimeSection
         description: "You must be signed in with your Google account to order.",
       });
       window.dispatchEvent(new CustomEvent("OPEN_AUTH_MODAL"));
+      return;
+    }
+
+    const liveAvailability = await fetchLivePaymentAvailability();
+    if (!isGatewayAvailable(selectedPaymentMethod, liveAvailability)) {
+      const fallback = resolveSelectedGateway(selectedPaymentMethod, liveAvailability);
+      if (fallback) {
+        setSelectedPaymentMethod(fallback);
+      }
+      toast.error(getGatewayUnavailableMessage(selectedPaymentMethod, liveAvailability));
       return;
     }
 
@@ -617,7 +630,7 @@ export default function AirtimeSection({ profile, agentContext }: AirtimeSection
 
                 <Button
                   id="airtime-submit-pay-btn"
-                  disabled={isSubmitting || !airtimeSettings.enabled || !isPhoneValid || airtimeAmount < 1}
+                  disabled={isSubmitting || !airtimeSettings.enabled || !isPhoneValid || airtimeAmount < 1 || arePaymentsUnavailable}
                   onClick={handleInitiatePayment}
                   className={`w-full h-12 rounded-2xl font-black text-xs uppercase tracking-widest shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                     selectedPaymentMethod === "moolre"
@@ -625,7 +638,9 @@ export default function AirtimeSection({ profile, agentContext }: AirtimeSection
                       : "bg-amber-400 hover:bg-amber-500 text-slate-950"
                   }`}
                 >
-                  {isSubmitting ? (
+                  {arePaymentsUnavailable ? (
+                    <span className="text-[11px]">{PAYMENTS_UNAVAILABLE_MESSAGE}</span>
+                  ) : isSubmitting ? (
                     <>
                       <Loader2 className="w-4 h-4 animate-spin" />
                       SECURE CHECKOUT...

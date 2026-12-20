@@ -13,6 +13,13 @@ import { processUssdRequest } from './src/server/ussd';
 import { normalizeGhanaPhone, getGhanaPhoneVariants, phonesMatch } from './src/lib/phoneUtils';
 import { isFcDetailsProduct } from './src/lib/orderDisplay';
 import { getPcGameCatalogItem, isPcGameIdentifier } from './src/lib/pcGamesCatalog';
+import {
+    DEFAULT_PAYMENT_GATEWAY_AVAILABILITY,
+    getGatewayUnavailableMessage,
+    isGatewayAvailable,
+    parsePaymentGatewayAvailabilityDoc,
+    type PaymentGatewayAvailability,
+} from './src/lib/paymentAvailability';
 import { createMoolreRouter } from './server/payments/moolre/moolreRouter';
 import { configureMoolreFirebaseTarget } from './server/payments/moolre/moolreFirestore';
 import { configureMoolreLedgerHooks } from './server/payments/moolre/moolrePaymentService';
@@ -989,6 +996,18 @@ app.post('/api/orders/create', async (req, res) => {
 
         if (!recipientNetwork) {
             return res.status(400).json({ success: false, error: 'recipientNetwork is required' });
+        }
+
+        const normalizedPaymentMethod = String(paymentMethod || 'paystack').trim().toLowerCase();
+        if (normalizedPaymentMethod === 'paystack' || normalizedPaymentMethod === 'moolre') {
+            const availability = await serverPaymentMethodsOps.getSettingsSafe();
+            if (!isGatewayAvailable(normalizedPaymentMethod, availability)) {
+                return res.status(503).json({
+                    success: false,
+                    code: 'PAYMENT_GATEWAY_UNAVAILABLE',
+                    error: getGatewayUnavailableMessage(normalizedPaymentMethod, availability),
+                });
+            }
         }
 
         const serviceId = determineServiceId({
@@ -2960,6 +2979,165 @@ async function handleAdminUpdateChristmasSettings(req: express.Request, res: exp
 app.post('/api/admin/settings/christmas', handleAdminUpdateChristmasSettings);
 app.patch('/api/admin/settings/christmas', handleAdminUpdateChristmasSettings);
 
+const serverPaymentMethodsOps = {
+    getSettings: async (): Promise<{ exists: boolean } & PaymentGatewayAvailability> => {
+        const docSnap = await serverFirestoreOps.getDoc('settings', 'payment_methods');
+        if (!docSnap) {
+            throw new Error('Failed to read payment method availability settings from Firestore');
+        }
+        if (!docSnap.exists) {
+            return { exists: false, ...DEFAULT_PAYMENT_GATEWAY_AVAILABILITY };
+        }
+        const parsed = parsePaymentGatewayAvailabilityDoc(docSnap.data() || {});
+        return {
+            exists: true,
+            ...parsed,
+        };
+    },
+    getSettingsSafe: async (): Promise<PaymentGatewayAvailability> => {
+        try {
+            const state = await serverPaymentMethodsOps.getSettings();
+            return {
+                paystack: state.paystack !== false,
+                moolre: state.moolre !== false,
+                updatedAt: state.updatedAt || null,
+                updatedBy: state.updatedBy || null,
+            };
+        } catch (err: any) {
+            console.warn('[Payment Methods Settings Read Notice]:', err?.message || err);
+            return { ...DEFAULT_PAYMENT_GATEWAY_AVAILABILITY };
+        }
+    },
+    saveSettings: async (
+        patch: { paystack?: boolean; moolre?: boolean },
+        updatedBy: string,
+        idToken: string
+    ): Promise<PaymentGatewayAvailability> => {
+        let current = { ...DEFAULT_PAYMENT_GATEWAY_AVAILABILITY };
+        try {
+            const existing = await serverPaymentMethodsOps.getSettings();
+            current = {
+                paystack: existing.paystack !== false,
+                moolre: existing.moolre !== false,
+                updatedAt: existing.updatedAt || null,
+                updatedBy: existing.updatedBy || null,
+            };
+        } catch {
+            // Proceed with default baseline if reading existing state transiently fails
+        }
+
+        const nextPaystack = typeof patch.paystack === 'boolean' ? patch.paystack : current.paystack;
+        const nextMoolre = typeof patch.moolre === 'boolean' ? patch.moolre : current.moolre;
+        const nowIso = new Date().toISOString();
+
+        const saved = await upsertAdminFirestoreDoc(
+            'settings',
+            'payment_methods',
+            {
+                paystack: nextPaystack,
+                moolre: nextMoolre,
+                updatedAt: { __firestoreTimestamp: nowIso },
+                updatedBy,
+            },
+            idToken
+        );
+
+        return {
+            paystack: saved.data?.paystack === false ? false : true,
+            moolre: saved.data?.moolre === false ? false : true,
+            updatedAt: typeof saved.data?.updatedAt === 'string' ? saved.data.updatedAt : nowIso,
+            updatedBy: String(saved.data?.updatedBy || updatedBy),
+        };
+    },
+};
+
+// Public read endpoint for payment gateway availability (used by storefront & checkout live sync)
+app.get('/api/settings/payment-methods', async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    try {
+        const state = await serverPaymentMethodsOps.getSettings();
+        return res.json({
+            success: true,
+            paystack: state.paystack !== false,
+            moolre: state.moolre !== false,
+            exists: state.exists,
+            updatedAt: state.updatedAt || null,
+            updatedBy: state.updatedBy || null,
+        });
+    } catch (err: any) {
+        console.warn('[Payment Methods Settings Get Notice]:', err?.message || err);
+        return res.json({
+            success: true,
+            paystack: true,
+            moolre: true,
+            fallback: true,
+        });
+    }
+});
+
+async function handleAdminUpdatePaymentMethodsSettings(req: express.Request, res: express.Response) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    try {
+        const authUser = await verifyRequestUser(req);
+        if (!authUser) {
+            return res.status(401).json({ success: false, error: 'Authentication required' });
+        }
+        if (!ADMIN_EMAILS_LIST.includes(authUser.email.toLowerCase().trim())) {
+            return res.status(403).json({ success: false, error: 'Admin authorization required' });
+        }
+
+        const hasPaystack = Object.prototype.hasOwnProperty.call(req.body || {}, 'paystack');
+        const hasMoolre = Object.prototype.hasOwnProperty.call(req.body || {}, 'moolre');
+
+        if (!hasPaystack && !hasMoolre) {
+            return res.status(400).json({
+                success: false,
+                error: 'Invalid payload: provide paystack and/or moolre boolean field',
+            });
+        }
+        if (hasPaystack && typeof req.body.paystack !== 'boolean') {
+            return res.status(400).json({
+                success: false,
+                error: 'Invalid payload: paystack must be a boolean',
+            });
+        }
+        if (hasMoolre && typeof req.body.moolre !== 'boolean') {
+            return res.status(400).json({
+                success: false,
+                error: 'Invalid payload: moolre must be a boolean',
+            });
+        }
+
+        const idToken = String(req.headers['authorization'] || '').slice(7).trim();
+        const confirmed = await serverPaymentMethodsOps.saveSettings(
+            {
+                ...(hasPaystack ? { paystack: req.body.paystack } : {}),
+                ...(hasMoolre ? { moolre: req.body.moolre } : {}),
+            },
+            authUser.email,
+            idToken
+        );
+
+        return res.json({
+            success: true,
+            paystack: confirmed.paystack !== false,
+            moolre: confirmed.moolre !== false,
+            updatedAt: confirmed.updatedAt,
+            updatedBy: confirmed.updatedBy,
+        });
+    } catch (err: any) {
+        console.error('[Admin Payment Methods Settings Update Error]:', err?.message || err);
+        const statusCode = err?.httpStatus === 401 || err?.httpStatus === 403 ? err.httpStatus : 500;
+        return res.status(statusCode).json({
+            success: false,
+            error: err?.message || 'Failed to update payment method availability in database',
+        });
+    }
+}
+
+app.post('/api/admin/settings/payment-methods', handleAdminUpdatePaymentMethodsSettings);
+app.patch('/api/admin/settings/payment-methods', handleAdminUpdatePaymentMethodsSettings);
+
 async function incrementAdminAgentProfitBalance(
     agentId: string,
     deltaAmount: number,
@@ -3256,6 +3434,15 @@ async function handlePaystackInitialize(req: express.Request, res: express.Respo
         const { email, amount, reference, callback_url, currency, bookingCodeId, userId, customerName, customerPhone, metadata } = req.body;
         if (!email || !reference || !callback_url) {
             return res.status(400).json({ success: false, error: 'Email, reference, and callback_url are required' });
+        }
+
+        const paymentAvailability = await serverPaymentMethodsOps.getSettingsSafe();
+        if (!paymentAvailability.paystack) {
+            return res.status(503).json({
+                success: false,
+                code: 'PAYMENT_GATEWAY_UNAVAILABLE',
+                error: getGatewayUnavailableMessage('paystack', paymentAvailability),
+            });
         }
 
         let existingOrderData: any = null;
@@ -5127,6 +5314,7 @@ export {
   recordVerifiedPayment,
   recordAdminOrderStatusInLedger,
   serverChristmasOps,
+  serverPaymentMethodsOps,
   formatExactFirestoreTimestamp,
   parseExactFirestoreTimestamp
 };

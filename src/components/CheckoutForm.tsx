@@ -12,6 +12,8 @@ import { isFcDetailsNetwork } from "@/src/lib/orderDisplay";
 import PaymentMethodSelector from "@/src/components/PaymentMethodSelector";
 import MoolrePaymentModal from "@/src/components/MoolrePaymentModal";
 import type { PaymentGatewayChoice, MoolreInitPayload } from "@/src/lib/moolre";
+import { usePaymentAvailability, fetchLivePaymentAvailability } from "@/src/hooks/usePaymentAvailability";
+import { getGatewayUnavailableMessage, isGatewayAvailable, resolveSelectedGateway, PAYMENTS_UNAVAILABLE_MESSAGE } from "@/src/lib/paymentAvailability";
 import {
   doc,
   onSnapshot,
@@ -264,6 +266,7 @@ export default function CheckoutForm({
 
   const watchNetwork = watch("recipientNetwork");
   const { isOutOfStock, getServiceName } = useServiceStatus();
+  const { bothUnavailable: arePaymentsUnavailable } = usePaymentAvailability();
   const activeServiceId = bundle
     ? getServiceIdForProduct({
         ...bundle,
@@ -454,7 +457,26 @@ export default function CheckoutForm({
       toast.error(`${unavailableServiceName} is temporarily Out of Stock.`);
       return;
     }
+    const liveAvailability = await fetchLivePaymentAvailability();
+    if (!liveAvailability.paystack) {
+      if (liveAvailability.moolre) {
+        setSelectedPaymentMethod("moolre");
+      }
+      toast.error(getGatewayUnavailableMessage("paystack", liveAvailability));
+      return;
+    }
     setSavedFormData(data);
+    if (selectedPaymentMethod === "paystack" || selectedPaymentMethod === "moolre") {
+      const liveAvailability = await fetchLivePaymentAvailability();
+      if (!isGatewayAvailable(selectedPaymentMethod, liveAvailability)) {
+        const fallback = resolveSelectedGateway(selectedPaymentMethod, liveAvailability);
+        if (fallback) {
+          setSelectedPaymentMethod(fallback);
+        }
+        toast.error(getGatewayUnavailableMessage(selectedPaymentMethod, liveAvailability));
+        return;
+      }
+    }
     if (selectedPaymentMethod === "paystack") {
       processPaystackPayment(data);
     } else if (selectedPaymentMethod === "moolre") {
@@ -996,11 +1018,13 @@ export default function CheckoutForm({
 
             <Button
               onClick={handleProceedPayment}
-              disabled={isSubmitting || isServiceUnavailable}
+              disabled={isSubmitting || isServiceUnavailable || arePaymentsUnavailable}
               className="w-full h-14 text-lg font-black gap-2 rounded-2xl shadow-xl bg-primary text-secondary hover:shadow-2xl transition-all disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {isServiceUnavailable ? (
                 <span>OUT OF STOCK</span>
+              ) : arePaymentsUnavailable ? (
+                <span className="text-xs sm:text-sm">{PAYMENTS_UNAVAILABLE_MESSAGE}</span>
               ) : isSubmitting ? (
                 <div className="flex items-center gap-3">
                   <Loader2 className="h-5 w-5 animate-spin" />
@@ -1520,10 +1544,12 @@ export default function CheckoutForm({
               <Button
                 type="submit"
                 className="w-full h-12 sm:h-16 text-base sm:text-xl font-black gap-2 sm:gap-3 rounded-xl sm:rounded-[1.5rem] shadow-lg hover:shadow-2xl transition-all bg-primary text-secondary mb-2 disabled:opacity-50 disabled:cursor-not-allowed"
-                disabled={isSubmitting || isServiceUnavailable}
+                disabled={isSubmitting || isServiceUnavailable || arePaymentsUnavailable}
               >
                 {isServiceUnavailable ? (
                   <span>OUT OF STOCK</span>
+                ) : arePaymentsUnavailable ? (
+                  <span className="text-xs sm:text-sm">{PAYMENTS_UNAVAILABLE_MESSAGE}</span>
                 ) : isSubmitting ? (
                   <div className="flex items-center gap-3">
                     <Loader2 className="h-5 w-5 sm:h-6 sm:w-6 animate-spin" />

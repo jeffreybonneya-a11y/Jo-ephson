@@ -6,6 +6,8 @@ import { toast } from 'sonner';
 import { auth } from '../lib/firebase';
 import { openPaystackPopup } from '../lib/paystack';
 import { getApiUrl, getOptionalAuthHeaders } from '../lib/api';
+import { usePaymentAvailability, fetchLivePaymentAvailability } from '../hooks/usePaymentAvailability';
+import { PAYMENTS_UNAVAILABLE_MESSAGE } from '../lib/paymentAvailability';
 import ViewportModal from './ViewportModal';
 
 const getTodayKey = () => {
@@ -114,11 +116,18 @@ export default function FreeDataFloatingWidget(_props: FreeDataFloatingWidgetPro
     }
   };
 
+  const { isPaystackAvailable } = usePaymentAvailability();
+
   // Step 1: Process Paystack Payment of GH₵1
   const handlePaystackPayment = async () => {
     if (checkHasSpunToday(auth.currentUser?.uid)) {
       toast.error("You've already used your daily spin for today! Come back tomorrow");
       setStep('daily_limit');
+      return;
+    }
+    const liveAvailability = await fetchLivePaymentAvailability();
+    if (!liveAvailability.paystack) {
+      toast.error("Paystack is temporarily unavailable. Please try again later.");
       return;
     }
     setIsPaying(true);
@@ -356,11 +365,13 @@ export default function FreeDataFloatingWidget(_props: FreeDataFloatingWidgetPro
                     </div>
 
                     <button
-                      disabled={isPaying}
+                      disabled={isPaying || !isPaystackAvailable}
                       onClick={handlePaystackPayment}
-                      className="w-full h-13 rounded-2xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black uppercase text-sm tracking-wider flex items-center justify-center gap-2 shadow-lg shadow-amber-400/20 transition-all active:scale-95 disabled:opacity-50 cursor-pointer"
+                      className="w-full h-13 rounded-2xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black uppercase text-sm tracking-wider flex items-center justify-center gap-2 shadow-lg shadow-amber-400/20 transition-all active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                     >
-                      {isPaying ? (
+                      {!isPaystackAvailable ? (
+                        <span className="text-xs px-2">{PAYMENTS_UNAVAILABLE_MESSAGE}</span>
+                      ) : isPaying ? (
                         <>
                           <Loader2 className="w-5 h-5 animate-spin" /> Processing Payment...
                         </>

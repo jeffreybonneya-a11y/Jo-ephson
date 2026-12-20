@@ -3,6 +3,10 @@ import { normalizeGhanaPhone } from '../../../src/lib/phoneUtils';
 import { isFcDetailsProduct } from '../../../src/lib/orderDisplay';
 import { getPcGameCatalogItem, isPcGameIdentifier } from '../../../src/lib/pcGamesCatalog';
 import {
+  getGatewayUnavailableMessage,
+  parsePaymentGatewayAvailabilityDoc,
+} from '../../../src/lib/paymentAvailability';
+import {
   MoolreError,
   normalizeMoolreChannel,
   detectGhanaNetworkChannel,
@@ -142,6 +146,21 @@ async function assertServiceInStock(serviceId: string | null): Promise<void> {
       'This service is temporarily Out of Stock. Please try again later or choose another service.',
       400,
       'SERVICE_OUT_OF_STOCK',
+      false
+    );
+  }
+}
+
+async function assertMoolreGatewayAvailable(): Promise<void> {
+  const db = getMoolreDb();
+  const snap = await db.doc('settings', 'payment_methods').get();
+  if (!snap.exists) return;
+  const availability = parsePaymentGatewayAvailabilityDoc(snap.data() || {});
+  if (!availability.moolre) {
+    throw new MoolreError(
+      getGatewayUnavailableMessage('moolre', availability),
+      503,
+      'PAYMENT_GATEWAY_UNAVAILABLE',
       false
     );
   }
@@ -1466,6 +1485,7 @@ function assertOrderOwnership(
 }
 
 export async function initializeMoolrePayment(input: MoolreInitializeInput): Promise<MoolrePublicStatusResult> {
+  await assertMoolreGatewayAvailable();
   const db = getMoolreDb();
   const built = await buildAuthoritativeOrder(input);
   const { orderId, externalref, orderAccessToken, orderData, agentOrderData, efootballOrderData, bookingOrderData, referenceLabel } = built;

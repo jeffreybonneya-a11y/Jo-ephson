@@ -49,6 +49,8 @@ import PaymentMethodSelector from "@/src/components/PaymentMethodSelector";
 import MoolrePaymentModal from "@/src/components/MoolrePaymentModal";
 import type { PaymentGatewayChoice, MoolreInitPayload } from "@/src/lib/moolre";
 import { useServiceStatus } from "@/src/hooks/useServiceStatus";
+import { usePaymentAvailability, fetchLivePaymentAvailability } from "@/src/hooks/usePaymentAvailability";
+import { getGatewayUnavailableMessage, isGatewayAvailable, resolveSelectedGateway, PAYMENTS_UNAVAILABLE_MESSAGE } from "@/src/lib/paymentAvailability";
 import {
   PlatformLogo,
   PLATFORMS_CONFIG,
@@ -71,6 +73,7 @@ export default function BookingCodesSection({
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<"available" | "my_codes">("available");
   const { isOutOfStock } = useServiceStatus();
+  const { bothUnavailable: arePaymentsUnavailable } = usePaymentAvailability();
   const isBookingOutOfStock = isOutOfStock("booking_codes");
 
   // Filters
@@ -431,6 +434,18 @@ export default function BookingCodesSection({
       toast.error("This booking code just expired. Purchase was aborted.");
       setCheckoutCode(null);
       return;
+    }
+
+    if (Number(checkoutCode.price) > 0) {
+      const liveAvailability = await fetchLivePaymentAvailability();
+      if (!isGatewayAvailable(selectedPaymentMethod, liveAvailability)) {
+        const fallback = resolveSelectedGateway(selectedPaymentMethod, liveAvailability);
+        if (fallback) {
+          setSelectedPaymentMethod(fallback);
+        }
+        toast.error(getGatewayUnavailableMessage(selectedPaymentMethod, liveAvailability));
+        return;
+      }
     }
 
     if (Number(checkoutCode.price) > 0 && selectedPaymentMethod === "moolre") {
@@ -1359,9 +1374,9 @@ export default function BookingCodesSection({
                   )}
                   <Button
                     onClick={handleProceedToPayment}
-                    disabled={isProcessingPayment || isBookingOutOfStock}
+                    disabled={isProcessingPayment || isBookingOutOfStock || (Number(checkoutCode.price) > 0 && arePaymentsUnavailable)}
                     className={`h-12 w-full rounded-xl font-black text-xs sm:text-sm uppercase tracking-wider shadow-lg ${
-                      isBookingOutOfStock
+                      isBookingOutOfStock || (Number(checkoutCode.price) > 0 && arePaymentsUnavailable)
                         ? "bg-slate-800 text-red-400 border border-red-500/40 cursor-not-allowed"
                         : Number(checkoutCode.price) === 0
                         ? "bg-gradient-to-r from-emerald-400 via-green-400 to-teal-400 text-slate-950 border border-emerald-300/40 shadow-[0_2px_20px_rgba(16,185,129,0.3)] hover:brightness-110 cursor-pointer"
@@ -1372,9 +1387,13 @@ export default function BookingCodesSection({
                   >
                     {isBookingOutOfStock
                       ? "Out of Stock"
+                      : Number(checkoutCode.price) > 0 && arePaymentsUnavailable
+                      ? PAYMENTS_UNAVAILABLE_MESSAGE
                       : isProcessingPayment
                       ? Number(checkoutCode.price) === 0
                         ? "Unlocking Free Code..."
+                        : selectedPaymentMethod === "moolre"
+                        ? "Connecting to Moolre..."
                         : "Connecting to Paystack..."
                       : Number(checkoutCode.price) === 0
                       ? "Claim & Reveal Code Free"

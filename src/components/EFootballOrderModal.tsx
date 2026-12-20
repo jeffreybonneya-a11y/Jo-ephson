@@ -38,6 +38,8 @@ import { useServiceStatus } from '../hooks/useServiceStatus';
 import PaymentMethodSelector from './PaymentMethodSelector';
 import MoolrePaymentModal from './MoolrePaymentModal';
 import type { PaymentGatewayChoice, MoolreInitPayload } from '../lib/moolre';
+import { usePaymentAvailability, fetchLivePaymentAvailability } from '../hooks/usePaymentAvailability';
+import { getGatewayUnavailableMessage, isGatewayAvailable, resolveSelectedGateway, PAYMENTS_UNAVAILABLE_MESSAGE } from '../lib/paymentAvailability';
 
 interface EFootballOrderModalProps {
   isOpen: boolean;
@@ -67,6 +69,7 @@ export default function EFootballOrderModal({
   const [moolreModalOpen, setMoolreModalOpen] = useState(false);
   const [moolreBasePayload, setMoolreBasePayload] = useState<Omit<MoolreInitPayload, 'payerPhone' | 'moolreNetwork'> | null>(null);
   const { isOutOfStock } = useServiceStatus();
+  const { bothUnavailable: arePaymentsUnavailable } = usePaymentAvailability();
   const isGameCoinsOutOfStock = isOutOfStock('game_coins');
 
   const currentUser = auth.currentUser;
@@ -145,6 +148,16 @@ export default function EFootballOrderModal({
 
     if (!isConfirmedCorrect) {
       toast.error('Please check the confirmation box verifying your account information.');
+      return;
+    }
+
+    const liveAvailability = await fetchLivePaymentAvailability();
+    if (!isGatewayAvailable(selectedPaymentMethod, liveAvailability)) {
+      const fallback = resolveSelectedGateway(selectedPaymentMethod, liveAvailability);
+      if (fallback) {
+        setSelectedPaymentMethod(fallback);
+      }
+      toast.error(getGatewayUnavailableMessage(selectedPaymentMethod, liveAvailability));
       return;
     }
 
@@ -592,24 +605,26 @@ export default function EFootballOrderModal({
                     <Button
                       type="button"
                       onClick={handleConfirmAndPay}
-                      disabled={!trimmedId || !isConfirmedCorrect || isSubmitting || isGameCoinsOutOfStock}
+                      disabled={!trimmedId || !isConfirmedCorrect || isSubmitting || isGameCoinsOutOfStock || arePaymentsUnavailable}
                       className={`flex-1 h-12 disabled:opacity-50 font-black rounded-xl text-xs uppercase tracking-wider shadow-xl transition-all cursor-pointer flex items-center justify-center gap-2 ${
                         selectedPaymentMethod === 'moolre'
                           ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
                           : 'bg-yellow-400 hover:bg-yellow-300 text-slate-950'
                       }`}
                     >
-                      {isSubmitting ? (
+                      {isGameCoinsOutOfStock ? (
+                        <>
+                          OUT OF STOCK
+                        </>
+                      ) : arePaymentsUnavailable ? (
+                        <span className="text-[11px] leading-tight">{PAYMENTS_UNAVAILABLE_MESSAGE}</span>
+                      ) : isSubmitting ? (
                         <>
                           <Loader2 className="w-4 h-4 animate-spin" />
                           {selectedPaymentMethod === 'moolre' ? 'Starting Moolre Payment...' : 'Creating Order & Connecting Paystack...'}
                         </>
                       ) : selectedPaymentMethod === 'moolre' ? (
                         <>Pay GH¢ {product.price.toFixed(2)} via Moolre</>
-                      ) : isGameCoinsOutOfStock ? (
-                        <>
-                          OUT OF STOCK
-                        </>
                       ) : (
                         <>
                           CONFIRM PURCHASE
