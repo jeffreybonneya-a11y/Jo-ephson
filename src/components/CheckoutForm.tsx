@@ -457,14 +457,6 @@ export default function CheckoutForm({
       toast.error(`${unavailableServiceName} is temporarily Out of Stock.`);
       return;
     }
-    const liveAvailability = await fetchLivePaymentAvailability();
-    if (!liveAvailability.paystack) {
-      if (liveAvailability.moolre) {
-        setSelectedPaymentMethod("moolre");
-      }
-      toast.error(getGatewayUnavailableMessage("paystack", liveAvailability));
-      return;
-    }
     setSavedFormData(data);
     if (selectedPaymentMethod === "paystack" || selectedPaymentMethod === "moolre") {
       const liveAvailability = await fetchLivePaymentAvailability();
