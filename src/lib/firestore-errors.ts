@@ -29,11 +29,8 @@ interface FirestoreErrorInfo {
 }
 
 export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
-  const errStr = error instanceof Error ? error.message : String(error);
-  const errCode = (error as any)?.code;
-  const isQuotaError = errCode === 'resource-exhausted' || errStr.toLowerCase().includes('quota');
   const errInfo: FirestoreErrorInfo = {
-    error: errStr,
+    error: error instanceof Error ? error.message : String(error),
     authInfo: {
       userId: auth.currentUser?.uid,
       email: auth.currentUser?.email,
@@ -50,10 +47,6 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
     operationType,
     path
   }
-  if (isQuotaError) {
-    console.warn('Firestore Quota Notice: ', JSON.stringify(errInfo));
-  } else {
-    console.error('Firestore Error: ', JSON.stringify(errInfo));
-  }
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
 }

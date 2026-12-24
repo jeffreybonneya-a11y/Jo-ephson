@@ -461,13 +461,8 @@ export default function AdminDashboard() {
           syncPendingPaymentsRef.current?.(true).catch(() => {});
         }
       },
-      (err: any) => {
-        const msg = err?.message || String(err);
-        if (err?.code === 'resource-exhausted' || msg.toLowerCase().includes('quota')) {
-          console.warn("Orders listener quota notice (Firestore free daily read units exceeded).");
-        } else {
-          console.error("Orders listener error:", err);
-        }
+      (err) => {
+        console.error("Orders listener error:", err);
       }
     );
 

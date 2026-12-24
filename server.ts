@@ -2976,7 +2976,8 @@ app.get('/api/settings/christmas', async (_req, res) => {
             exists: state.exists,
             updatedAt: state.updatedAt || null,
         });
-    } catch (_err: any) {
+    } catch (err: any) {
+        console.warn('[Christmas Settings Get Notice]:', err?.message || err);
         return res.json({
             success: true,
             christmasEnabled: false,
@@ -3028,19 +3029,18 @@ app.patch('/api/admin/settings/christmas', handleAdminUpdateChristmasSettings);
 
 const serverPaymentMethodsOps = {
     getSettings: async (): Promise<{ exists: boolean } & PaymentGatewayAvailability> => {
-        try {
-            const docSnap = await serverFirestoreOps.getDoc('settings', 'payment_methods');
-            if (!docSnap || !docSnap.exists) {
-                return { exists: false, ...DEFAULT_PAYMENT_GATEWAY_AVAILABILITY };
-            }
-            const parsed = parsePaymentGatewayAvailabilityDoc(docSnap.data() || {});
-            return {
-                exists: true,
-                ...parsed,
-            };
-        } catch {
+        const docSnap = await serverFirestoreOps.getDoc('settings', 'payment_methods');
+        if (!docSnap) {
+            throw new Error('Failed to read payment method availability settings from Firestore');
+        }
+        if (!docSnap.exists) {
             return { exists: false, ...DEFAULT_PAYMENT_GATEWAY_AVAILABILITY };
         }
+        const parsed = parsePaymentGatewayAvailabilityDoc(docSnap.data() || {});
+        return {
+            exists: true,
+            ...parsed,
+        };
     },
     getSettingsSafe: async (): Promise<PaymentGatewayAvailability> => {
         try {
@@ -3112,13 +3112,11 @@ app.get('/api/settings/payment-methods', async (_req, res) => {
             updatedAt: state.updatedAt || null,
             updatedBy: state.updatedBy || null,
         });
-    } catch (_err: any) {
-        return res.json({
-            success: true,
-            paystack: true,
-            moolre: true,
-            exists: false,
-            fallback: true,
+    } catch (err: any) {
+        console.warn('[Payment Methods Settings Get Notice]:', err?.message || err);
+        return res.status(503).json({
+            success: false,
+            error: 'Unable to load payment availability settings.',
         });
     }
 });

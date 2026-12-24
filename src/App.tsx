@@ -474,13 +474,8 @@ export default function App() {
         // Real-time agent listener
         agentUnsubscribe = onSnapshot(doc(db, 'agents', activeUser.uid), (docSnapshot) => {
           setHasRegisteredAgent(docSnapshot.exists());
-        }, (error: any) => {
-          const msg = error?.message || String(error);
-          if (error?.code === 'resource-exhausted' || msg.toLowerCase().includes('quota')) {
-            console.warn("[Agent Listener Quota Notice]: Firestore daily free read quota exceeded.");
-          } else {
-            console.error("Agent listener error: ", error);
-          }
+        }, (error) => {
+          console.error("Agent listener error: ", error);
         });
       } else {
         // If authUser is null, verify if the user explicitly clicked logout
