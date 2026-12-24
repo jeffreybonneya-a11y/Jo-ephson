@@ -197,13 +197,17 @@ function testWebsiteWideModalsAndDialogs() {
     'src/components/Navbar.tsx',
     'src/components/ThemeCustomizer.tsx',
     'src/components/WhatsAppChannelButton.tsx',
-    'src/components/GetFreeDataWidget.tsx',
     'src/components/FreeDataFloatingWidget.tsx',
   ];
   for (const file of portaledDrawersAndPills) {
     const src = readSrc(file);
     assert.ok(src.includes('createPortal('), `${file} must portal fixed drawer/overlay into document.body`);
   }
+
+  // GetFreeDataWidget intentionally removed its floating promo pill so it never overlaps checkout
+  const freeDataWidgetSrc = readSrc('src/components/GetFreeDataWidget.tsx');
+  assert.equal(freeDataWidgetSrc.includes('DAILY PROMO'), false, 'GetFreeDataWidget must not render the floating DAILY PROMO pill');
+  assert.equal(freeDataWidgetSrc.includes('fixed bottom-28'), false, 'GetFreeDataWidget must not render a fixed floating button');
 
   // All DialogContent consumers must not override dynamic 100dvh cap with legacy vh values
   const dialogConsumers = [

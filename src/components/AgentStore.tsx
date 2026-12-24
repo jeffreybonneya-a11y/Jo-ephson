@@ -21,6 +21,7 @@ import MoolrePaymentModal from './MoolrePaymentModal';
 import type { PaymentGatewayChoice } from '../lib/moolre';
 import { usePaymentAvailability, fetchLivePaymentAvailability } from '../hooks/usePaymentAvailability';
 import { getGatewayUnavailableMessage, isGatewayAvailable, resolveSelectedGateway, PAYMENTS_UNAVAILABLE_MESSAGE } from '../lib/paymentAvailability';
+import { MOOLRE_PAYMENT_CHARGE, MOOLRE_PAYMENT_CHARGE_LABEL, roundMoney } from '../lib/paymentFees';
 
 interface AgentStoreProps {
   profile: any;
@@ -678,12 +679,28 @@ Reference Code: ${refCode}
              </p>
 
              {agentStorePrice > 0 && (
-               <div className="mb-5 text-left">
+               <div className="mb-5 text-left space-y-2.5">
                  <PaymentMethodSelector
                    value={unlockPaymentMethod}
                    onChange={setUnlockPaymentMethod}
                    compact
                  />
+                 {unlockPaymentMethod === 'moolre' && (
+                   <div className="rounded-xl border border-emerald-500/30 bg-emerald-50 dark:bg-emerald-950/30 px-3.5 py-2.5 text-xs space-y-1">
+                     <div className="flex items-center justify-between text-slate-600 dark:text-slate-300 font-semibold">
+                       <span>Access Fee</span>
+                       <span className="font-mono">GHS {agentStorePrice.toFixed(2)}</span>
+                     </div>
+                     <div className="flex items-center justify-between text-emerald-700 dark:text-emerald-400 font-black">
+                       <span>{MOOLRE_PAYMENT_CHARGE_LABEL}</span>
+                       <span className="font-mono">+ GHS {MOOLRE_PAYMENT_CHARGE.toFixed(2)}</span>
+                     </div>
+                     <div className="border-t border-emerald-500/20 pt-1 flex items-center justify-between text-slate-900 dark:text-white font-black">
+                       <span>Total to Pay</span>
+                       <span className="font-mono">GHS {roundMoney(agentStorePrice + MOOLRE_PAYMENT_CHARGE).toFixed(2)}</span>
+                     </div>
+                   </div>
+                 )}
                </div>
              )}
 
@@ -715,7 +732,9 @@ Reference Code: ${refCode}
                     ) : (
                       <>
                         <span className="line-through text-slate-400 mr-1 sm:mr-2">GHS {(agentStorePrice * 2).toFixed(0)}</span>
-                        <span className="text-primary font-black">GHS {agentStorePrice.toFixed(2)}</span>
+                        <span className="text-primary font-black">
+                          GHS {roundMoney(agentStorePrice + (unlockPaymentMethod === 'moolre' ? MOOLRE_PAYMENT_CHARGE : 0)).toFixed(2)}
+                        </span>
                       </>
                     )}
                   </>
@@ -726,7 +745,7 @@ Reference Code: ${refCode}
             isOpen={moolreUnlockOpen}
             onClose={() => setMoolreUnlockOpen(false)}
             productLabel="Agent Access Unlock"
-            displayAmount={agentStorePrice}
+            displayAmount={agentStorePrice > 0 ? roundMoney(agentStorePrice + MOOLRE_PAYMENT_CHARGE) : 0}
             initialPhone={profile?.phoneNumber || ''}
             basePayload={{
               productType: 'agent_unlock',

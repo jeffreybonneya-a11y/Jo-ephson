@@ -113,7 +113,7 @@ async function run() {
 
   const { adapter, store } = createMockDb();
   let nextTxStatus = 0;
-  let lastPaidAmount = '50.00';
+  let lastPaidAmount = '51.30';
 
   const mockClient: MoolreClientInterface = {
     async collectPayment(req) {
@@ -187,7 +187,7 @@ async function run() {
         authUser: null,
       });
       assert.equal(res.success, true);
-      assert.equal(res.amount, 50);
+      assert.equal(res.amount, 51.3);
       assert.equal(res.status, 'pending');
       assert.equal(res.fulfillmentStatus, 'AWAITING_FULFILLMENT');
 
@@ -197,7 +197,11 @@ async function run() {
       assert.equal(doc.serviceType, 'pc_games');
       assert.equal(doc.bundle, 'FC 26 PC Game');
       assert.equal(doc.phone, '0541234567');
-      assert.equal(doc.amount, 50);
+      assert.equal(doc.basePrice, 50);
+      assert.equal(doc.hiddenFee, 1.3);
+      assert.equal(doc.paymentCharge, 1.3);
+      assert.equal(doc.paymentChargeLabel, 'Moolre Payment Charge');
+      assert.equal(doc.amount, 51.3);
       assert.equal(doc.fastDelivery, false);
       assert.equal(doc.fcUserId, undefined);
       assert.equal(doc.fcUsername, undefined);
@@ -215,7 +219,7 @@ async function run() {
         authUser: null,
       });
       assert.equal(res.success, true);
-      assert.equal(res.amount, 50);
+      assert.equal(res.amount, 51.3);
       const doc = store.get(`orders/${res.orderId}`);
       assert.equal(doc?.serviceType, 'pc_games');
       assert.equal(doc?.network, 'PC Games');
@@ -263,7 +267,7 @@ async function run() {
         moolreNetwork: 'MTN',
         authUser: null,
       });
-      assert.equal(res.amount, 65);
+      assert.equal(res.amount, 66.3);
     });
 
     // 7. Unavailable PC Game (active: false) is rejected

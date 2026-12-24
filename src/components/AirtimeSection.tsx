@@ -30,6 +30,7 @@ import MoolrePaymentModal from "@/src/components/MoolrePaymentModal";
 import type { PaymentGatewayChoice, MoolreInitPayload } from "@/src/lib/moolre";
 import { usePaymentAvailability, fetchLivePaymentAvailability } from "@/src/hooks/usePaymentAvailability";
 import { getGatewayUnavailableMessage, isGatewayAvailable, resolveSelectedGateway, PAYMENTS_UNAVAILABLE_MESSAGE } from "@/src/lib/paymentAvailability";
+import { MOOLRE_PAYMENT_CHARGE, MOOLRE_PAYMENT_CHARGE_LABEL, roundMoney } from "@/src/lib/paymentFees";
 
 interface AirtimeSectionProps {
   profile?: any;
@@ -131,8 +132,9 @@ export default function AirtimeSection({ profile, agentContext }: AirtimeSection
     }
   };
 
-  const serviceFee = airtimeSettings.serviceCharge;
-  const totalAmountToPay = Number((airtimeAmount + serviceFee).toFixed(2));
+  const isMoolreSelected = selectedPaymentMethod === "moolre";
+  const serviceFee = isMoolreSelected ? MOOLRE_PAYMENT_CHARGE : airtimeSettings.serviceCharge;
+  const totalAmountToPay = roundMoney(airtimeAmount + serviceFee);
 
   const handleInitiatePayment = async () => {
     if (!airtimeSettings.enabled) {
@@ -599,9 +601,11 @@ export default function AirtimeSection({ profile, agentContext }: AirtimeSection
                     </span>
                   </div>
                   <div className="flex items-center justify-between text-slate-600 dark:text-slate-300">
-                    <span>Processing Service Charge:</span>
-                    <span className="font-mono font-black text-amber-600 dark:text-amber-400">
-                      GH₵{serviceFee.toFixed(2)}
+                    <span className={isMoolreSelected ? "text-emerald-600 dark:text-emerald-400 font-bold" : ""}>
+                      {isMoolreSelected ? `${MOOLRE_PAYMENT_CHARGE_LABEL}:` : "Processing Service Charge:"}
+                    </span>
+                    <span className={`font-mono font-black ${isMoolreSelected ? "text-emerald-600 dark:text-emerald-400" : "text-amber-600 dark:text-amber-400"}`}>
+                      {isMoolreSelected ? `+ GH₵${serviceFee.toFixed(2)}` : `GH₵${serviceFee.toFixed(2)}`}
                     </span>
                   </div>
                   <div className="flex items-center justify-between text-slate-600 dark:text-slate-300">

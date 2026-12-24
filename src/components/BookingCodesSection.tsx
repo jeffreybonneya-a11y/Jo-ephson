@@ -52,6 +52,7 @@ import type { PaymentGatewayChoice, MoolreInitPayload } from "@/src/lib/moolre";
 import { useServiceStatus } from "@/src/hooks/useServiceStatus";
 import { usePaymentAvailability, fetchLivePaymentAvailability } from "@/src/hooks/usePaymentAvailability";
 import { getGatewayUnavailableMessage, isGatewayAvailable, resolveSelectedGateway, PAYMENTS_UNAVAILABLE_MESSAGE } from "@/src/lib/paymentAvailability";
+import { MOOLRE_PAYMENT_CHARGE, MOOLRE_PAYMENT_CHARGE_LABEL, roundMoney } from "@/src/lib/paymentFees";
 import {
   PlatformLogo,
   PLATFORMS_CONFIG,
@@ -1296,6 +1297,22 @@ export default function BookingCodesSection({
                     {getRemainingTime(checkoutCode.expiresAt).label}
                   </span>
                 </div>
+                {Number(checkoutCode.price) > 0 && selectedPaymentMethod === "moolre" && (
+                  <>
+                    <div className="flex justify-between items-center text-xs">
+                      <span className="text-slate-400 font-bold uppercase">Code Price:</span>
+                      <span className="font-mono font-bold text-slate-200">
+                        GH₵ {Number(checkoutCode.price).toFixed(2)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between items-center text-xs">
+                      <span className="text-emerald-400 font-bold uppercase">{MOOLRE_PAYMENT_CHARGE_LABEL}:</span>
+                      <span className="font-mono font-black text-emerald-400">
+                        + GH₵ {MOOLRE_PAYMENT_CHARGE.toFixed(2)}
+                      </span>
+                    </div>
+                  </>
+                )}
                 <div className="border-t border-slate-700/80 pt-2 flex justify-between items-center">
                   <span className="text-xs font-black text-white uppercase">Total Price:</span>
                   {Number(checkoutCode.price) === 0 ? (
@@ -1304,7 +1321,7 @@ export default function BookingCodesSection({
                     </Badge>
                   ) : (
                     <span className="text-xl font-black text-amber-400">
-                      GH₵ {Number(checkoutCode.price).toFixed(2)}
+                      GH₵ {roundMoney(Number(checkoutCode.price) + (selectedPaymentMethod === "moolre" ? MOOLRE_PAYMENT_CHARGE : 0)).toFixed(2)}
                     </span>
                   )}
                 </div>
@@ -1419,7 +1436,7 @@ export default function BookingCodesSection({
                       : Number(checkoutCode.price) === 0
                       ? "Claim & Reveal Code Free"
                       : selectedPaymentMethod === "moolre"
-                      ? `Pay GH₵ ${Number(checkoutCode.price).toFixed(2)} via Moolre`
+                      ? `Pay GH₵ ${roundMoney(Number(checkoutCode.price) + MOOLRE_PAYMENT_CHARGE).toFixed(2)} via Moolre`
                       : `Pay GH₵ ${Number(checkoutCode.price).toFixed(2)} & Reveal Code`}
                   </Button>
 
@@ -1631,7 +1648,7 @@ export default function BookingCodesSection({
         isOpen={moolreModalOpen}
         onClose={() => setMoolreModalOpen(false)}
         productLabel={checkoutCode ? `${checkoutCode.bookmaker} - ${checkoutCode.title}` : "Booking Code"}
-        displayAmount={Number(checkoutCode?.price || 0)}
+        displayAmount={Number(checkoutCode?.price || 0) > 0 ? roundMoney(Number(checkoutCode?.price || 0) + MOOLRE_PAYMENT_CHARGE) : 0}
         initialPhone={customerPhone || profile?.phoneNumber || profile?.phone || ""}
         basePayload={moolreBasePayload}
         onPaid={(res) => {

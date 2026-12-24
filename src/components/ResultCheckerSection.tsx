@@ -34,6 +34,7 @@ import MoolrePaymentModal from './MoolrePaymentModal';
 import type { PaymentGatewayChoice, MoolreInitPayload } from '../lib/moolre';
 import { usePaymentAvailability, fetchLivePaymentAvailability } from '../hooks/usePaymentAvailability';
 import { getGatewayUnavailableMessage, isGatewayAvailable, resolveSelectedGateway, PAYMENTS_UNAVAILABLE_MESSAGE } from '../lib/paymentAvailability';
+import { MOOLRE_PAYMENT_CHARGE, MOOLRE_PAYMENT_CHARGE_LABEL, roundMoney } from '../lib/paymentFees';
 
 interface ResultCheckerSectionProps {
   agentContext?: any;
@@ -167,7 +168,10 @@ export default function ResultCheckerSection({ agentContext, isAgentUser }: Resu
   const totalAmount = quantity * pricePerChecker;
   const rcSurcharge = rcUnitCharge * quantity;
   const agentStoreSurcharge = agentContext ? (Number(chargeSettings.agentStoreCharge) || 0) : 0;
-  const finalAmountToCharge = totalAmount + rcSurcharge + agentStoreSurcharge;
+  const paystackSurcharge = rcSurcharge + agentStoreSurcharge;
+  const isMoolreSelected = selectedPaymentMethod === 'moolre';
+  const effectivePaymentCharge = isMoolreSelected ? MOOLRE_PAYMENT_CHARGE : paystackSurcharge;
+  const finalAmountToCharge = roundMoney(totalAmount + effectivePaymentCharge);
 
   const ensureUser = async () => {
     if (auth.currentUser && !auth.currentUser.isAnonymous) {
@@ -742,20 +746,39 @@ export default function ResultCheckerSection({ agentContext, isAgentUser }: Resu
                   )}
 
                   {/* Summary & Price Banner */}
-                  <div className="flex items-center justify-between p-3 rounded-2xl bg-indigo-50/60 dark:bg-slate-900 border border-indigo-100 dark:border-slate-800">
-                    <div className="flex items-center gap-2">
-                      <span className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white font-black text-xs uppercase tracking-wide">
-                        {activeCheckerTab}
-                      </span>
-                      <span className="text-xs font-bold text-slate-700 dark:text-slate-300">
-                        Qty: <strong className="text-slate-900 dark:text-white">{quantity}</strong>
-                      </span>
+                  <div className="p-3 rounded-2xl bg-indigo-50/60 dark:bg-slate-900 border border-indigo-100 dark:border-slate-800 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <span className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white font-black text-xs uppercase tracking-wide">
+                          {activeCheckerTab}
+                        </span>
+                        <span className="text-xs font-bold text-slate-700 dark:text-slate-300">
+                          Qty: <strong className="text-slate-900 dark:text-white">{quantity}</strong>
+                        </span>
+                      </div>
+                      <div className="text-right">
+                        <span className="text-[9px] uppercase font-black text-slate-400 block tracking-wider">Total Due</span>
+                        <span className="text-base font-black text-indigo-600 dark:text-amber-400 font-mono">
+                          GH₵ {finalAmountToCharge.toFixed(2)}
+                        </span>
+                      </div>
                     </div>
-                    <div className="text-right">
-                      <span className="text-[9px] uppercase font-black text-slate-400 block tracking-wider">Total Due</span>
-                      <span className="text-base font-black text-indigo-600 dark:text-amber-400 font-mono">
-                        GH₵ {totalAmount.toFixed(2)}
-                      </span>
+                    <div className="border-t border-indigo-200/60 dark:border-slate-800 pt-2 space-y-1 text-[11px]">
+                      <div className="flex items-center justify-between text-slate-600 dark:text-slate-400 font-semibold">
+                        <span>Checker Subtotal</span>
+                        <span className="font-mono">GH₵ {totalAmount.toFixed(2)}</span>
+                      </div>
+                      {isMoolreSelected ? (
+                        <div className="flex items-center justify-between text-emerald-600 dark:text-emerald-400 font-black">
+                          <span>{MOOLRE_PAYMENT_CHARGE_LABEL}</span>
+                          <span className="font-mono">+ GH₵ {MOOLRE_PAYMENT_CHARGE.toFixed(2)}</span>
+                        </div>
+                      ) : paystackSurcharge > 0 ? (
+                        <div className="flex items-center justify-between text-amber-600 dark:text-amber-400 font-bold">
+                          <span>Service &amp; Processing Fee</span>
+                          <span className="font-mono">+ GH₵ {paystackSurcharge.toFixed(2)}</span>
+                        </div>
+                      ) : null}
                     </div>
                   </div>
 

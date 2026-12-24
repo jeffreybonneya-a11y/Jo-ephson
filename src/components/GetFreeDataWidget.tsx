@@ -1,5 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { createPortal } from 'react-dom';
+import React, { useState, useEffect } from 'react';
 import { motion } from 'motion/react';
 import { Sparkles, Gift, X, Loader2, Trophy, Frown, CheckCircle2, ChevronRight, Crown, Clock, AlertTriangle, RefreshCw } from 'lucide-react';
 import { doc, onSnapshot } from 'firebase/firestore';
@@ -121,8 +120,6 @@ export const GetFreeDataWidget: React.FC = () => {
   const [isSpinning, setIsSpinning] = useState<boolean>(false);
   const [wheelRotation, setWheelRotation] = useState<number>(0);
   const [hasSpun, setHasSpun] = useState<boolean>(false);
-
-  const isDraggingRef = useRef<boolean>(false);
 
   // Check URL parameters for return from Paystack redirect payment
   useEffect(() => {
@@ -386,57 +383,8 @@ export const GetFreeDataWidget: React.FC = () => {
     }
   };
 
-  const floatingPill = (
-      <motion.div
-        drag
-        dragMomentum={false}
-        dragElastic={0.05}
-        onDragStart={() => {
-          isDraggingRef.current = true;
-        }}
-        onDragEnd={() => {
-          setTimeout(() => {
-            isDraggingRef.current = false;
-          }, 150);
-        }}
-        onClick={() => {
-          if (!isDraggingRef.current) {
-            handleOpenModal();
-          }
-        }}
-        initial={{ scale: 0, opacity: 0, y: 10 }}
-        animate={{ scale: 1, opacity: 1, y: 0 }}
-        transition={{
-          duration: 0.3,
-        }}
-        whileHover={{ scale: 1.08 }}
-        whileTap={{ scale: 0.95 }}
-        className="fixed bottom-28 right-4 md:bottom-32 md:right-8 z-[90] cursor-grab active:cursor-grabbing select-none touch-none"
-      >
-        <div className="relative group">
-          {/* Main button pill */}
-          <div className="relative flex items-center gap-2.5 px-4 py-3 rounded-full bg-[#0B132B] text-amber-300 border-2 border-amber-400 shadow-[0_12px_30px_rgba(11,19,43,0.7)] backdrop-blur-md">
-            <div className="w-8 h-8 rounded-full bg-gradient-to-tr from-amber-500 via-yellow-400 to-amber-300 text-slate-950 flex items-center justify-center font-black shadow-lg">
-              <Gift className="w-4 h-4 stroke-[2.5]" />
-            </div>
-            <div className="flex flex-col items-start leading-tight">
-              <span className="text-[9px] font-black uppercase tracking-widest text-yellow-400/90">
-                {hasSpunToday ? "1 SPIN / DAY" : "DAILY PROMO"}
-              </span>
-              <span className="font-black text-xs uppercase tracking-wider text-amber-300 drop-shadow-sm flex items-center gap-1">
-                {hasSpunToday ? "SPIN USED TODAY" : "GET FREE DATA"}
-              </span>
-            </div>
-            <Sparkles className="w-4 h-4 text-yellow-300 ml-0.5" />
-          </div>
-        </div>
-      </motion.div>
-  );
-
   return (
     <>
-      {typeof document !== 'undefined' ? createPortal(floatingPill, document.body) : floatingPill}
-
       {/* Modal Overlay */}
       <ViewportModal
         isOpen={isOpen}

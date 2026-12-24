@@ -15,6 +15,7 @@ import MoolrePaymentModal from "@/src/components/MoolrePaymentModal";
 import type { PaymentGatewayChoice, MoolreInitPayload } from "@/src/lib/moolre";
 import { usePaymentAvailability, fetchLivePaymentAvailability } from "@/src/hooks/usePaymentAvailability";
 import { getGatewayUnavailableMessage, isGatewayAvailable, resolveSelectedGateway, PAYMENTS_UNAVAILABLE_MESSAGE, PAYMENT_AVAILABILITY_ERROR_MESSAGE } from "@/src/lib/paymentAvailability";
+import { MOOLRE_PAYMENT_CHARGE, MOOLRE_PAYMENT_CHARGE_LABEL, roundMoney } from "@/src/lib/paymentFees";
 import {
   doc,
   onSnapshot,
@@ -348,8 +349,11 @@ export default function CheckoutForm({
 
   const effectiveFastDeliveryFee = (isFastDeliveryPermitted && isFastDelivery) ? applicableFastDeliveryFee : 0;
 
-  // Paystack and UI final amount
-  const finalAmountToCharge = applicableBasePrice + effectiveFastDeliveryFee + totalHiddenCharges;
+  // Moolre applies a flat GHS 1.30 payment charge replacing network/agent gateway charges.
+  // Paystack keeps the exact existing hidden charges untouched.
+  const isMoolreSelected = selectedPaymentMethod === "moolre";
+  const effectivePaymentCharge = isMoolreSelected ? MOOLRE_PAYMENT_CHARGE : totalHiddenCharges;
+  const finalAmountToCharge = roundMoney(applicableBasePrice + effectiveFastDeliveryFee + effectivePaymentCharge);
 
   useEffect(() => {
     setValue("fcUserId", "");
@@ -1388,28 +1392,37 @@ export default function CheckoutForm({
                     </div>
                   )}
 
-                  {agentStoreFee > 0 && (
-                    <div className="flex justify-between items-center text-xs font-black text-amber-600 dark:text-amber-400">
-                      <span>Agent Store Fee</span>
-                      <span className="font-mono">+ GHS {agentStoreFee.toFixed(2)}</span>
+                  {isMoolreSelected ? (
+                    <div className="flex justify-between items-center text-xs font-black text-emerald-600 dark:text-emerald-400">
+                      <span>{MOOLRE_PAYMENT_CHARGE_LABEL}</span>
+                      <span className="font-mono">+ GHS {MOOLRE_PAYMENT_CHARGE.toFixed(2)}</span>
                     </div>
-                  )}
+                  ) : (
+                    <>
+                      {agentStoreFee > 0 && (
+                        <div className="flex justify-between items-center text-xs font-black text-amber-600 dark:text-amber-400">
+                          <span>Agent Store Fee</span>
+                          <span className="font-mono">+ GHS {agentStoreFee.toFixed(2)}</span>
+                        </div>
+                      )}
 
-                  {networkHiddenCharge > 0 && (
-                    <div className="flex justify-between items-center text-xs font-black text-amber-600 dark:text-amber-400">
-                      <span>
-                        {isMTN
-                          ? "MTN Network Charges"
-                          : isTelecel
-                          ? "Telecel Network Charges"
-                          : isAirtelTigo
-                          ? "AirtelTigo Charges"
-                          : isPCGameBundle
-                          ? "PC Game Processing Fee"
-                          : "Game Processing Fee"}
-                      </span>
-                      <span className="font-mono">+ GHS {networkHiddenCharge.toFixed(2)}</span>
-                    </div>
+                      {networkHiddenCharge > 0 && (
+                        <div className="flex justify-between items-center text-xs font-black text-amber-600 dark:text-amber-400">
+                          <span>
+                            {isMTN
+                              ? "MTN Network Charges"
+                              : isTelecel
+                              ? "Telecel Network Charges"
+                              : isAirtelTigo
+                              ? "AirtelTigo Charges"
+                              : isPCGameBundle
+                              ? "PC Game Processing Fee"
+                              : "Game Processing Fee"}
+                          </span>
+                          <span className="font-mono">+ GHS {networkHiddenCharge.toFixed(2)}</span>
+                        </div>
+                      )}
+                    </>
                   )}
 
                   <div className="border-t border-slate-200 dark:border-slate-800 pt-2 flex justify-between items-center font-black text-sm text-foreground dark:text-white">

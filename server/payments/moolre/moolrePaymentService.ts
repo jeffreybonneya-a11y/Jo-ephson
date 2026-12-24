@@ -7,6 +7,10 @@ import {
   parsePaymentGatewayAvailabilityDoc,
 } from '../../../src/lib/paymentAvailability';
 import {
+  MOOLRE_PAYMENT_CHARGE,
+  MOOLRE_PAYMENT_CHARGE_LABEL,
+} from '../../../src/lib/paymentFees';
+import {
   MoolreError,
   normalizeMoolreChannel,
   detectGhanaNetworkChannel,
@@ -361,21 +365,8 @@ async function buildAuthoritativeOrder(input: MoolreInitializeInput): Promise<{
     const gameName = String(gameDoc.name || gameDoc.dataAmount || resolvedGameId).trim();
     const gameCategory = String(gameDoc.category || 'PC Games').trim();
 
-    let hiddenFee = 0;
-    const hcSnap = await db.doc('settings', 'hidden_charges').get();
-    if (hcSnap.exists) {
-      const hc = hcSnap.data() || {};
-      if (input.agentId) {
-        if (gameDoc.wholesaleHiddenFee != null) hiddenFee = Number(gameDoc.wholesaleHiddenFee) || 0;
-        else hiddenFee = Number(hc.wholesaleGameCharge) || 0;
-      } else {
-        if (gameDoc.retailHiddenFee != null) hiddenFee = Number(gameDoc.retailHiddenFee) || 0;
-        else hiddenFee = Number(hc.retailGameCharge || hc.gameCharge || hc.mainStoreGameCharge) || 0;
-      }
-      if (input.agentId && hc.agentStoreCharge) {
-        hiddenFee += Number(hc.agentStoreCharge) || 0;
-      }
-    }
+    // Moolre applies a flat GHS 1.30 payment charge per order, replacing gateway-specific charges.
+    const hiddenFee = MOOLRE_PAYMENT_CHARGE;
 
     const agentDetails = await resolveAgentDetails(input.agentId);
     let agentPrice = 0;
@@ -416,6 +407,8 @@ async function buildAuthoritativeOrder(input: MoolreInitializeInput): Promise<{
       amount: finalAmount,
       basePrice,
       hiddenFee,
+      paymentCharge: MOOLRE_PAYMENT_CHARGE,
+      paymentChargeLabel: MOOLRE_PAYMENT_CHARGE_LABEL,
       finalPrice: finalAmount,
       fastDelivery: false,
       fastDeliveryFee: 0,
@@ -522,28 +515,8 @@ async function buildAuthoritativeOrder(input: MoolreInitializeInput): Promise<{
     const wholesalePrice = Number(bundleDoc.wholesalePrice || bundleDoc.price) || basePrice;
     const bundleName = String(bundleDoc.name || bundleDoc.dataAmount || bundleId);
 
-    let hiddenFee = 0;
-    const hcSnap = await db.doc('settings', 'hidden_charges').get();
-    if (hcSnap.exists) {
-      const hc = hcSnap.data() || {};
-      const net = recipientNetwork.toUpperCase();
-      if (input.agentId) {
-        if (bundleDoc.wholesaleHiddenFee != null) hiddenFee = Number(bundleDoc.wholesaleHiddenFee) || 0;
-        else if (net === 'MTN') hiddenFee = Number(hc.wholesaleMTNCharge) || 0;
-        else if (net === 'TELECEL') hiddenFee = Number(hc.wholesaleTelecelCharge) || 0;
-        else if (net === 'AIRTELTIGO' || net === 'AT') hiddenFee = Number(hc.wholesaleAirtelTigoCharge) || 0;
-        else if (net.includes('GAME')) hiddenFee = Number(hc.wholesaleGameCharge) || 0;
-      } else {
-        if (bundleDoc.retailHiddenFee != null) hiddenFee = Number(bundleDoc.retailHiddenFee) || 0;
-        else if (net === 'MTN') hiddenFee = Number(hc.retailMTNCharge || hc.mtnCharge || hc.mainStoreMTNCharge) || 0;
-        else if (net === 'TELECEL') hiddenFee = Number(hc.retailTelecelCharge || hc.telecelCharge || hc.mainStoreTelecelCharge) || 0;
-        else if (net === 'AIRTELTIGO' || net === 'AT') hiddenFee = Number(hc.retailAirtelTigoCharge || hc.airteltigoCharge) || 0;
-        else if (net.includes('GAME')) hiddenFee = Number(hc.retailGameCharge || hc.gameCharge || hc.mainStoreGameCharge) || 0;
-      }
-      if (input.agentId && hc.agentStoreCharge) {
-        hiddenFee += Number(hc.agentStoreCharge) || 0;
-      }
-    }
+    // Moolre applies a flat GHS 1.30 payment charge per order, replacing network/gateway-specific charges.
+    const hiddenFee = MOOLRE_PAYMENT_CHARGE;
 
     const agentDetails = await resolveAgentDetails(input.agentId);
     let agentPrice = 0;
@@ -595,6 +568,8 @@ async function buildAuthoritativeOrder(input: MoolreInitializeInput): Promise<{
       amount: finalAmount,
       basePrice: fd.finalPrice - fd.fastDeliveryFee,
       hiddenFee,
+      paymentCharge: MOOLRE_PAYMENT_CHARGE,
+      paymentChargeLabel: MOOLRE_PAYMENT_CHARGE_LABEL,
       finalPrice: finalAmount,
       fastDelivery: fd.fastDelivery,
       fastDeliveryFee: fd.fastDeliveryFee,
@@ -687,24 +662,9 @@ async function buildAuthoritativeOrder(input: MoolreInitializeInput): Promise<{
       if (typeof rc.wholesalePrice === 'number' && rc.wholesalePrice > 0) wholesaleUnit = rc.wholesalePrice;
     }
 
-    let unitCharge = 0;
-    let agentStoreCharge = 0;
     const userSnap = await db.doc('users', authUser.uid).get();
     const isAgentUser = Boolean(userSnap.exists && userSnap.data()?.isAgent === true);
     const agentDetails = await resolveAgentDetails(input.agentId);
-
-    const hcSnap = await db.doc('settings', 'hidden_charges').get();
-    if (hcSnap.exists) {
-      const hc = hcSnap.data() || {};
-      if (agentDetails || isAgentUser) {
-        unitCharge = Number(hc.wholesaleResultsCheckerCharge) || 0;
-      } else {
-        unitCharge = Number(hc.retailResultsCheckerCharge ?? hc.resultsCheckerCharge) || 0;
-      }
-      if (agentDetails) {
-        agentStoreCharge = Number(hc.agentStoreCharge) || 0;
-      }
-    }
 
     if (agentDetails) {
       const customPrice = Number(agentDetails.prices?.results_checker);
@@ -717,8 +677,9 @@ async function buildAuthoritativeOrder(input: MoolreInitializeInput): Promise<{
       unitPrice = wholesaleUnit;
     }
 
+    // Moolre applies a flat GHS 1.30 payment charge per order (never multiplied by quantity).
     const basePrice = roundMoney(unitPrice * quantity);
-    const hiddenFee = roundMoney(unitCharge * quantity + agentStoreCharge);
+    const hiddenFee = MOOLRE_PAYMENT_CHARGE;
     const finalAmount = roundMoney(basePrice + hiddenFee);
     const bundleLabel = `${examType} Results Checker (x${quantity})`;
     referenceLabel = bundleLabel;
@@ -743,6 +704,8 @@ async function buildAuthoritativeOrder(input: MoolreInitializeInput): Promise<{
       amount: finalAmount,
       basePrice,
       hiddenFee,
+      paymentCharge: MOOLRE_PAYMENT_CHARGE,
+      paymentChargeLabel: MOOLRE_PAYMENT_CHARGE_LABEL,
       finalPrice: finalAmount,
       status: 'pending',
       paymentStatus: 'pending',
@@ -823,6 +786,8 @@ async function buildAuthoritativeOrder(input: MoolreInitializeInput): Promise<{
       throw new MoolreError('Free booking codes do not require payment.', 400, 'INVALID_AMOUNT');
     }
 
+    const hiddenFee = MOOLRE_PAYMENT_CHARGE;
+    const finalAmount = roundMoney(price + hiddenFee);
     const title = String(bcData.title || bcData.bookmaker || 'Booking Code');
     const bookmaker = String(bcData.bookmaker || 'SportyBet');
     referenceLabel = `Booking Code ${bookmaker}`.slice(0, 60);
@@ -843,10 +808,12 @@ async function buildAuthoritativeOrder(input: MoolreInitializeInput): Promise<{
       bundle: `${bookmaker} - ${title}`,
       serviceType: 'booking_code',
       bookingCodeId,
-      amount: price,
+      amount: finalAmount,
       basePrice: price,
-      hiddenFee: 0,
-      finalPrice: price,
+      hiddenFee,
+      paymentCharge: MOOLRE_PAYMENT_CHARGE,
+      paymentChargeLabel: MOOLRE_PAYMENT_CHARGE_LABEL,
+      finalPrice: finalAmount,
       status: 'pending',
       paymentStatus: 'pending',
       fulfillmentStatus: 'AWAITING_FULFILLMENT',
@@ -871,7 +838,11 @@ async function buildAuthoritativeOrder(input: MoolreInitializeInput): Promise<{
       bookmaker,
       odds: Number(bcData.odds || 1),
       price,
-      amount: price,
+      basePrice: price,
+      hiddenFee,
+      paymentCharge: MOOLRE_PAYMENT_CHARGE,
+      paymentChargeLabel: MOOLRE_PAYMENT_CHARGE_LABEL,
+      amount: finalAmount,
       userId: authUser.uid,
       email: customerEmail,
       phone: customerPhoneClean,
@@ -908,6 +879,8 @@ async function buildAuthoritativeOrder(input: MoolreInitializeInput): Promise<{
       throw new MoolreError('Invalid eFootball package price.', 400, 'INVALID_AMOUNT');
     }
 
+    const hiddenFee = MOOLRE_PAYMENT_CHARGE;
+    const finalAmount = roundMoney(price + hiddenFee);
     const coinAmount = Number(pData.coinAmount || 0);
     const productName = String(pData.name || `${coinAmount} eFootball Coins`);
     const accountIdentifierType = accountIdentifier.includes('@') ? 'email' : 'konami_id';
@@ -939,10 +912,12 @@ async function buildAuthoritativeOrder(input: MoolreInitializeInput): Promise<{
       accountIdentifier,
       accountIdentifierType,
       konamiId: accountIdentifier,
-      amount: price,
+      amount: finalAmount,
       basePrice: price,
-      hiddenFee: 0,
-      finalPrice: price,
+      hiddenFee,
+      paymentCharge: MOOLRE_PAYMENT_CHARGE,
+      paymentChargeLabel: MOOLRE_PAYMENT_CHARGE_LABEL,
+      finalPrice: finalAmount,
       currency: 'GHS',
       network: 'Game Coins',
       category: 'eFootball Coins',
@@ -976,18 +951,16 @@ async function buildAuthoritativeOrder(input: MoolreInitializeInput): Promise<{
       throw new MoolreError('Airtime amount must be between GH₵1.00 and GH₵5,000.00.', 400, 'INVALID_AMOUNT');
     }
 
-    let serviceCharge = 1.0;
     const settingsSnap = await db.doc('settings', 'airtime').get();
     if (settingsSnap.exists) {
       const s = settingsSnap.data() || {};
       if (s.enabled === false) {
         throw new MoolreError('Airtime service is currently unavailable.', 400, 'SERVICE_OUT_OF_STOCK');
       }
-      if (typeof s.serviceCharge === 'number' && s.serviceCharge >= 0) {
-        serviceCharge = Number(s.serviceCharge);
-      }
     }
 
+    // Moolre applies a flat GHS 1.30 payment charge, replacing gateway/service charge.
+    const serviceCharge = MOOLRE_PAYMENT_CHARGE;
     const total = roundMoney(airtimeAmount + serviceCharge);
     referenceLabel = `MTN Airtime GHS ${airtimeAmount.toFixed(2)}`;
 
@@ -1021,6 +994,8 @@ async function buildAuthoritativeOrder(input: MoolreInitializeInput): Promise<{
       amount: total,
       basePrice: airtimeAmount,
       hiddenFee: serviceCharge,
+      paymentCharge: MOOLRE_PAYMENT_CHARGE,
+      paymentChargeLabel: MOOLRE_PAYMENT_CHARGE_LABEL,
       finalPrice: total,
       currency: 'GHS',
       status: 'pending',
@@ -1046,6 +1021,9 @@ async function buildAuthoritativeOrder(input: MoolreInitializeInput): Promise<{
     if (unlockPrice <= 0) {
       throw new MoolreError('Agent Access does not require payment right now.', 400, 'INVALID_AMOUNT');
     }
+    const baseUnlockPrice = roundMoney(unlockPrice);
+    const hiddenFee = MOOLRE_PAYMENT_CHARGE;
+    const finalUnlockAmount = roundMoney(baseUnlockPrice + hiddenFee);
     referenceLabel = 'Agent Access Unlock';
 
     orderData = {
@@ -1062,10 +1040,12 @@ async function buildAuthoritativeOrder(input: MoolreInitializeInput): Promise<{
       network: 'SYSTEM',
       bundle: 'AGENT ACCESS UNLOCK',
       serviceType: 'agent_unlock',
-      amount: roundMoney(unlockPrice),
-      basePrice: roundMoney(unlockPrice),
-      hiddenFee: 0,
-      finalPrice: roundMoney(unlockPrice),
+      amount: finalUnlockAmount,
+      basePrice: baseUnlockPrice,
+      hiddenFee,
+      paymentCharge: MOOLRE_PAYMENT_CHARGE,
+      paymentChargeLabel: MOOLRE_PAYMENT_CHARGE_LABEL,
+      finalPrice: finalUnlockAmount,
       status: 'pending',
       paymentStatus: 'pending',
       fulfillmentStatus: 'AWAITING_FULFILLMENT',

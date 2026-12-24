@@ -399,7 +399,7 @@ async function main() {
 
       assert.equal(initRes.success, true);
       assert.equal(initRes.stage, 'otp_required');
-      assert.equal(initRes.amount, 7.0); // 6.5 base + 0.5 hidden charge (fast delivery disabled)
+      assert.equal(initRes.amount, 7.8); // 6.5 base + 1.30 flat Moolre Payment Charge (fast delivery disabled)
       assert.equal(initRes.paymentStatus, 'pending');
       assert.ok(initRes.orderId && initRes.externalref && initRes.orderAccessToken);
 
@@ -476,7 +476,7 @@ async function main() {
         quantity: 2,
         authUser: { uid: 'user_1', email: 'tester@example.com', phoneNumber: '0241234567' },
       });
-      assert.equal(rc.amount, 52.0); // (25 + 1) * 2
+      assert.equal(rc.amount, 51.3); // (25 * 2) + 1.30 flat Moolre Payment Charge
 
       const bc = await initializeMoolrePayment({
         productType: 'booking_code',
@@ -484,7 +484,7 @@ async function main() {
         bookingCodeId: 'bc_001',
         authUser: { uid: 'user_1', email: 'tester@example.com', phoneNumber: '0241234567' },
       });
-      assert.equal(bc.amount, 15.0);
+      assert.equal(bc.amount, 16.3); // 15 + 1.30 flat Moolre Payment Charge
       assert.equal(bc.bookingCode, undefined);
       assert.ok(!JSON.stringify(bc).includes('SECRET-CODE-9999'));
       assert.ok(!JSON.stringify(store.get(`orders/${bc.orderId}`)).includes('SECRET-CODE-9999'));
@@ -507,7 +507,7 @@ async function main() {
         accountIdentifier: 'konami_player_1',
         authUser: { uid: 'user_1', email: 'tester@example.com', phoneNumber: '0241234567' },
       });
-      assert.equal(ef.amount, 20.0);
+      assert.equal(ef.amount, 21.3); // 20 + 1.30 flat Moolre Payment Charge
       assert.ok(store.has(`efootballOrders/${ef.orderId}`));
 
       const air = await initializeMoolrePayment({
@@ -517,14 +517,14 @@ async function main() {
         airtimeAmount: 10,
         authUser: { uid: 'user_1', email: 'tester@example.com', phoneNumber: '0241234567' },
       });
-      assert.equal(air.amount, 11.0); // 10 + 1 service fee
+      assert.equal(air.amount, 11.3); // 10 + 1.30 flat Moolre Payment Charge (replaces service fee)
 
       const unlock = await initializeMoolrePayment({
         productType: 'agent_unlock',
         payerPhone: '0241234567',
         authUser: { uid: 'user_1', email: 'tester@example.com', phoneNumber: '0241234567' },
       });
-      assert.equal(unlock.amount, 50.0);
+      assert.equal(unlock.amount, 51.3); // 50 + 1.30 flat Moolre Payment Charge
     });
 
     await check('Callback enforces HMAC signature, replay timestamp, IP allowlist, deduplication, and batch hooks', async () => {
@@ -548,7 +548,7 @@ async function main() {
               externalref: ord.externalref,
               txstatus: 1,
               transactionid: 'MOO_BATCH_TX_1',
-              amount: '7.00',
+              amount: '7.80',
             },
           ],
         },
@@ -750,7 +750,7 @@ async function main() {
       const payload = JSON.stringify({
         event_id: 'evt_deleted_001',
         event: 'transaction.completed',
-        data: { externalref: missingRef, txstatus: 1, transactionid: 'TX_DEL_1', amount: '7.00' },
+        data: { externalref: missingRef, txstatus: 1, transactionid: 'TX_DEL_1', amount: '7.80' },
       });
       const nowTs = Math.floor(Date.now() / 1000);
       const validSig = computeMoolreSignature(nowTs, payload, process.env.MOOLRE_SIGNING_SECRET!);

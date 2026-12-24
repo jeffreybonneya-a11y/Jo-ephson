@@ -40,6 +40,7 @@ import MoolrePaymentModal from './MoolrePaymentModal';
 import type { PaymentGatewayChoice, MoolreInitPayload } from '../lib/moolre';
 import { usePaymentAvailability, fetchLivePaymentAvailability } from '../hooks/usePaymentAvailability';
 import { getGatewayUnavailableMessage, isGatewayAvailable, resolveSelectedGateway, PAYMENTS_UNAVAILABLE_MESSAGE } from '../lib/paymentAvailability';
+import { MOOLRE_PAYMENT_CHARGE, MOOLRE_PAYMENT_CHARGE_LABEL, roundMoney } from '../lib/paymentFees';
 
 interface EFootballOrderModalProps {
   isOpen: boolean;
@@ -542,8 +543,22 @@ export default function EFootballOrderModal({
                       </div>
 
                       <div className="flex justify-between items-center py-1 border-b border-blue-500/10">
-                        <span className="text-[11px] text-blue-300 uppercase font-bold">Amount:</span>
-                        <span className="font-black text-yellow-400 text-sm">GH¢ {product.price.toFixed(2)}</span>
+                        <span className="text-[11px] text-blue-300 uppercase font-bold">Package Price:</span>
+                        <span className="font-mono font-bold text-white text-xs">GH¢ {product.price.toFixed(2)}</span>
+                      </div>
+
+                      {selectedPaymentMethod === 'moolre' && (
+                        <div className="flex justify-between items-center py-1 border-b border-blue-500/10">
+                          <span className="text-[11px] text-emerald-400 uppercase font-bold">{MOOLRE_PAYMENT_CHARGE_LABEL}:</span>
+                          <span className="font-mono font-black text-emerald-400 text-xs">+ GH¢ {MOOLRE_PAYMENT_CHARGE.toFixed(2)}</span>
+                        </div>
+                      )}
+
+                      <div className="flex justify-between items-center py-1 border-b border-blue-500/10">
+                        <span className="text-[11px] text-blue-300 uppercase font-bold">Total Amount:</span>
+                        <span className="font-black text-yellow-400 text-sm font-mono">
+                          GH¢ {roundMoney(product.price + (selectedPaymentMethod === 'moolre' ? MOOLRE_PAYMENT_CHARGE : 0)).toFixed(2)}
+                        </span>
                       </div>
 
                       <div className="flex justify-between items-start py-1 border-b border-blue-500/10">
@@ -642,7 +657,7 @@ export default function EFootballOrderModal({
                           {selectedPaymentMethod === 'moolre' ? 'Starting Moolre Payment...' : 'Creating Order & Connecting Paystack...'}
                         </>
                       ) : selectedPaymentMethod === 'moolre' ? (
-                        <>Pay GH¢ {product.price.toFixed(2)} via Moolre</>
+                        <>Pay GH¢ {roundMoney(product.price + MOOLRE_PAYMENT_CHARGE).toFixed(2)} via Moolre</>
                       ) : (
                         <>
                           CONFIRM PURCHASE
@@ -667,7 +682,7 @@ export default function EFootballOrderModal({
         isOpen={moolreModalOpen}
         onClose={() => setMoolreModalOpen(false)}
         productLabel={`${product.coinAmount.toLocaleString()} eFootball Coins (${normalizedPlatform})`}
-        displayAmount={product.price}
+        displayAmount={roundMoney(product.price + MOOLRE_PAYMENT_CHARGE)}
         initialPhone={customerPhone}
         basePayload={moolreBasePayload}
         onPaid={(res) => {

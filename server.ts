@@ -21,6 +21,11 @@ import {
     parsePaymentGatewayAvailabilityDoc,
     type PaymentGatewayAvailability,
 } from './src/lib/paymentAvailability';
+import {
+    MOOLRE_PAYMENT_CHARGE,
+    MOOLRE_PAYMENT_CHARGE_LABEL,
+    isMoolrePaymentMethod,
+} from './src/lib/paymentFees';
 import { createMoolreRouter } from './server/payments/moolre/moolreRouter';
 import { configureMoolreFirebaseTarget } from './server/payments/moolre/moolreFirestore';
 import { configureMoolreLedgerHooks } from './server/payments/moolre/moolrePaymentService';
@@ -852,6 +857,7 @@ async function calculateAuthoritativePrice(params: {
     recipientNetwork: string;
     isFastDelivery: boolean;
     agentId?: string;
+    paymentMethod?: string;
 }) {
     let basePrice = 0;
     let wholesalePrice = 0;
@@ -902,33 +908,39 @@ async function calculateAuthoritativePrice(params: {
         basePrice = 0;
     }
 
-    // Check hidden charges from settings/hidden_charges
+    // Apply flat GHS 1.30 charge for Moolre (replacing gateway-specific charges).
+    // Paystack and all other gateways keep the exact existing hidden_charges logic unchanged.
+    const isMoolre = isMoolrePaymentMethod(params.paymentMethod);
     let hiddenFee = 0;
-    try {
-        const hcSnap = await getFirestoreDoc('settings', 'hidden_charges');
-        if (hcSnap && hcSnap.exists) {
-            const hc = hcSnap.data();
-            const net = resolvedNetwork.toUpperCase();
-            if (params.agentId) {
-                if (bundleDoc?.wholesaleHiddenFee != null) {
-                    hiddenFee = Number(bundleDoc.wholesaleHiddenFee);
-                } else if (net === 'MTN') hiddenFee = Number(hc.wholesaleMTNCharge) || 0;
-                else if (net === 'TELECEL') hiddenFee = Number(hc.wholesaleTelecelCharge) || 0;
-                else if (net === 'AIRTELTIGO' || net === 'AT') hiddenFee = Number(hc.wholesaleAirtelTigoCharge) || 0;
-                else if (net.includes('GAME')) hiddenFee = Number(hc.wholesaleGameCharge) || 0;
-            } else {
-                if (bundleDoc?.retailHiddenFee != null) {
-                    hiddenFee = Number(bundleDoc.retailHiddenFee);
-                } else if (net === 'MTN') hiddenFee = Number(hc.retailMTNCharge || hc.mtnCharge || hc.mainStoreMTNCharge) || 0;
-                else if (net === 'TELECEL') hiddenFee = Number(hc.retailTelecelCharge || hc.telecelCharge || hc.mainStoreTelecelCharge) || 0;
-                else if (net === 'AIRTELTIGO' || net === 'AT') hiddenFee = Number(hc.retailAirtelTigoCharge || hc.airteltigoCharge) || 0;
-                else if (net.includes('GAME')) hiddenFee = Number(hc.retailGameCharge || hc.gameCharge || hc.mainStoreGameCharge) || 0;
+    if (isMoolre) {
+        hiddenFee = MOOLRE_PAYMENT_CHARGE;
+    } else {
+        try {
+            const hcSnap = await getFirestoreDoc('settings', 'hidden_charges');
+            if (hcSnap && hcSnap.exists) {
+                const hc = hcSnap.data();
+                const net = resolvedNetwork.toUpperCase();
+                if (params.agentId) {
+                    if (bundleDoc?.wholesaleHiddenFee != null) {
+                        hiddenFee = Number(bundleDoc.wholesaleHiddenFee);
+                    } else if (net === 'MTN') hiddenFee = Number(hc.wholesaleMTNCharge) || 0;
+                    else if (net === 'TELECEL') hiddenFee = Number(hc.wholesaleTelecelCharge) || 0;
+                    else if (net === 'AIRTELTIGO' || net === 'AT') hiddenFee = Number(hc.wholesaleAirtelTigoCharge) || 0;
+                    else if (net.includes('GAME')) hiddenFee = Number(hc.wholesaleGameCharge) || 0;
+                } else {
+                    if (bundleDoc?.retailHiddenFee != null) {
+                        hiddenFee = Number(bundleDoc.retailHiddenFee);
+                    } else if (net === 'MTN') hiddenFee = Number(hc.retailMTNCharge || hc.mtnCharge || hc.mainStoreMTNCharge) || 0;
+                    else if (net === 'TELECEL') hiddenFee = Number(hc.retailTelecelCharge || hc.telecelCharge || hc.mainStoreTelecelCharge) || 0;
+                    else if (net === 'AIRTELTIGO' || net === 'AT') hiddenFee = Number(hc.retailAirtelTigoCharge || hc.airteltigoCharge) || 0;
+                    else if (net.includes('GAME')) hiddenFee = Number(hc.retailGameCharge || hc.gameCharge || hc.mainStoreGameCharge) || 0;
+                }
+                if (params.agentId && hc.agentStoreCharge) {
+                    hiddenFee += Number(hc.agentStoreCharge) || 0;
+                }
             }
-            if (params.agentId && hc.agentStoreCharge) {
-                hiddenFee += Number(hc.agentStoreCharge) || 0;
-            }
-        }
-    } catch (e) {}
+        } catch (e) {}
+    }
 
     // Agent Custom Price check if applicable
     let agentDetails: any = null;
@@ -1019,7 +1031,8 @@ app.post('/api/orders/create', async (req, res) => {
             bundleId,
             recipientNetwork: String(recipientNetwork || ''),
             isFastDelivery: Boolean(fastDelivery),
-            agentId
+            agentId,
+            paymentMethod: normalizedPaymentMethod
         });
 
         if (pricing.bundleDoc && recipientNetwork && hasConflictingBundleNetwork(pricing.bundleDoc, recipientNetwork)) {
@@ -1134,6 +1147,12 @@ app.post('/api/orders/create', async (req, res) => {
             amount: pricing.finalAmount,
             basePrice: pricing.basePrice,
             hiddenFee: pricing.hiddenFee,
+            ...(isMoolrePaymentMethod(normalizedPaymentMethod)
+                ? {
+                    paymentCharge: MOOLRE_PAYMENT_CHARGE,
+                    paymentChargeLabel: MOOLRE_PAYMENT_CHARGE_LABEL,
+                }
+                : {}),
             finalPrice: pricing.finalAmount,
             fastDelivery: isPcGameOrder ? false : pricing.fastDelivery,
             fastDeliveryFee: isPcGameOrder ? 0 : pricing.fastDeliveryFee,
