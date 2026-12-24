@@ -24,6 +24,7 @@ import { deriveBundleNetwork, formatBundleOrderTitle, hasConflictingBundleNetwor
 import { getPcGameCatalogItem, isPcGameIdentifier } from './src/lib/pcGamesCatalog';
 import {
     DEFAULT_PAYMENT_GATEWAY_AVAILABILITY,
+    PAYMENTS_UNAVAILABLE_MESSAGE,
     getGatewayUnavailableMessage,
     isGatewayAvailable,
     parsePaymentGatewayAvailabilityDoc,
@@ -33,6 +34,7 @@ import {
     MOOLRE_PAYMENT_CHARGE,
     MOOLRE_PAYMENT_CHARGE_LABEL,
     isMoolrePaymentMethod,
+    roundMoney,
 } from './src/lib/paymentFees';
 import { createMoolreRouter } from './server/payments/moolre/moolreRouter';
 import { configureMoolreFirebaseTarget } from './server/payments/moolre/moolreFirestore';
@@ -2974,8 +2976,7 @@ app.get('/api/settings/christmas', async (_req, res) => {
             exists: state.exists,
             updatedAt: state.updatedAt || null,
         });
-    } catch (err: any) {
-        console.warn('[Christmas Settings Get Notice]:', err?.message || err);
+    } catch (_err: any) {
         return res.json({
             success: true,
             christmasEnabled: false,
@@ -3027,18 +3028,19 @@ app.patch('/api/admin/settings/christmas', handleAdminUpdateChristmasSettings);
 
 const serverPaymentMethodsOps = {
     getSettings: async (): Promise<{ exists: boolean } & PaymentGatewayAvailability> => {
-        const docSnap = await serverFirestoreOps.getDoc('settings', 'payment_methods');
-        if (!docSnap) {
-            throw new Error('Failed to read payment method availability settings from Firestore');
-        }
-        if (!docSnap.exists) {
+        try {
+            const docSnap = await serverFirestoreOps.getDoc('settings', 'payment_methods');
+            if (!docSnap || !docSnap.exists) {
+                return { exists: false, ...DEFAULT_PAYMENT_GATEWAY_AVAILABILITY };
+            }
+            const parsed = parsePaymentGatewayAvailabilityDoc(docSnap.data() || {});
+            return {
+                exists: true,
+                ...parsed,
+            };
+        } catch {
             return { exists: false, ...DEFAULT_PAYMENT_GATEWAY_AVAILABILITY };
         }
-        const parsed = parsePaymentGatewayAvailabilityDoc(docSnap.data() || {});
-        return {
-            exists: true,
-            ...parsed,
-        };
     },
     getSettingsSafe: async (): Promise<PaymentGatewayAvailability> => {
         try {
@@ -3110,11 +3112,13 @@ app.get('/api/settings/payment-methods', async (_req, res) => {
             updatedAt: state.updatedAt || null,
             updatedBy: state.updatedBy || null,
         });
-    } catch (err: any) {
-        console.warn('[Payment Methods Settings Get Notice]:', err?.message || err);
-        return res.status(503).json({
-            success: false,
-            error: 'Unable to load payment availability settings.',
+    } catch (_err: any) {
+        return res.json({
+            success: true,
+            paystack: true,
+            moolre: true,
+            exists: false,
+            fallback: true,
         });
     }
 });
@@ -3472,6 +3476,403 @@ async function handleAdminUpdateOrderStatus(req: express.Request, res: express.R
 app.post('/api/admin/orders/:orderId/status', handleAdminUpdateOrderStatus);
 app.patch('/api/admin/orders/:orderId/status', handleAdminUpdateOrderStatus);
 
+// ============================================================================
+// AGENT ACCESS REGISTRATION / UNLOCK ORDER ENDPOINTS
+// ============================================================================
+const agentUnlockInFlight = new Set<string>();
+
+function isAgentUnlockOrderDoc(order: any): boolean {
+    if (!order || typeof order !== 'object') return false;
+    return (
+        String(order.serviceType || '').toLowerCase().trim() === 'agent_unlock' ||
+        String(order.bundle || '').trim() === 'AGENT ACCESS UNLOCK'
+    );
+}
+
+function isProtectedPaidOrderState(order: any): boolean {
+    if (!order || typeof order !== 'object') return false;
+    const status = String(order.status || '').toLowerCase().trim();
+    const payStatus = String(order.paymentStatus || '').toLowerCase().trim();
+    const paidOrFulfilling = new Set(['paid', 'processing', 'accepted', 'delivered', 'completed']);
+    return (
+        PROTECTED_ORDER_STATUSES.has(status) ||
+        PROTECTED_PAYMENT_STATUSES.has(payStatus) ||
+        paidOrFulfilling.has(status) ||
+        payStatus === 'success' ||
+        payStatus === 'paid'
+    );
+}
+
+function pickOrderTimestampMs(order: any): number {
+    if (!order) return 0;
+    if (typeof order.updatedAtIso === 'string') {
+        const ms = Date.parse(order.updatedAtIso);
+        if (!Number.isNaN(ms) && ms > 0) return ms;
+    }
+    if (typeof order.createdAtIso === 'string') {
+        const ms = Date.parse(order.createdAtIso);
+        if (!Number.isNaN(ms) && ms > 0) return ms;
+    }
+    if (order.createdAt?.seconds) return Number(order.createdAt.seconds) * 1000;
+    if (typeof order.createdAt?.toMillis === 'function') return Number(order.createdAt.toMillis());
+    if (typeof order.createdAt === 'number') return order.createdAt;
+    return 0;
+}
+
+async function grantAgentAccessIdempotent(uid: string): Promise<{ granted: boolean; alreadyAgent: boolean }> {
+    if (!uid) return { granted: false, alreadyAgent: false };
+    try {
+        const userSnap = await getFirestoreDoc('users', uid);
+        if (userSnap && userSnap.exists && userSnap.data()?.isAgent === true) {
+            return { granted: true, alreadyAgent: true };
+        }
+        const updated = await updateFirestoreDoc('users', uid, { isAgent: true });
+        if (!updated) {
+            await setFirestoreDoc('users', uid, { isAgent: true }, true);
+        }
+        console.log(`[Server Firestore] Unlocked Agent Access for user: ${uid}`);
+        return { granted: true, alreadyAgent: false };
+    } catch (err: any) {
+        console.warn(`[Agent Unlock] Failed to grant isAgent for ${uid}:`, err?.message || err);
+        return { granted: false, alreadyAgent: false };
+    }
+}
+
+app.post('/api/agent-access/prepare-order', async (req, res) => {
+    const authUser = await verifyRequestUser(req);
+    if (!authUser) {
+        return res.status(401).json({
+            success: false,
+            error: 'Please sign in to unlock Agent Access.',
+        });
+    }
+
+    const ipKey = getClientIpKey(req);
+    const rl = checkRateLimit(`agent_unlock_prepare:${authUser.uid}:${ipKey}`, 20, 5 * 60 * 1000);
+    if (!rl.allowed) {
+        res.setHeader('Retry-After', String(rl.retryAfterSec));
+        return res.status(429).json({
+            success: false,
+            error: 'Too many requests. Please wait a moment and try again.',
+        });
+    }
+
+    if (agentUnlockInFlight.has(authUser.uid)) {
+        return res.status(409).json({
+            success: false,
+            code: 'REQUEST_IN_PROGRESS',
+            error: 'Your Agent Access order is already being prepared. Please wait a moment.',
+        });
+    }
+
+    agentUnlockInFlight.add(authUser.uid);
+    try {
+        // 1. Load user profile authoritatively and prevent charging existing agents again
+        let userData: Record<string, any> | null = null;
+        try {
+            const userSnap = await getFirestoreDoc('users', authUser.uid);
+            if (userSnap && userSnap.exists) {
+                userData = userSnap.data() || null;
+            }
+        } catch (err: any) {
+            console.warn('[Agent Unlock] User lookup notice:', err?.message || err);
+        }
+
+        if (userData?.isAgent === true) {
+            return res.status(409).json({
+                success: false,
+                alreadyAgent: true,
+                error: 'Your account already has Agent Access unlocked.',
+            });
+        }
+
+        // 2. Read authoritative Agent Access fee from Firestore settings/agent_store
+        let unlockPrice = 50;
+        try {
+            const settingsSnap = await getFirestoreDoc('settings', 'agent_store');
+            if (settingsSnap && settingsSnap.exists && typeof settingsSnap.data()?.price === 'number' && !Number.isNaN(settingsSnap.data()!.price)) {
+                unlockPrice = Number(settingsSnap.data()!.price);
+            }
+        } catch (err: any) {
+            console.warn('[Agent Unlock] Settings lookup notice (using default fee):', err?.message || err);
+        }
+
+        const basePrice = roundMoney(Math.max(0, unlockPrice));
+
+        // 3. Handle free access server-side (clients cannot write users.isAgent directly)
+        if (basePrice <= 0) {
+            const unlockRes = await grantAgentAccessIdempotent(authUser.uid);
+            if (!unlockRes.granted) {
+                return res.status(503).json({
+                    success: false,
+                    error: 'Could not unlock Agent Access right now. Please try again shortly.',
+                });
+            }
+            return res.json({
+                success: true,
+                freeUnlocked: true,
+                unlockedAgent: true,
+                alreadyAgent: unlockRes.alreadyAgent,
+                message: 'Agent Access unlocked! Welcome.',
+            });
+        }
+
+        // 4. Validate requested payment gateway against live admin availability settings
+        const availability = await serverPaymentMethodsOps.getSettingsSafe();
+        const rawRequested = String(req.body?.paymentMethod || '').toLowerCase().trim();
+        let selectedGateway: 'paystack' | 'moolre';
+        if (rawRequested === 'moolre') {
+            selectedGateway = 'moolre';
+        } else if (rawRequested === 'paystack') {
+            selectedGateway = 'paystack';
+        } else {
+            selectedGateway = availability.paystack ? 'paystack' : 'moolre';
+        }
+
+        if (!availability.paystack && !availability.moolre) {
+            return res.status(503).json({
+                success: false,
+                code: 'PAYMENT_GATEWAY_UNAVAILABLE',
+                error: PAYMENTS_UNAVAILABLE_MESSAGE,
+            });
+        }
+
+        if (!isGatewayAvailable(selectedGateway, availability)) {
+            return res.status(503).json({
+                success: false,
+                code: 'PAYMENT_GATEWAY_UNAVAILABLE',
+                error: getGatewayUnavailableMessage(selectedGateway, availability),
+            });
+        }
+
+        // 5. Calculate authoritative checkout amount
+        const paymentCharge = selectedGateway === 'moolre' ? MOOLRE_PAYMENT_CHARGE : 0;
+        const totalAmount = roundMoney(basePrice + paymentCharge);
+        const amountPesewas = Math.round(totalAmount * 100);
+        const displayMethod = selectedGateway === 'moolre' ? 'Moolre' : 'Paystack';
+
+        // 6. Validate customer details
+        const bodyEmail = String(req.body?.email || '').trim();
+        const resolvedEmailCandidate =
+            (authUser.email && authUser.email.includes('@') ? authUser.email : '') ||
+            (userData?.email && String(userData.email).includes('@') ? String(userData.email).trim() : '') ||
+            (bodyEmail && bodyEmail.includes('@') ? bodyEmail : '');
+        const email = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(resolvedEmailCandidate)
+            ? resolvedEmailCandidate
+            : `agent-${authUser.uid.slice(0, 12)}@dataghananow.com`;
+
+        const rawPhone = String(userData?.phoneNumber || authUser.phoneNumber || req.body?.phone || '').trim();
+        const phone = rawPhone || '';
+        const customerName =
+            String(userData?.fullName || req.body?.customerName || '').trim() ||
+            (email.includes('@') ? email.split('@')[0] : 'Aspiring Agent');
+
+        // 7. Find an existing unpaid agent_unlock order for this user to avoid duplicates
+        const candidates: Array<{ id: string; data: Record<string, any> }> = [];
+        const seenIds = new Set<string>();
+
+        for (const entry of localOrderLedger.values()) {
+            if (!entry?.id || !entry?.orderData) continue;
+            if (entry.orderData.userId !== authUser.uid) continue;
+            if (!isAgentUnlockOrderDoc(entry.orderData)) continue;
+            if (isProtectedPaidOrderState(entry.orderData)) continue;
+            candidates.push({ id: entry.id, data: entry.orderData });
+            seenIds.add(entry.id);
+        }
+
+        try {
+            const fsOrders = await serverFirestoreOps.queryAllByField('orders', 'userId', authUser.uid, 50);
+            for (const docSnap of fsOrders) {
+                if (!docSnap?.id || seenIds.has(docSnap.id)) continue;
+                const d = docSnap.data() || {};
+                if (!isAgentUnlockOrderDoc(d)) continue;
+                if (isProtectedPaidOrderState(d)) continue;
+                candidates.push({ id: docSnap.id, data: d });
+                seenIds.add(docSnap.id);
+            }
+        } catch (err: any) {
+            console.warn('[Agent Unlock] Existing order lookup notice:', err?.message || err);
+        }
+
+        // Prefer pending orders first, then most recent cancelled/failed for retry
+        candidates.sort((a, b) => {
+            const aPending = String(a.data.status || '').toLowerCase() === 'pending' && String(a.data.paymentStatus || '').toLowerCase() === 'pending' ? 1 : 0;
+            const bPending = String(b.data.status || '').toLowerCase() === 'pending' && String(b.data.paymentStatus || '').toLowerCase() === 'pending' ? 1 : 0;
+            if (aPending !== bPending) return bPending - aPending;
+            return pickOrderTimestampMs(b.data) - pickOrderTimestampMs(a.data);
+        });
+
+        const existingMatch = candidates[0] || null;
+        const reused = Boolean(existingMatch);
+        const orderId = existingMatch
+            ? existingMatch.id
+            : (serverFirestoreOps.generateDocId('orders') || `AGENT_${crypto.randomBytes(6).toString('hex').toUpperCase()}`);
+        const nowIso = new Date().toISOString();
+        const prevCreatedAtIso = existingMatch?.data?.createdAtIso || nowIso;
+
+        const orderDoc: Record<string, any> = {
+            id: orderId,
+            orderId,
+            reference: orderId,
+            paymentReference: orderId,
+            userId: authUser.uid,
+            customerId: authUser.uid,
+            customerName,
+            email,
+            phone,
+            network: 'SYSTEM',
+            category: 'Agent Access',
+            serviceType: 'agent_unlock',
+            orderType: 'Agent Registration',
+            bundle: 'AGENT ACCESS UNLOCK',
+            bundleName: 'Agent Access',
+            amount: totalAmount,
+            basePrice,
+            hiddenFee: paymentCharge,
+            paymentCharge,
+            ...(selectedGateway === 'moolre' ? { paymentChargeLabel: MOOLRE_PAYMENT_CHARGE_LABEL } : {}),
+            finalPrice: totalAmount,
+            currency: 'GHS',
+            status: 'pending',
+            paymentStatus: 'pending',
+            fulfillmentStatus: 'AWAITING_FULFILLMENT',
+            adminStatus: 'AWAITING_FULFILLMENT',
+            paymentMethod: displayMethod,
+            payment_provider: selectedGateway,
+            isAgentOrder: true,
+            agentId: authUser.uid,
+            agent_id: authUser.uid,
+            agentName: customerName,
+            agent_name: customerName,
+            verifiedByBackend: false,
+            ...(reused ? { retryCount: Number(existingMatch?.data?.retryCount || 0) + 1 } : { createdAtIso: prevCreatedAtIso }),
+            updatedAtIso: nowIso,
+        };
+
+        // 8. Record in localOrderLedger immediately so Admin Dashboard sync sees it right away
+        recordLocalOrder(orderId, {
+            ...(existingMatch?.data || {}),
+            ...orderDoc,
+            createdAtIso: prevCreatedAtIso,
+        });
+
+        // 9. Persist durably in Firestore (preserving original createdAt when reusing)
+        let persistedToFirestore = false;
+        try {
+            const firestorePayload: Record<string, any> = {
+                ...orderDoc,
+                updatedAt: clientServerTimestamp(),
+                ...(!reused ? { createdAt: clientServerTimestamp() } : {}),
+            };
+            persistedToFirestore = await setFirestoreDoc('orders', orderId, firestorePayload, reused);
+        } catch (err: any) {
+            console.warn(`[Agent Unlock] Firestore persist notice for ${orderId}:`, err?.message || err);
+        }
+
+        return res.json({
+            success: true,
+            orderId,
+            reference: orderId,
+            reused,
+            paymentMethod: selectedGateway,
+            basePrice,
+            paymentCharge,
+            amount: totalAmount,
+            amountPesewas,
+            email,
+            phone,
+            customerName,
+            persistedToFirestore,
+            order: {
+                ...orderDoc,
+                createdAtIso: prevCreatedAtIso,
+            },
+        });
+    } catch (err: any) {
+        console.error('[Agent Unlock Prepare Order Error]:', err?.message || err);
+        return res.status(500).json({
+            success: false,
+            error: 'Could not create your Agent Access order right now. Please try again.',
+        });
+    } finally {
+        agentUnlockInFlight.delete(authUser.uid);
+    }
+});
+
+app.post('/api/agent-access/payment-status', async (req, res) => {
+    const authUser = await verifyRequestUser(req);
+    if (!authUser) {
+        return res.status(401).json({ success: false, error: 'Authentication required.' });
+    }
+
+    const orderId = String(req.body?.orderId || '').trim();
+    const requestedStatus = String(req.body?.status || '').toLowerCase().trim();
+    const reason = String(req.body?.reason || '').trim().slice(0, 160);
+
+    if (!orderId) {
+        return res.status(400).json({ success: false, error: 'Order ID is required.' });
+    }
+    // Strictly never allow frontend to mark an order paid/success or activate agent access
+    if (requestedStatus !== 'cancelled' && requestedStatus !== 'failed') {
+        return res.status(400).json({ success: false, error: 'Invalid payment status update.' });
+    }
+
+    try {
+        let existingData: Record<string, any> | null = localOrderLedger.get(orderId)?.orderData || null;
+        try {
+            const snap = await getFirestoreDoc('orders', orderId);
+            if (snap && snap.exists) {
+                existingData = snap.data() || existingData;
+            }
+        } catch {}
+
+        if (!existingData) {
+            return res.status(404).json({ success: false, error: 'Order not found.' });
+        }
+        if (existingData.userId !== authUser.uid) {
+            return res.status(403).json({ success: false, error: 'Not authorized to update this order.' });
+        }
+        if (!isAgentUnlockOrderDoc(existingData)) {
+            return res.status(400).json({ success: false, error: 'Not an Agent Access order.' });
+        }
+        if (isProtectedPaidOrderState(existingData)) {
+            return res.json({
+                success: true,
+                orderId,
+                alreadyPaid: true,
+                status: existingData.status,
+                paymentStatus: existingData.paymentStatus,
+            });
+        }
+
+        const nowIso = new Date().toISOString();
+        const updates: Record<string, any> = {
+            status: requestedStatus,
+            paymentStatus: requestedStatus,
+            ...(reason ? { lastPaymentError: reason } : {}),
+            updatedAtIso: nowIso,
+        };
+
+        recordLocalOrder(orderId, { ...existingData, ...updates });
+        await updateFirestoreDoc('orders', orderId, {
+            ...updates,
+            updatedAt: clientServerTimestamp(),
+        }).catch((err: any) => {
+            console.warn(`[Agent Unlock Status] Firestore update notice for ${orderId}:`, err?.message || err);
+        });
+
+        return res.json({
+            success: true,
+            orderId,
+            status: requestedStatus,
+            paymentStatus: requestedStatus,
+        });
+    } catch (err: any) {
+        console.error('[Agent Unlock Status Error]:', err?.message || err);
+        return res.status(500).json({ success: false, error: 'Could not update payment status.' });
+    }
+});
+
 // Endpoint to initialize a Paystack transaction and get a direct redirect URL
 async function handlePaystackInitialize(req: express.Request, res: express.Response) {
     try {
@@ -3535,6 +3936,14 @@ async function handlePaystackInitialize(req: express.Request, res: express.Respo
 
         let finalAmountPesewas = amount ? Math.round(Number(amount)) : 0;
         let bookingCodeDoc: any = null;
+
+        // Enforce authoritative Agent Access fee when initializing a pre-created agent_unlock order
+        if (existingOrderData && isAgentUnlockOrderDoc(existingOrderData)) {
+            const authoritativeUnlockAmount = Number(existingOrderData.basePrice || existingOrderData.amount || 0);
+            if (authoritativeUnlockAmount > 0) {
+                finalAmountPesewas = Math.round(authoritativeUnlockAmount * 100);
+            }
+        }
 
         // If this is a booking code purchase, verify booking code from Firestore securely
         if (bookingCodeId) {
@@ -4004,9 +4413,8 @@ async function updateFirestoreOrderPaymentStatus(
             console.log(`[Server Firestore] Updated order ${targetId} to status: ${newStatus}`);
 
             // Instantly grant Agent Access if this was an Agent Unlock order and payment is successful
-            if (paymentStatus === "success" && orderData?.bundle === "AGENT ACCESS UNLOCK" && orderData?.userId) {
-                await updateFirestoreDoc('users', orderData.userId, { isAgent: true });
-                console.log(`[Server Firestore] Successfully unlocked Agent Access for user: ${orderData.userId}`);
+            if (paymentStatus === "success" && isAgentUnlockOrderDoc(orderData) && orderData?.userId) {
+                await grantAgentAccessIdempotent(String(orderData.userId));
             }
         } else if (agentData && paymentStatus === "success") {
             // Order existed in agent_orders but not in orders collection - create it in orders
@@ -4434,6 +4842,7 @@ async function handlePaystackVerificationRequest(req: express.Request, res: expr
         console.log(`[Paystack Backend Success] Reference ${reference} verified! Customer: ${customerEmail || 'Guest'}`);
 
         // Update/Save verified order details in Firestore
+        let unlockedAgent = false;
         try {
             const targetBookingCodeId = existingData?.bookingCodeId ||
                 req.body?.bookingCodeId ||
@@ -4526,13 +4935,15 @@ async function handlePaystackVerificationRequest(req: express.Request, res: expr
                 orderId: resolvedId
             });
 
+            const effectiveAgentUnlockData = existingData || localOrderLedger.get(resolvedId)?.orderData || null;
+
             if (resolvedOrder.snap && resolvedOrder.snap.exists) {
                 await updateFirestoreDoc('orders', resolvedId, orderPayload);
                 console.log(`[Server Firestore] Order ${resolvedId} updated to paymentStatus: success (status: ${preservedStatus})`);
 
-                if (existingData?.bundle === "AGENT ACCESS UNLOCK" && existingData?.userId) {
-                    await updateFirestoreDoc('users', existingData.userId, { isAgent: true });
-                    console.log(`[Server Firestore] Unlocked Agent Access for user: ${existingData.userId}`);
+                if (isAgentUnlockOrderDoc(effectiveAgentUnlockData) && effectiveAgentUnlockData?.userId) {
+                    const unlockRes = await grantAgentAccessIdempotent(String(effectiveAgentUnlockData.userId));
+                    unlockedAgent = unlockRes.granted;
                 }
                 await creditReferralIfEligible(resolvedId, existingData);
             } else {
@@ -4543,6 +4954,10 @@ async function handlePaystackVerificationRequest(req: express.Request, res: expr
                     ...orderPayload
                 }, true);
                 console.log(`[Server Firestore] Created new verified order ${resolvedId} in Firestore`);
+                if (isAgentUnlockOrderDoc(effectiveAgentUnlockData) && effectiveAgentUnlockData?.userId) {
+                    const unlockRes = await grantAgentAccessIdempotent(String(effectiveAgentUnlockData.userId));
+                    unlockedAgent = unlockRes.granted;
+                }
             }
 
             // Update agent_orders if present
@@ -4638,6 +5053,7 @@ async function handlePaystackVerificationRequest(req: express.Request, res: expr
                 serviceType: "booking_code",
                 bookingCode: revealedBookingCode
             } : {}),
+            ...(unlockedAgent ? { unlockedAgent: true } : {}),
             data: paystackData
         });
     } catch (err: any) {

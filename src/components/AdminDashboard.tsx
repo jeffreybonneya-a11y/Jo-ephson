@@ -461,8 +461,13 @@ export default function AdminDashboard() {
           syncPendingPaymentsRef.current?.(true).catch(() => {});
         }
       },
-      (err) => {
-        console.error("Orders listener error:", err);
+      (err: any) => {
+        const msg = err?.message || String(err);
+        if (err?.code === 'resource-exhausted' || msg.toLowerCase().includes('quota')) {
+          console.warn("Orders listener quota notice (Firestore free daily read units exceeded).");
+        } else {
+          console.error("Orders listener error:", err);
+        }
       }
     );
 
@@ -900,7 +905,7 @@ export default function AdminDashboard() {
           } catch {}
         }
 
-        if (existing?.bundle === "AGENT ACCESS UNLOCK" && existing?.userId) {
+        if ((existing?.bundle === "AGENT ACCESS UNLOCK" || existing?.serviceType === "agent_unlock") && existing?.userId) {
           await updateDoc(doc(db, "users", existing.userId), { isAgent: true }).catch(() => {});
         }
       }
@@ -2808,7 +2813,7 @@ export default function AdminDashboard() {
                           : 'text-slate-500 hover:text-slate-900 dark:hover:text-white'
                       }`}
                     >
-                      Direct Shop ({orders.filter(o => !o.agent_id && !o.agentId && !o.isAgentOrder && o.bundle !== "AGENT ACCESS UNLOCK" && !o.isFreeDataWin && o.serviceType !== "Free Data Win" && o.network !== "Free Data").length})
+                      Direct Shop ({orders.filter(o => !o.agent_id && !o.agentId && !o.isAgentOrder && o.bundle !== "AGENT ACCESS UNLOCK" && o.serviceType !== "agent_unlock" && !o.isFreeDataWin && o.serviceType !== "Free Data Win" && o.network !== "Free Data").length})
                     </button>
                     <button
                       type="button"
@@ -2819,7 +2824,7 @@ export default function AdminDashboard() {
                           : 'text-slate-500 hover:text-slate-900 dark:hover:text-white'
                       }`}
                     >
-                      Agent Stores ({orders.filter(o => o.agent_id || o.agentId || o.isAgentOrder || o.bundle === "AGENT ACCESS UNLOCK").length})
+                      Agent Stores ({orders.filter(o => o.agent_id || o.agentId || o.isAgentOrder || o.bundle === "AGENT ACCESS UNLOCK" || o.serviceType === "agent_unlock").length})
                     </button>
                     <button
                       type="button"
@@ -2900,8 +2905,8 @@ export default function AdminDashboard() {
                   {orders.filter((o) => {
                     if (orderSourceFilter === 'all') return true;
                     if (orderSourceFilter === 'airtime') return !!(o.serviceType === 'airtime' || o.category === 'Airtime' || (o.bundle && o.bundle.toLowerCase().includes('airtime')));
-                    if (orderSourceFilter === 'direct') return !o.agent_id && !o.agentId && !o.isAgentOrder && o.bundle !== "AGENT ACCESS UNLOCK" && !o.isFreeDataWin && o.serviceType !== "Free Data Win" && o.network !== "Free Data" && o.serviceType !== "airtime";
-                    if (orderSourceFilter === 'agent') return !!(o.agent_id || o.agentId || o.isAgentOrder || o.bundle === "AGENT ACCESS UNLOCK");
+                    if (orderSourceFilter === 'direct') return !o.agent_id && !o.agentId && !o.isAgentOrder && o.bundle !== "AGENT ACCESS UNLOCK" && o.serviceType !== "agent_unlock" && !o.isFreeDataWin && o.serviceType !== "Free Data Win" && o.network !== "Free Data" && o.serviceType !== "airtime";
+                    if (orderSourceFilter === 'agent') return !!(o.agent_id || o.agentId || o.isAgentOrder || o.bundle === "AGENT ACCESS UNLOCK" || o.serviceType === "agent_unlock");
                     if (orderSourceFilter === 'freedata') return !!(o.isFreeDataWin || o.serviceType === "Free Data Win" || o.network === "Free Data");
                     return true;
                   }).length === 0 ? (
@@ -2918,8 +2923,8 @@ export default function AdminDashboard() {
                       .filter((o) => {
                         if (orderSourceFilter === 'all') return true;
                         if (orderSourceFilter === 'airtime') return !!(o.serviceType === 'airtime' || o.category === 'Airtime' || (o.bundle && o.bundle.toLowerCase().includes('airtime')));
-                        if (orderSourceFilter === 'direct') return !o.agent_id && !o.agentId && !o.isAgentOrder && o.bundle !== "AGENT ACCESS UNLOCK" && !o.isFreeDataWin && o.serviceType !== "Free Data Win" && o.network !== "Free Data" && o.serviceType !== "airtime";
-                        if (orderSourceFilter === 'agent') return !!(o.agent_id || o.agentId || o.isAgentOrder || o.bundle === "AGENT ACCESS UNLOCK");
+                        if (orderSourceFilter === 'direct') return !o.agent_id && !o.agentId && !o.isAgentOrder && o.bundle !== "AGENT ACCESS UNLOCK" && o.serviceType !== "agent_unlock" && !o.isFreeDataWin && o.serviceType !== "Free Data Win" && o.network !== "Free Data" && o.serviceType !== "airtime";
+                        if (orderSourceFilter === 'agent') return !!(o.agent_id || o.agentId || o.isAgentOrder || o.bundle === "AGENT ACCESS UNLOCK" || o.serviceType === "agent_unlock");
                         if (orderSourceFilter === 'freedata') return !!(o.isFreeDataWin || o.serviceType === "Free Data Win" || o.network === "Free Data");
                         return true;
                       })
@@ -3082,6 +3087,45 @@ export default function AdminDashboard() {
                                   </div>
                                   {(() => {
                                     const productCat = getOrderProductCategory(order);
+                                    if (productCat === "agent_unlock") {
+                                      return (
+                                        <div className="mt-1.5 p-2 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[10px] space-y-0.5 max-w-xs">
+                                          <div className="font-black text-amber-700 dark:text-amber-400 uppercase text-[9px]">
+                                            Agent Registration
+                                          </div>
+                                          <div className="text-slate-700 dark:text-slate-200 font-semibold">
+                                            Product: <span className="font-black">Agent Access</span>
+                                          </div>
+                                          <div className="text-slate-700 dark:text-slate-200 font-semibold">
+                                            Order Type: <span className="font-black">{order.orderType || "Agent Registration"}</span>
+                                          </div>
+                                          <div className="flex items-center gap-1 text-slate-600 dark:text-slate-300 font-mono text-[9px]">
+                                            <span className="truncate max-w-[190px]" title={order.id || order.reference}>
+                                              Order ID: {order.id || order.reference}
+                                            </span>
+                                            {(order.id || order.reference) && (
+                                              <Button
+                                                size="sm"
+                                                variant="ghost"
+                                                className="h-4 w-4 p-0 hover:bg-amber-500/20 text-slate-700 dark:text-white rounded-sm cursor-pointer"
+                                                title="Copy Order ID"
+                                                onClick={() => {
+                                                  navigator.clipboard.writeText(String(order.id || order.reference));
+                                                  toast.success("Copied Order ID");
+                                                }}
+                                              >
+                                                <Copy className="w-2.5 h-2.5" />
+                                              </Button>
+                                            )}
+                                          </div>
+                                          {Number(order.paymentCharge || 0) > 0 && (
+                                            <div className="text-emerald-700 dark:text-emerald-400 font-semibold text-[9px]">
+                                              Base: GH₵{Number(order.basePrice ?? Math.max(0, Number(order.amount || 0) - Number(order.paymentCharge || 0))).toFixed(2)} + Charge: GH₵{Number(order.paymentCharge || 0).toFixed(2)}
+                                            </div>
+                                          )}
+                                        </div>
+                                      );
+                                    }
                                     if (productCat === "results_checker") {
                                       const rc = getResultsCheckerDisplay(order);
                                       return (

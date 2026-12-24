@@ -79,6 +79,8 @@ export interface MoolreInitializeInput {
   accountIdentifier?: string;
   // Airtime fields
   airtimeAmount?: number;
+  // Optional pre-created pending order ID (supported strictly for agent_unlock retry/reuse)
+  existingOrderId?: string;
   // Auth user resolved from verified Firebase ID token (optional for guest data checkout)
   authUser?: { uid: string; email: string; phoneNumber: string } | null;
 }
@@ -98,6 +100,7 @@ export interface MoolrePublicStatusResult {
   code?: string;
   paymentReviewRequired?: boolean;
   paymentReviewReason?: string;
+  unlockedAgent?: boolean;
   bookingCode?: {
     code: string;
     title: string;
@@ -246,9 +249,51 @@ async function buildAuthoritativeOrder(input: MoolreInitializeInput): Promise<{
   efootballOrderData: Record<string, any> | null;
   bookingOrderData: Record<string, any> | null;
   referenceLabel: string;
+  reusedExistingOrder?: boolean;
 }> {
   const db = getMoolreDb();
-  const orderId = db.generateId('orders');
+  const authUser = input.authUser || null;
+  let orderId = db.generateId('orders');
+  let reusedExistingOrder = false;
+  let preservedCreatedAt: any = null;
+  let preservedCreatedAtIso: string | null = null;
+
+  if (input.productType === 'agent_unlock' && input.existingOrderId) {
+    if (!authUser) {
+      throw new MoolreError('Please sign in to unlock Agent Access.', 401, 'AUTH_REQUIRED');
+    }
+    const cleanExistingId = String(input.existingOrderId).trim();
+    if (cleanExistingId) {
+      const existingSnap = await db.doc('orders', cleanExistingId).get();
+      if (existingSnap.exists) {
+        const existingData = existingSnap.data() || {};
+        if (existingData.userId && existingData.userId !== authUser.uid) {
+          throw new MoolreError('You are not authorized to reuse this order.', 403, 'FORBIDDEN');
+        }
+        const isAgentUnlockOrder =
+          existingData.serviceType === 'agent_unlock' ||
+          existingData.bundle === 'AGENT ACCESS UNLOCK';
+        if (!isAgentUnlockOrder) {
+          throw new MoolreError('Order cannot be reused for Agent Access unlock.', 400, 'INVALID_ORDER_TYPE');
+        }
+        const existingStatus = String(existingData.status || '').toLowerCase().trim();
+        const existingPayStatus = String(existingData.paymentStatus || '').toLowerCase().trim();
+        const nonReusableAgentUnlockStatuses = new Set(['paid', 'processing', 'accepted', 'delivered', 'completed']);
+        if (
+          existingPayStatus === 'success' ||
+          existingPayStatus === 'paid' ||
+          nonReusableAgentUnlockStatuses.has(existingStatus)
+        ) {
+          throw new MoolreError('This Agent Access order has already been paid.', 409, 'ORDER_ALREADY_PAID');
+        }
+        orderId = cleanExistingId;
+        reusedExistingOrder = true;
+        preservedCreatedAt = existingData.createdAt || null;
+        preservedCreatedAtIso = existingData.createdAtIso || null;
+      }
+    }
+  }
+
   const externalref = generateMoolreExternalRef(orderId);
   const orderAccessToken = generateOrderAccessToken();
   const nowTs = db.serverTimestamp();
@@ -265,7 +310,6 @@ async function buildAuthoritativeOrder(input: MoolreInitializeInput): Promise<{
     throw new MoolreError('Please select a supported Mobile Money network (MTN, Telecel, or AT).', 400, 'INVALID_CHANNEL');
   }
 
-  const authUser = input.authUser || null;
   const providedEmail = String(input.customerEmail || '').trim();
   const customerPhoneClean = normalizeGhanaPhone(input.recipientPhone) || payerPhone;
   const customerEmail =
@@ -1028,6 +1072,7 @@ async function buildAuthoritativeOrder(input: MoolreInitializeInput): Promise<{
 
     orderData = {
       id: orderId,
+      orderId,
       reference: orderId,
       paymentReference: externalref,
       moolreExternalRef: externalref,
@@ -1038,8 +1083,11 @@ async function buildAuthoritativeOrder(input: MoolreInitializeInput): Promise<{
       email: customerEmail,
       phone: customerPhoneClean,
       network: 'SYSTEM',
+      category: 'Agent Access',
       bundle: 'AGENT ACCESS UNLOCK',
+      bundleName: 'Agent Access',
       serviceType: 'agent_unlock',
+      orderType: 'Agent Registration',
       amount: finalUnlockAmount,
       basePrice: baseUnlockPrice,
       hiddenFee,
@@ -1060,9 +1108,10 @@ async function buildAuthoritativeOrder(input: MoolreInitializeInput): Promise<{
       agentName: customerName,
       agent_name: customerName,
       verifiedByBackend: false,
-      createdAt: nowTs,
+      createdAt: preservedCreatedAt || nowTs,
       updatedAt: nowTs,
-      createdAtIso: nowIso,
+      createdAtIso: preservedCreatedAtIso || nowIso,
+      updatedAtIso: nowIso,
     };
   } else {
     throw new MoolreError('Unsupported productType for Moolre checkout.', 400, 'INVALID_PRODUCT_TYPE');
@@ -1077,6 +1126,7 @@ async function buildAuthoritativeOrder(input: MoolreInitializeInput): Promise<{
     efootballOrderData,
     bookingOrderData,
     referenceLabel,
+    reusedExistingOrder,
   };
 }
 
@@ -1321,9 +1371,17 @@ export async function applyConfirmedMoolreOutcome(params: {
       }
 
       // Sync Agent Access Unlock (mirrors existing Paystack unlock semantics on confirmed paid)
-      if (existing.bundle === 'AGENT ACCESS UNLOCK' && existing.userId && !isDeclinedOrCancelled) {
+      let unlockedAgent = false;
+      const isAgentUnlock =
+        existing.bundle === 'AGENT ACCESS UNLOCK' || existing.serviceType === 'agent_unlock';
+      if (isAgentUnlock && existing.userId && !isDeclinedOrCancelled) {
         try {
-          await db.doc('users', String(existing.userId)).update({ isAgent: true });
+          const userRef = db.doc('users', String(existing.userId));
+          const userSnap = await userRef.get();
+          if (!userSnap.exists || userSnap.data()?.isAgent !== true) {
+            await userRef.update({ isAgent: true });
+          }
+          unlockedAgent = true;
         } catch (err: any) {
           console.warn(`[Moolre] Agent unlock notice for ${orderId}:`, err?.message || err);
         }
@@ -1360,6 +1418,7 @@ export async function applyConfirmedMoolreOutcome(params: {
           : 'Payment confirmed! Your order is now awaiting fulfillment.',
         paymentReviewRequired: Boolean(isDeclinedOrCancelled),
         paymentReviewReason: isDeclinedOrCancelled ? 'paid_after_declined' : undefined,
+        ...(unlockedAgent ? { unlockedAgent: true } : {}),
         bookingCode: reveal,
       };
     }
@@ -1468,10 +1527,10 @@ export async function initializeMoolrePayment(input: MoolreInitializeInput): Pro
   await assertMoolreGatewayAvailable();
   const db = getMoolreDb();
   const built = await buildAuthoritativeOrder(input);
-  const { orderId, externalref, orderAccessToken, orderData, agentOrderData, efootballOrderData, bookingOrderData, referenceLabel } = built;
+  const { orderId, externalref, orderAccessToken, orderData, agentOrderData, efootballOrderData, bookingOrderData, referenceLabel, reusedExistingOrder } = built;
 
   // 1. Persist pending order durably BEFORE calling Moolre
-  await db.doc('orders', orderId).set(orderData, { merge: false });
+  await db.doc('orders', orderId).set(orderData, { merge: Boolean(reusedExistingOrder) });
   if (agentOrderData) {
     await db.doc('agent_orders', orderId).set(agentOrderData, { merge: false });
   }

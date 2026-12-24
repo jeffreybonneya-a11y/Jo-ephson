@@ -84,8 +84,13 @@ export default function PriceDropNotifier() {
           }, index * 1000);
         });
 
-      } catch (err) {
-        console.error("Failed to check price drops:", err);
+      } catch (err: any) {
+        const msg = err?.message || String(err);
+        if (err?.code === 'resource-exhausted' || msg.toLowerCase().includes('quota')) {
+          console.warn("Price drop check quota notice (Firestore free daily read units exceeded).");
+        } else {
+          console.error("Failed to check price drops:", err);
+        }
       }
     };
 

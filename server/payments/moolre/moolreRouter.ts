@@ -130,6 +130,7 @@ export function createMoolreRouter(deps: MoolreRouterDeps): express.Router {
         platform: body.platform ? String(body.platform) : undefined,
         accountIdentifier: body.accountIdentifier ? String(body.accountIdentifier) : undefined,
         airtimeAmount: body.airtimeAmount != null ? Number(body.airtimeAmount) : undefined,
+        existingOrderId: body.existingOrderId ? String(body.existingOrderId).trim() : undefined,
         authUser,
       });
 

@@ -40,6 +40,7 @@ export interface MoolreInitPayload {
   platform?: string;
   accountIdentifier?: string;
   airtimeAmount?: number;
+  existingOrderId?: string;
 }
 
 export interface MoolrePaymentResponse {
@@ -58,6 +59,7 @@ export interface MoolrePaymentResponse {
   error?: string;
   paymentReviewRequired?: boolean;
   paymentReviewReason?: string;
+  unlockedAgent?: boolean;
   bookingCode?: {
     code: string;
     title: string;

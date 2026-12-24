@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -10,7 +10,7 @@ import { toast } from 'sonner';
 import { Crown, Key, Loader2, Store, Activity, Settings, DollarSign, Wallet, Copy, Save, User, UserCheck, AlertTriangle, Check, ArrowRight, FileText, Send, Search, MessageSquare, GraduationCap } from 'lucide-react';
 import MyOrders from './MyOrders';
 import { Bundle } from '../types';
-import { getApiUrl } from '../lib/api';
+import { getApiUrl, getRequiredAuthHeaders } from '../lib/api';
 import { openPaystackPopup } from '../lib/paystack';
 import { isOrderSuccessfullyPaid } from '../lib/orderDeduplication';
 import { getAgentStoreUrl } from '../lib/siteUrl';
@@ -53,13 +53,29 @@ export default function AgentStore({ profile, onSelectBundle }: AgentStoreProps)
     checkingMessage,
     errorMessage: paymentErrorMessage,
     bothUnavailable: arePaymentsUnavailable,
+    resolveGateway,
   } = usePaymentAvailability();
   const [isPaying, setIsPaying] = useState(false);
+  const [unlockStatusText, setUnlockStatusText] = useState('');
+  const [unlockError, setUnlockError] = useState<string | null>(null);
+  const [preparedUnlockOrderId, setPreparedUnlockOrderId] = useState<string | null>(null);
+  const [moolreUnlockAmount, setMoolreUnlockAmount] = useState<number | null>(null);
+  const isPayingRef = useRef(false);
+  const moolrePaidRef = useRef(false);
   const [unlockPaymentMethod, setUnlockPaymentMethod] = useState<PaymentGatewayChoice>('paystack');
   const [moolreUnlockOpen, setMoolreUnlockOpen] = useState(false);
   const [isRegistering, setIsRegistering] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [isWithdrawing, setIsWithdrawing] = useState(false);
+
+  // Keep selected gateway aligned with admin availability (e.g. if Paystack is disabled and Moolre is enabled)
+  useEffect(() => {
+    if (!isPaymentReady) return;
+    const resolved = resolveGateway(unlockPaymentMethod);
+    if (resolved && resolved !== unlockPaymentMethod) {
+      setUnlockPaymentMethod(resolved);
+    }
+  }, [isPaymentReady, resolveGateway, unlockPaymentMethod]);
 
   // Firestore local state
   const [agent, setAgent] = useState<any>(null);
@@ -241,162 +257,234 @@ export default function AgentStore({ profile, onSelectBundle }: AgentStoreProps)
     };
   }, []);
 
+  const reportAgentUnlockPaymentStatus = async (
+    orderId: string,
+    status: 'cancelled' | 'failed',
+    reason?: string
+  ) => {
+    try {
+      const headers = await getRequiredAuthHeaders();
+      await fetch(getApiUrl('/api/agent-access/payment-status'), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ orderId, status, reason }),
+      });
+    } catch (statusErr) {
+      console.warn('Could not report agent unlock payment status:', statusErr);
+    }
+  };
+
   const handlePayForAccess = async () => {
-    if (!auth.currentUser) return;
-    
+    if (isPayingRef.current) return;
+
+    if (!auth.currentUser) {
+      const msg = 'Please sign in to unlock Agent Access.';
+      setUnlockError(msg);
+      toast.error(msg);
+      return;
+    }
+
+    if (profile?.isAgent) {
+      toast.info('Your account already has Agent Access unlocked.');
+      return;
+    }
+
+    isPayingRef.current = true;
     setIsPaying(true);
+    setUnlockError(null);
+    setUnlockStatusText('Creating order...');
+
+    let createdOrderId: string | null = null;
+    let keepLoadingForRedirect = false;
 
     try {
-      const priceToPay = typeof agentStorePrice === 'number' && !isNaN(agentStorePrice) ? agentStorePrice : 50;
+      const priceHint = typeof agentStorePrice === 'number' && !isNaN(agentStorePrice) ? agentStorePrice : 50;
+      let selectedGateway: PaymentGatewayChoice = unlockPaymentMethod;
 
-      if (priceToPay <= 0) {
-        await updateDoc(doc(db, 'users', auth.currentUser.uid), { isAgent: true });
-        toast.success("Agent Access Unlocked! Welcome");
-        setIsPaying(false);
-        return;
-      }
-
-      const liveAvailability = await fetchLivePaymentAvailability();
-      if (!liveAvailability) {
-        toast.error(paymentErrorMessage);
-        setIsPaying(false);
-        return;
-      }
-      if (!isGatewayAvailable(unlockPaymentMethod, liveAvailability)) {
-        const fallback = resolveSelectedGateway(unlockPaymentMethod, liveAvailability);
-        if (fallback) {
-          setUnlockPaymentMethod(fallback);
+      if (priceHint > 0) {
+        const liveAvailability = await fetchLivePaymentAvailability();
+        if (!liveAvailability) {
+          setUnlockError(paymentErrorMessage);
+          toast.error(paymentErrorMessage);
+          return;
         }
-        toast.error(getGatewayUnavailableMessage(unlockPaymentMethod, liveAvailability));
-        setIsPaying(false);
+        if (!isGatewayAvailable(selectedGateway, liveAvailability)) {
+          const fallback = resolveSelectedGateway(selectedGateway, liveAvailability);
+          if (fallback) {
+            setUnlockPaymentMethod(fallback);
+          }
+          const unavailableMsg = getGatewayUnavailableMessage(selectedGateway, liveAvailability);
+          setUnlockError(unavailableMsg);
+          toast.error(unavailableMsg);
+          return;
+        }
+      }
+
+      // 1. Immediately create or reuse the authoritative pending Agent Access order on backend
+      const headers = await getRequiredAuthHeaders();
+      const prepareRes = await fetch(getApiUrl('/api/agent-access/prepare-order'), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          paymentMethod: selectedGateway,
+          email: profile?.email || auth.currentUser.email || undefined,
+          phone: profile?.phoneNumber || undefined,
+          customerName: profile?.fullName || auth.currentUser.displayName || undefined,
+        }),
+      });
+
+      const prepareData = await prepareRes.json().catch(() => ({}));
+      if (!prepareRes.ok || !prepareData?.success) {
+        const errMsg = prepareData?.error || 'Could not create your Agent Access order. Please try again.';
+        setUnlockError(errMsg);
+        toast.error(errMsg);
         return;
       }
 
-      if (unlockPaymentMethod === 'moolre') {
-        setIsPaying(false);
+      // 2. Server-side free unlock when fee is GH₵0.00
+      if (prepareData.freeUnlocked) {
+        toast.success(prepareData.message || 'Agent Access Unlocked! Welcome');
+        window.location.reload();
+        keepLoadingForRedirect = true;
+        return;
+      }
+
+      createdOrderId = String(prepareData.orderId || prepareData.reference || '').trim();
+      if (!createdOrderId) {
+        const errMsg = 'Order reference was not returned. Please try again.';
+        setUnlockError(errMsg);
+        toast.error(errMsg);
+        return;
+      }
+
+      setPreparedUnlockOrderId(createdOrderId);
+      const authoritativeGateway: PaymentGatewayChoice =
+        prepareData.paymentMethod === 'moolre' ? 'moolre' : 'paystack';
+      const authoritativeAmountPesewas = Number(prepareData.amountPesewas || Math.round(Number(prepareData.amount || 0) * 100));
+      const authoritativeAmount = Number(prepareData.amount || 0);
+      const paystackEmail = String(
+        prepareData.email || profile?.email || auth.currentUser.email || ''
+      ).trim();
+
+      if (authoritativeGateway === 'moolre') {
+        moolrePaidRef.current = false;
+        setMoolreUnlockAmount(authoritativeAmount > 0 ? authoritativeAmount : null);
+        toast.success(
+          prepareData.reused
+            ? 'Resuming your Agent Access order. Opening Moolre MoMo...'
+            : 'Order created! Opening Moolre MoMo checkout...'
+        );
         setMoolreUnlockOpen(true);
         return;
       }
 
-      // 1. Generate ID synchronously client-side
-      const finalOrderId = doc(collection(db, 'orders')).id;
+      toast.success(
+        prepareData.reused
+          ? 'Resuming your pending Agent Access order. Opening Paystack...'
+          : 'Order created and visible in tracking! Opening Paystack...'
+      );
+      setUnlockStatusText('Opening checkout...');
 
-      // 2. Save order details properly in Firestore for admin to accept instantly
-      await setDoc(doc(db, 'orders', finalOrderId), {
-        email: profile?.email || auth.currentUser?.email || '',
-        phone: profile?.phoneNumber || "0000000000",
-        network: "SYSTEM",
-        bundle: "AGENT ACCESS UNLOCK",
-        amount: priceToPay,
-        status: "pending",
-        createdAt: serverTimestamp(),
-        userId: auth.currentUser?.uid,
-        customerName: profile?.fullName || auth.currentUser?.displayName || 'Aspiring Agent',
-        reference: finalOrderId,
-        paymentStatus: "pending",
-        isAgentOrder: true,
-        agentId: auth.currentUser?.uid,
-        agent_id: auth.currentUser?.uid,
-        agentName: profile?.fullName || auth.currentUser?.displayName || 'Aspiring Agent',
-        agent_name: profile?.fullName || auth.currentUser?.displayName || 'Aspiring Agent',
-      });
+      // Dynamic Public Key retrieval
+      let publicKey = 'pk_live_1a324af248d2bb1e2f784e7c27981f58f7d66b2c';
+      try {
+        const pkRes = await fetch(getApiUrl('/api/paystack-public-key'));
+        if (pkRes.ok) {
+          const pkData = await pkRes.json();
+          if (pkData.publicKey) {
+            publicKey = pkData.publicKey;
+          }
+        }
+      } catch (pkErr) {
+        console.warn('Could not retrieve Paystack public key dynamically:', pkErr);
+      }
 
-      // Show immediate feedback to user that the order has reached the admin
-      toast.success("Request registered on Dashboard! Opening Paystack...");
+      const redirectTarget =
+        typeof window !== 'undefined' && window.location.origin
+          ? window.location.origin
+          : 'https://kingjdeals.site';
 
       try {
-          const paystackEmail = (profile?.email && profile.email.includes("@")) 
-            ? profile.email 
-            : ((auth.currentUser?.email && auth.currentUser.email.includes("@")) 
-                ? auth.currentUser.email 
-                : "customer@dataghananow.com");
+        toast.info('Launching secure checkout...');
+        await openPaystackPopup({
+          key: publicKey,
+          email: paystackEmail,
+          amount: authoritativeAmountPesewas,
+          currency: 'GHS',
+          ref: createdOrderId,
+          onSuccess: (ref) => {
+            toast.success('Payment completed! Verifying with server...');
+            // Always verify on backend via App.tsx — never grant isAgent solely from client callback
+            window.location.href = redirectTarget + '/?reference=' + encodeURIComponent(ref);
+          },
+          onClose: () => {
+            void reportAgentUnlockPaymentStatus(createdOrderId!, 'cancelled', 'Customer closed Paystack checkout');
+            const cancelMsg = 'Payment was cancelled. Your order is saved — click Unlock Access again to retry.';
+            setUnlockError(cancelMsg);
+            toast.warning(cancelMsg);
+            isPayingRef.current = false;
+            setIsPaying(false);
+            setUnlockStatusText('');
+          },
+        });
+        // Popup opened; wait for callback (onSuccess/onClose) to release/redirect
+        keepLoadingForRedirect = true;
+      } catch (popError) {
+        console.warn('Paystack Inline popup failed or blocked. Falling back to secure redirect mode:', popError);
+        setUnlockStatusText('Redirecting to Paystack...');
 
-          // Dynamic Public Key retrieval
-          let publicKey = "pk_live_1a324af248d2bb1e2f784e7c27981f58f7d66b2c";
-          try {
-            const pkRes = await fetch(getApiUrl("/api/paystack-public-key"));
-            if (pkRes.ok) {
-              const pkData = await pkRes.json();
-              if (pkData.publicKey) {
-                publicKey = pkData.publicKey;
-              }
-            }
-          } catch (pkErr) {
-            console.warn("Could not retrieve Paystack public key dynamically:", pkErr);
-          }
+        const initResponse = await fetch(getApiUrl('/api/paystack-initialize'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: paystackEmail,
+            amount: authoritativeAmountPesewas,
+            reference: createdOrderId,
+            callback_url: redirectTarget + '/?reference=' + encodeURIComponent(createdOrderId),
+            currency: 'GHS',
+            serviceType: 'agent_unlock',
+            userId: auth.currentUser.uid,
+            customerName: prepareData.customerName || profile?.fullName || auth.currentUser.displayName || 'Aspiring Agent',
+            customerPhone: prepareData.phone || profile?.phoneNumber || '',
+          }),
+        });
 
-          try {
-            toast.info("Launching secure checkout...");
-            const redirectTarget = (typeof window !== 'undefined' && window.location.origin)
-              ? window.location.origin
-              : 'https://dataghananow.onrender.com';
-
-            await openPaystackPopup({
-              key: publicKey,
-              email: paystackEmail,
-              amount: Math.round(priceToPay * 100),
-              currency: "GHS",
-              ref: finalOrderId,
-              onSuccess: (ref) => {
-                toast.success("Payment completed successfully! Verifying...");
-                // Redirect to callback URL to trigger uniform verification & success handling in App.tsx
-                window.location.href = redirectTarget + "/?reference=" + ref;
-              },
-              onClose: () => {
-                toast.warning("Payment window closed.");
-                setIsPaying(false);
-              }
-            });
-          } catch (popError) {
-            console.warn("Paystack Inline popup failed or blocked. Falling back to secure redirect mode:", popError);
-            const redirectTarget = (typeof window !== 'undefined' && window.location.origin)
-              ? window.location.origin
-              : 'https://dataghananow.onrender.com';
-
-            // Fallback to server-side redirect initialization
-            const initResponse = await fetch(getApiUrl("/api/paystack-initialize"), {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                email: paystackEmail,
-                amount: Math.round(priceToPay * 100),
-                reference: finalOrderId,
-                callback_url: redirectTarget + "/?reference=" + finalOrderId,
-                currency: "GHS",
-              }),
-            });
-
-            if (!initResponse.ok) {
-              throw new Error("Failed to initialize payment gateway on server");
-            }
-
-            const initData = await initResponse.json();
-            if (initData.success && initData.authorization_url) {
-              toast.success("Redirecting to secure payment page...");
-              if (window.self !== window.top) {
-                try {
-                  window.top.location.href = initData.authorization_url;
-                } catch (redirectError) {
-                  console.warn("Top-level redirection blocked. Falling back to iframe navigation:", redirectError);
-                  window.location.href = initData.authorization_url;
-                }
-              } else {
-                window.location.href = initData.authorization_url;
-              }
-            } else {
-              throw new Error(initData.error || "Failed to retrieve redirection URL");
-            }
-          }
-        } catch (paystackError) {
-          console.error("Paystack initialization error:", paystackError);
-          throw paystackError;
+        const initData = await initResponse.json().catch(() => ({}));
+        if (!initResponse.ok || !initData?.success || !initData?.authorization_url) {
+          const failMsg = initData?.error || 'Could not initialize Paystack checkout. Please try again.';
+          await reportAgentUnlockPaymentStatus(createdOrderId, 'failed', failMsg);
+          setUnlockError(failMsg);
+          toast.error(failMsg);
+          return;
         }
-      } catch (err) {
-        console.error("Agent pre-order error:", err);
-        // Quietly handle error without displaying any error toasts!
-      } finally {
-        setIsPaying(false);
+
+        toast.success('Redirecting to secure payment page...');
+        keepLoadingForRedirect = true;
+        if (window.self !== window.top) {
+          try {
+            window.top.location.href = initData.authorization_url;
+          } catch {
+            window.location.href = initData.authorization_url;
+          }
+        } else {
+          window.location.href = initData.authorization_url;
+        }
       }
+    } catch (err: any) {
+      console.error('Agent unlock order error:', err);
+      const errMsg = err?.message || 'Unable to start Agent Access checkout. Please try again.';
+      if (createdOrderId) {
+        await reportAgentUnlockPaymentStatus(createdOrderId, 'failed', errMsg);
+      }
+      setUnlockError(errMsg);
+      toast.error(errMsg);
+    } finally {
+      if (!keepLoadingForRedirect) {
+        isPayingRef.current = false;
+        setIsPaying(false);
+        setUnlockStatusText('');
+      }
+    }
   };
 
   const handleRegister = async (e: React.FormEvent) => {
@@ -704,6 +792,16 @@ Reference Code: ${refCode}
                </div>
              )}
 
+             {unlockError && (
+               <div
+                 role="alert"
+                 className="mb-4 rounded-xl border border-red-500/30 bg-red-50 dark:bg-red-950/30 px-4 py-3 text-xs font-bold text-red-700 dark:text-red-300 flex items-start gap-2 text-left"
+               >
+                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+                 <span>{unlockError}</span>
+               </div>
+             )}
+
              <Button 
                className={`w-full h-14 sm:h-16 text-lg sm:text-xl font-black rounded-xl sm:rounded-2xl text-white transition-all gap-3 shadow-[0_10px_30px_rgba(0,0,0,0.1)] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                  agentStorePrice > 0 && unlockPaymentMethod === 'moolre'
@@ -723,7 +821,10 @@ Reference Code: ${refCode}
                 ) : agentStorePrice > 0 && arePaymentsUnavailable ? (
                   <span className="text-xs sm:text-sm leading-tight">{PAYMENTS_UNAVAILABLE_MESSAGE}</span>
                 ) : isPaying ? (
-                  <Loader2 className="w-6 h-6 animate-spin" />
+                  <span className="inline-flex items-center gap-2 text-sm sm:text-base">
+                    <Loader2 className="w-5 h-5 animate-spin" />
+                    <span>{unlockStatusText || 'Processing...'}</span>
+                  </span>
                 ) : (
                   <>
                     <Crown className="w-5 h-5 sm:w-6 sm:h-6 text-primary" />
@@ -743,23 +844,35 @@ Reference Code: ${refCode}
           </div>
           <MoolrePaymentModal
             isOpen={moolreUnlockOpen}
-            onClose={() => setMoolreUnlockOpen(false)}
+            onClose={() => {
+              setMoolreUnlockOpen(false);
+              if (!moolrePaidRef.current && preparedUnlockOrderId) {
+                void reportAgentUnlockPaymentStatus(preparedUnlockOrderId, 'cancelled', 'Customer closed Moolre checkout');
+                const cancelMsg = 'Payment was cancelled. Your order is saved — click Unlock Access again to retry.';
+                setUnlockError(cancelMsg);
+                toast.warning(cancelMsg);
+              }
+            }}
             productLabel="Agent Access Unlock"
-            displayAmount={agentStorePrice > 0 ? roundMoney(agentStorePrice + MOOLRE_PAYMENT_CHARGE) : 0}
+            displayAmount={moolreUnlockAmount ?? (agentStorePrice > 0 ? roundMoney(agentStorePrice + MOOLRE_PAYMENT_CHARGE) : 0)}
             initialPhone={profile?.phoneNumber || ''}
             basePayload={{
               productType: 'agent_unlock',
+              existingOrderId: preparedUnlockOrderId || undefined,
               customerEmail: profile?.email || auth.currentUser?.email || undefined,
               customerName: profile?.fullName || auth.currentUser?.displayName || undefined,
             }}
             onPaid={() => {
+              moolrePaidRef.current = true;
               setMoolreUnlockOpen(false);
               toast.success('Agent Access Unlocked! Refreshing...');
               window.location.reload();
             }}
             onSwitchToPaystack={() => {
+              moolrePaidRef.current = true;
               setMoolreUnlockOpen(false);
               setUnlockPaymentMethod('paystack');
+              setUnlockError(null);
             }}
           />
       </div>

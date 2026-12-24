@@ -27,6 +27,7 @@ import { getPcGameCatalogItem } from "@/src/lib/pcGamesCatalog";
 import { getServiceIdForProduct, ServiceId } from "@/src/lib/serviceStatus";
 import { resolveBundleDisplayPricing } from "@/src/lib/bundlePricing";
 import { Skeleton } from "@/components/ui/skeleton";
+import { BASELINE_MTN_BUNDLES, BASELINE_TELECEL_BUNDLES, BASELINE_AIRTELTIGO_BUNDLES } from "@/src/lib/seoPriceTables";
 import StreamingTab from "./StreamingTab";
 import ResultCheckerSection from "./ResultCheckerSection";
 import BookingCodesSection from "./BookingCodesSection";
@@ -445,6 +446,18 @@ export default function BundleList({
 
     // 2. Fetch offers
     const fetchOffers = async () => {
+      const applyBaselineFallback = () => {
+        const baselineAll = [...BASELINE_MTN_BUNDLES, ...BASELINE_TELECEL_BUNDLES, ...BASELINE_AIRTELTIGO_BUNDLES].map((b) => ({
+          id: b.id,
+          network: b.network,
+          dataAmount: b.dataAmount,
+          price: b.price,
+          active: true,
+        })) as Bundle[];
+        setBundles(baselineAll);
+        setLoading(false);
+      };
+
       try {
         // Fetch from Firestore
         const unsubFirestore = onSnapshot(
@@ -470,6 +483,11 @@ export default function BundleList({
               return true;
             });
 
+            if (filtered.length === 0) {
+              applyBaselineFallback();
+              return;
+            }
+
             // Clean deduplication by network + normalized dataAmount
             const deduplicatedMap = new Map<string, Bundle>();
             filtered.forEach((b) => {
@@ -485,12 +503,16 @@ export default function BundleList({
             setBundles(Array.from(deduplicatedMap.values()));
             setLoading(false);
           },
+          (err) => {
+            console.warn("Bundle listener notice (using baseline fallback):", err?.message || err);
+            applyBaselineFallback();
+          }
         );
 
         return () => unsubFirestore();
       } catch (err) {
-        console.error("Failed to fetch bundles:", err);
-        setLoading(false);
+        console.warn("Failed to fetch bundles (using baseline fallback):", err);
+        applyBaselineFallback();
       }
     };
 
