@@ -69,7 +69,14 @@ export default function EFootballOrderModal({
   const [moolreModalOpen, setMoolreModalOpen] = useState(false);
   const [moolreBasePayload, setMoolreBasePayload] = useState<Omit<MoolreInitPayload, 'payerPhone' | 'moolreNetwork'> | null>(null);
   const { isOutOfStock } = useServiceStatus();
-  const { bothUnavailable: arePaymentsUnavailable } = usePaymentAvailability();
+  const {
+    isChecking: isCheckingPayments,
+    isReady: isPaymentReady,
+    isError: isPaymentError,
+    checkingMessage,
+    errorMessage: paymentErrorMessage,
+    bothUnavailable: arePaymentsUnavailable,
+  } = usePaymentAvailability();
   const isGameCoinsOutOfStock = isOutOfStock('game_coins');
 
   const currentUser = auth.currentUser;
@@ -152,6 +159,10 @@ export default function EFootballOrderModal({
     }
 
     const liveAvailability = await fetchLivePaymentAvailability();
+    if (!liveAvailability) {
+      toast.error(paymentErrorMessage);
+      return;
+    }
     if (!isGatewayAvailable(selectedPaymentMethod, liveAvailability)) {
       const fallback = resolveSelectedGateway(selectedPaymentMethod, liveAvailability);
       if (fallback) {
@@ -605,7 +616,7 @@ export default function EFootballOrderModal({
                     <Button
                       type="button"
                       onClick={handleConfirmAndPay}
-                      disabled={!trimmedId || !isConfirmedCorrect || isSubmitting || isGameCoinsOutOfStock || arePaymentsUnavailable}
+                      disabled={!trimmedId || !isConfirmedCorrect || isSubmitting || isGameCoinsOutOfStock || !isPaymentReady || arePaymentsUnavailable}
                       className={`flex-1 h-12 disabled:opacity-50 font-black rounded-xl text-xs uppercase tracking-wider shadow-xl transition-all cursor-pointer flex items-center justify-center gap-2 ${
                         selectedPaymentMethod === 'moolre'
                           ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
@@ -616,6 +627,13 @@ export default function EFootballOrderModal({
                         <>
                           OUT OF STOCK
                         </>
+                      ) : isCheckingPayments ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>{checkingMessage}</span>
+                        </>
+                      ) : isPaymentError ? (
+                        <span className="text-[11px] leading-tight">Payment Availability Unavailable</span>
                       ) : arePaymentsUnavailable ? (
                         <span className="text-[11px] leading-tight">{PAYMENTS_UNAVAILABLE_MESSAGE}</span>
                       ) : isSubmitting ? (

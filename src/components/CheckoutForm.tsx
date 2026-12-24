@@ -13,7 +13,7 @@ import PaymentMethodSelector from "@/src/components/PaymentMethodSelector";
 import MoolrePaymentModal from "@/src/components/MoolrePaymentModal";
 import type { PaymentGatewayChoice, MoolreInitPayload } from "@/src/lib/moolre";
 import { usePaymentAvailability, fetchLivePaymentAvailability } from "@/src/hooks/usePaymentAvailability";
-import { getGatewayUnavailableMessage, isGatewayAvailable, resolveSelectedGateway, PAYMENTS_UNAVAILABLE_MESSAGE } from "@/src/lib/paymentAvailability";
+import { getGatewayUnavailableMessage, isGatewayAvailable, resolveSelectedGateway, PAYMENTS_UNAVAILABLE_MESSAGE, PAYMENT_AVAILABILITY_ERROR_MESSAGE } from "@/src/lib/paymentAvailability";
 import {
   doc,
   onSnapshot,
@@ -54,6 +54,7 @@ import {
   Wallet,
   AlertTriangle,
   Zap,
+  RefreshCw,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -266,7 +267,15 @@ export default function CheckoutForm({
 
   const watchNetwork = watch("recipientNetwork");
   const { isOutOfStock, getServiceName } = useServiceStatus();
-  const { bothUnavailable: arePaymentsUnavailable } = usePaymentAvailability();
+  const {
+    isChecking: isCheckingPayments,
+    isReady: isPaymentReady,
+    isError: isPaymentError,
+    checkingMessage,
+    errorMessage: paymentErrorMessage,
+    retry: retryPaymentAvailability,
+    bothUnavailable: arePaymentsUnavailable,
+  } = usePaymentAvailability();
   const activeServiceId = bundle
     ? getServiceIdForProduct({
         ...bundle,
@@ -460,6 +469,10 @@ export default function CheckoutForm({
     setSavedFormData(data);
     if (selectedPaymentMethod === "paystack" || selectedPaymentMethod === "moolre") {
       const liveAvailability = await fetchLivePaymentAvailability();
+      if (!liveAvailability) {
+        toast.error(paymentErrorMessage || PAYMENT_AVAILABILITY_ERROR_MESSAGE);
+        return;
+      }
       if (!isGatewayAvailable(selectedPaymentMethod, liveAvailability)) {
         const fallback = resolveSelectedGateway(selectedPaymentMethod, liveAvailability);
         if (fallback) {
@@ -805,6 +818,19 @@ export default function CheckoutForm({
       toast.error(`${unavailableServiceName} is temporarily Out of Stock.`);
       return;
     }
+    const liveAvailability = await fetchLivePaymentAvailability();
+    if (!liveAvailability) {
+      toast.error(paymentErrorMessage || PAYMENT_AVAILABILITY_ERROR_MESSAGE);
+      return;
+    }
+    if (!isGatewayAvailable('paystack', liveAvailability)) {
+      const fallback = resolveSelectedGateway('paystack', liveAvailability);
+      if (fallback) {
+        setSelectedPaymentMethod(fallback);
+      }
+      toast.error(getGatewayUnavailableMessage('paystack', liveAvailability));
+      return;
+    }
     processPaystackPayment(savedFormData);
   };
 
@@ -1008,13 +1034,44 @@ export default function CheckoutForm({
               </div>
             </div>
 
+            {isCheckingPayments && (
+              <div role="status" className="p-3.5 rounded-2xl border-2 border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 flex items-center gap-2.5 text-xs font-bold text-slate-700 dark:text-slate-200">
+                <Loader2 className="w-4 h-4 animate-spin text-amber-500 shrink-0" />
+                <span>{checkingMessage}</span>
+              </div>
+            )}
+
+            {isPaymentError && (
+              <div role="alert" className="p-3.5 rounded-2xl border border-red-200 dark:border-red-500/40 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 flex items-center justify-between gap-3 text-xs font-semibold">
+                <div className="flex items-start gap-2 min-w-0">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-500" />
+                  <span>{paymentErrorMessage}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void retryPaymentAvailability()}
+                  className="px-3 py-1.5 rounded-lg text-[11px] font-black uppercase tracking-wider shrink-0 bg-white hover:bg-red-100 text-red-700 border border-red-300 dark:bg-red-900/50 dark:hover:bg-red-900 dark:text-red-100 dark:border-red-500/50 inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Retry
+                </button>
+              </div>
+            )}
+
             <Button
               onClick={handleProceedPayment}
-              disabled={isSubmitting || isServiceUnavailable || arePaymentsUnavailable}
+              disabled={isSubmitting || isServiceUnavailable || !isPaymentReady || arePaymentsUnavailable}
               className="w-full h-14 text-lg font-black gap-2 rounded-2xl shadow-xl bg-primary text-secondary hover:shadow-2xl transition-all disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {isServiceUnavailable ? (
                 <span>OUT OF STOCK</span>
+              ) : isCheckingPayments ? (
+                <div className="flex items-center gap-2.5">
+                  <Loader2 className="h-5 w-5 animate-spin" />
+                  <span className="text-xs sm:text-base">{checkingMessage}</span>
+                </div>
+              ) : isPaymentError ? (
+                <span className="text-xs sm:text-sm">Payment Availability Unavailable</span>
               ) : arePaymentsUnavailable ? (
                 <span className="text-xs sm:text-sm">{PAYMENTS_UNAVAILABLE_MESSAGE}</span>
               ) : isSubmitting ? (
@@ -1536,10 +1593,17 @@ export default function CheckoutForm({
               <Button
                 type="submit"
                 className="w-full h-12 sm:h-16 text-base sm:text-xl font-black gap-2 sm:gap-3 rounded-xl sm:rounded-[1.5rem] shadow-lg hover:shadow-2xl transition-all bg-primary text-secondary mb-2 disabled:opacity-50 disabled:cursor-not-allowed"
-                disabled={isSubmitting || isServiceUnavailable || arePaymentsUnavailable}
+                disabled={isSubmitting || isServiceUnavailable || !isPaymentReady || arePaymentsUnavailable}
               >
                 {isServiceUnavailable ? (
                   <span>OUT OF STOCK</span>
+                ) : isCheckingPayments ? (
+                  <div className="flex items-center gap-2.5">
+                    <Loader2 className="h-5 w-5 animate-spin" />
+                    <span className="text-xs sm:text-base">{checkingMessage}</span>
+                  </div>
+                ) : isPaymentError ? (
+                  <span className="text-xs sm:text-sm">Payment Availability Unavailable</span>
                 ) : arePaymentsUnavailable ? (
                   <span className="text-xs sm:text-sm">{PAYMENTS_UNAVAILABLE_MESSAGE}</span>
                 ) : isSubmitting ? (

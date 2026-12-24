@@ -1,5 +1,7 @@
 import type { PaymentGatewayChoice } from './moolre';
 
+export type PaymentAvailabilityStatus = 'loading' | 'ready' | 'error';
+
 export interface PaymentGatewayAvailability {
   paystack: boolean;
   moolre: boolean;
@@ -13,6 +15,12 @@ export const DEFAULT_PAYMENT_GATEWAY_AVAILABILITY: PaymentGatewayAvailability = 
   updatedAt: null,
   updatedBy: null,
 };
+
+export const CHECKING_PAYMENT_AVAILABILITY_MESSAGE =
+  'Checking payment availability';
+
+export const PAYMENT_AVAILABILITY_ERROR_MESSAGE =
+  'Unable to load payment availability. Please try again.';
 
 export const PAYMENTS_UNAVAILABLE_MESSAGE =
   'Payments are temporarily unavailable. Please try again later.';
@@ -47,6 +55,24 @@ export function parsePaymentGatewayAvailabilityDoc(
   return {
     paystack: data.paystack === false ? false : true,
     moolre: data.moolre === false ? false : true,
+    updatedAt: normalizePaymentTimestamp(data.updatedAt),
+    updatedBy: data.updatedBy ? String(data.updatedBy) : null,
+  };
+}
+
+export function parsePaymentMethodsApiResponse(
+  ok: boolean,
+  data?: Record<string, any> | null
+): PaymentGatewayAvailability | null {
+  if (!ok || !data || data.success !== true || data.fallback === true) {
+    return null;
+  }
+  if (typeof data.paystack !== 'boolean' || typeof data.moolre !== 'boolean') {
+    return null;
+  }
+  return {
+    paystack: data.paystack,
+    moolre: data.moolre,
     updatedAt: normalizePaymentTimestamp(data.updatedAt),
     updatedBy: data.updatedBy ? String(data.updatedBy) : null,
   };

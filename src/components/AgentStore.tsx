@@ -45,7 +45,14 @@ const parseDataAmountToMB = (amountStr: string): number => {
 
 export default function AgentStore({ profile, onSelectBundle }: AgentStoreProps) {
   const { isOutOfStock } = useServiceStatus();
-  const { bothUnavailable: arePaymentsUnavailable } = usePaymentAvailability();
+  const {
+    isChecking: isCheckingPayments,
+    isReady: isPaymentReady,
+    isError: isPaymentError,
+    checkingMessage,
+    errorMessage: paymentErrorMessage,
+    bothUnavailable: arePaymentsUnavailable,
+  } = usePaymentAvailability();
   const [isPaying, setIsPaying] = useState(false);
   const [unlockPaymentMethod, setUnlockPaymentMethod] = useState<PaymentGatewayChoice>('paystack');
   const [moolreUnlockOpen, setMoolreUnlockOpen] = useState(false);
@@ -249,6 +256,11 @@ export default function AgentStore({ profile, onSelectBundle }: AgentStoreProps)
       }
 
       const liveAvailability = await fetchLivePaymentAvailability();
+      if (!liveAvailability) {
+        toast.error(paymentErrorMessage);
+        setIsPaying(false);
+        return;
+      }
       if (!isGatewayAvailable(unlockPaymentMethod, liveAvailability)) {
         const fallback = resolveSelectedGateway(unlockPaymentMethod, liveAvailability);
         if (fallback) {
@@ -682,9 +694,16 @@ Reference Code: ${refCode}
                    : 'bg-slate-900 hover:bg-black'
                }`}
                onClick={handlePayForAccess}
-               disabled={isPaying || (agentStorePrice > 0 && arePaymentsUnavailable)}
+               disabled={isPaying || (agentStorePrice > 0 && (!isPaymentReady || arePaymentsUnavailable))}
              >
-                {agentStorePrice > 0 && arePaymentsUnavailable ? (
+                {agentStorePrice > 0 && isCheckingPayments ? (
+                  <span className="inline-flex items-center gap-2 text-xs sm:text-sm">
+                    <Loader2 className="w-5 h-5 animate-spin" />
+                    <span>{checkingMessage}</span>
+                  </span>
+                ) : agentStorePrice > 0 && isPaymentError ? (
+                  <span className="text-xs sm:text-sm leading-tight">Payment Availability Unavailable</span>
+                ) : agentStorePrice > 0 && arePaymentsUnavailable ? (
                   <span className="text-xs sm:text-sm leading-tight">{PAYMENTS_UNAVAILABLE_MESSAGE}</span>
                 ) : isPaying ? (
                   <Loader2 className="w-6 h-6 animate-spin" />

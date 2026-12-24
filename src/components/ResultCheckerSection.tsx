@@ -21,7 +21,8 @@ import {
   CreditCard,
   Minus,
   Plus,
-  ChevronRight
+  ChevronRight,
+  RefreshCw,
 } from 'lucide-react';
 import waecBannerBg from '../assets/images/waec_banner_bg_1782934507804.jpg';
 import { getApiUrl, getOptionalAuthHeaders, getRequiredAuthHeaders } from '../lib/api';
@@ -47,7 +48,16 @@ export default function ResultCheckerSection({ agentContext, isAgentUser }: Resu
   const [loadingPrice, setLoadingPrice] = useState<boolean>(true);
   const [legacyRcOutOfStock, setLegacyRcOutOfStock] = useState<boolean>(false);
   const { isOutOfStock: isServiceOutOfStock } = useServiceStatus();
-  const { availability: paymentAvailability, bothUnavailable: arePaymentsUnavailable } = usePaymentAvailability();
+  const {
+    availability: paymentAvailability,
+    isChecking: isCheckingPayments,
+    isReady: isPaymentReady,
+    isError: isPaymentError,
+    checkingMessage,
+    errorMessage: paymentErrorMessage,
+    retry: retryPaymentAvailability,
+    bothUnavailable: arePaymentsUnavailable,
+  } = usePaymentAvailability();
   const isOutOfStock = legacyRcOutOfStock || isServiceOutOfStock('checkers');
   const [chargeSettings, setChargeSettings] = useState<{
     agentStoreCharge: number;
@@ -221,6 +231,10 @@ export default function ResultCheckerSection({ agentContext, isAgentUser }: Resu
     }
 
     const liveAvailability = await fetchLivePaymentAvailability();
+    if (!liveAvailability) {
+      toast.error(paymentErrorMessage);
+      return;
+    }
     if (!isGatewayAvailable(selectedPaymentMethod, liveAvailability)) {
       const fallback = resolveSelectedGateway(selectedPaymentMethod, liveAvailability);
       if (fallback) {
@@ -242,7 +256,7 @@ export default function ResultCheckerSection({ agentContext, isAgentUser }: Resu
       return;
     }
 
-    processPaystackPayment();
+    processPaystackPayment(true);
   };
 
   const processMoMoDirectPayment = async () => {
@@ -251,6 +265,10 @@ export default function ResultCheckerSection({ agentContext, isAgentUser }: Resu
       return;
     }
     const liveAvailability = await fetchLivePaymentAvailability();
+    if (!liveAvailability) {
+      toast.error(paymentErrorMessage);
+      return;
+    }
     if (!liveAvailability.paystack) {
       if (liveAvailability.moolre) {
         setSelectedPaymentMethod('moolre');
@@ -296,10 +314,24 @@ export default function ResultCheckerSection({ agentContext, isAgentUser }: Resu
     }
   };
 
-  const processPaystackPayment = async () => {
+  const processPaystackPayment = async (skipAvailabilityCheck = false) => {
     if (isOutOfStock) {
       toast.error("Checkers is temporarily Out of Stock.");
       return;
+    }
+    if (!skipAvailabilityCheck) {
+      const liveAvailability = await fetchLivePaymentAvailability();
+      if (!liveAvailability) {
+        toast.error(paymentErrorMessage);
+        return;
+      }
+      if (!liveAvailability.paystack) {
+        if (liveAvailability.moolre) {
+          setSelectedPaymentMethod('moolre');
+        }
+        toast.error(getGatewayUnavailableMessage('paystack', liveAvailability));
+        return;
+      }
     }
     const activeUser = await ensureUser();
     if (!activeUser) {
@@ -809,7 +841,7 @@ export default function ResultCheckerSection({ agentContext, isAgentUser }: Resu
                   {/* One-Tap Action Button */}
                   <div className="pt-2">
                     <Button
-                      disabled={!mobileNumber.trim() || isSubmitting || isOutOfStock || arePaymentsUnavailable}
+                      disabled={!mobileNumber.trim() || isSubmitting || isOutOfStock || !isPaymentReady || arePaymentsUnavailable}
                       onClick={handleFormSubmit}
                       className={`w-full h-12 sm:h-13 rounded-2xl text-white font-black uppercase text-xs sm:text-sm tracking-wider shadow-lg flex items-center justify-center gap-2 transition-all active:scale-95 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                         selectedPaymentMethod === 'moolre'
@@ -819,6 +851,13 @@ export default function ResultCheckerSection({ agentContext, isAgentUser }: Resu
                     >
                       {isOutOfStock ? (
                         <span>Out of Stock</span>
+                      ) : isCheckingPayments ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>{checkingMessage}</span>
+                        </>
+                      ) : isPaymentError ? (
+                        <span className="text-[11px]">Payment Availability Unavailable</span>
                       ) : arePaymentsUnavailable ? (
                         <span className="text-[11px]">{PAYMENTS_UNAVAILABLE_MESSAGE}</span>
                       ) : isSubmitting ? (
@@ -862,65 +901,87 @@ export default function ResultCheckerSection({ agentContext, isAgentUser }: Resu
                         </p>
                       </div>
 
-                      <div className="space-y-3">
-                        {/* Option: Paystack Gateway */}
-                        <div
-                          onClick={() => {
-                            if (!paymentAvailability.paystack) return;
-                            processPaystackPayment();
-                          }}
-                          className={`p-4 sm:p-5 rounded-2xl border-2 transition-all flex items-center justify-between ${
-                            paymentAvailability.paystack
-                              ? 'cursor-pointer border-amber-500 bg-amber-500/10 dark:bg-amber-500/20 shadow-md hover:scale-[1.01]'
-                              : 'cursor-not-allowed opacity-60 border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-900'
-                          }`}
-                        >
-                          <div className="flex items-center gap-3.5">
-                            <div className="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-black shrink-0 shadow-sm">
-                              <CreditCard className="w-5 h-5" />
-                            </div>
-                            <div>
-                              <p className="font-black text-sm text-foreground dark:text-white uppercase tracking-tight">
-                                Paystack Online Gateway
-                              </p>
-                              <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                                {paymentAvailability.paystack
-                                  ? 'Pay instantly with Mobile Money, Card, or Bank'
-                                  : 'Unavailable'}
-                              </p>
-                            </div>
-                          </div>
-                          {paymentAvailability.paystack ? (
-                            <div className="w-5 h-5 rounded-full border-2 flex items-center justify-center border-amber-500 bg-amber-500 text-white">
-                              <Check className="w-3 h-3 stroke-[3]" />
-                            </div>
-                          ) : (
-                            <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
-                              Unavailable
-                            </span>
-                          )}
+                      {isCheckingPayments ? (
+                        <div role="status" className="p-4 rounded-2xl border-2 border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 flex items-center gap-2.5 text-xs font-bold text-slate-700 dark:text-slate-200">
+                          <Loader2 className="w-4 h-4 animate-spin text-amber-500 shrink-0" />
+                          <span>{checkingMessage}</span>
                         </div>
+                      ) : isPaymentError ? (
+                        <div role="alert" className="p-4 rounded-2xl border border-red-200 dark:border-red-500/40 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 flex items-center justify-between gap-3 text-xs font-semibold">
+                          <div className="flex items-start gap-2 min-w-0">
+                            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-500" />
+                            <span>{paymentErrorMessage}</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void retryPaymentAvailability()}
+                            className="px-3 py-1.5 rounded-lg text-[11px] font-black uppercase tracking-wider shrink-0 bg-white hover:bg-red-100 text-red-700 border border-red-300 dark:bg-red-900/50 dark:hover:bg-red-900 dark:text-red-100 dark:border-red-500/50 inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            Retry
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="space-y-3">
+                          {/* Option: Paystack Gateway */}
+                          <div
+                            onClick={() => {
+                              if (!isPaymentReady || !paymentAvailability.paystack) return;
+                              processPaystackPayment();
+                            }}
+                            className={`p-4 sm:p-5 rounded-2xl border-2 transition-all flex items-center justify-between ${
+                              isPaymentReady && paymentAvailability.paystack
+                                ? 'cursor-pointer border-amber-500 bg-amber-500/10 dark:bg-amber-500/20 shadow-md hover:scale-[1.01]'
+                                : 'cursor-not-allowed opacity-60 border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-900'
+                            }`}
+                          >
+                            <div className="flex items-center gap-3.5">
+                              <div className="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-black shrink-0 shadow-sm">
+                                <CreditCard className="w-5 h-5" />
+                              </div>
+                              <div>
+                                <p className="font-black text-sm text-foreground dark:text-white uppercase tracking-tight">
+                                  Paystack Online Gateway
+                                </p>
+                                <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                                  {paymentAvailability.paystack
+                                    ? 'Pay instantly with Mobile Money, Card, or Bank'
+                                    : 'Unavailable'}
+                                </p>
+                              </div>
+                            </div>
+                            {paymentAvailability.paystack ? (
+                              <div className="w-5 h-5 rounded-full border-2 flex items-center justify-center border-amber-500 bg-amber-500 text-white">
+                                <Check className="w-3 h-3 stroke-[3]" />
+                              </div>
+                            ) : (
+                              <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                                Unavailable
+                              </span>
+                            )}
+                          </div>
 
-                        {/* Option: MoMo Direct */}
-                        <div
-                          onClick={() => processMoMoDirectPayment()}
-                          className={`p-4 sm:p-5 rounded-2xl border-2 cursor-pointer transition-all flex items-center justify-between border-slate-200 dark:border-slate-800 hover:border-amber-500/50 bg-slate-50 dark:bg-slate-900 shadow-sm hover:scale-[1.01]`}
-                        >
-                          <div className="flex items-center gap-3.5">
-                            <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center font-black shrink-0 shadow-sm">
-                              <Smartphone className="w-5 h-5" />
-                            </div>
-                            <div>
-                              <p className="font-black text-sm text-foreground dark:text-white uppercase tracking-tight">
-                                Manual MoMo Transfer
-                              </p>
-                              <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                                Direct mobile money transfer to admin
-                              </p>
+                          {/* Option: MoMo Direct */}
+                          <div
+                            onClick={() => processMoMoDirectPayment()}
+                            className={`p-4 sm:p-5 rounded-2xl border-2 cursor-pointer transition-all flex items-center justify-between border-slate-200 dark:border-slate-800 hover:border-amber-500/50 bg-slate-50 dark:bg-slate-900 shadow-sm hover:scale-[1.01]`}
+                          >
+                            <div className="flex items-center gap-3.5">
+                              <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center font-black shrink-0 shadow-sm">
+                                <Smartphone className="w-5 h-5" />
+                              </div>
+                              <div>
+                                <p className="font-black text-sm text-foreground dark:text-white uppercase tracking-tight">
+                                  Manual MoMo Transfer
+                                </p>
+                                <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                                  Direct mobile money transfer to admin
+                                </p>
+                              </div>
                             </div>
                           </div>
                         </div>
-                      </div>
+                      )}
 
                       {isOutOfStock && (
                         <div className="p-3.5 rounded-2xl bg-red-500/10 border border-red-500/40 flex items-start gap-2.5 text-red-700 dark:text-red-300 text-xs">
@@ -933,12 +994,19 @@ export default function ResultCheckerSection({ agentContext, isAgentUser }: Resu
                       )}
 
                       <Button
-                        disabled={isSubmitting || isOutOfStock || !paymentAvailability.paystack}
+                        disabled={isSubmitting || isOutOfStock || !isPaymentReady || !paymentAvailability.paystack}
                         onClick={() => processPaystackPayment()}
                         className="w-full h-14 bg-amber-400 hover:bg-amber-500 text-slate-950 font-black rounded-2xl flex items-center justify-center gap-2 shadow-lg uppercase tracking-wider text-base disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         {isOutOfStock ? (
                           <span>OUT OF STOCK</span>
+                        ) : isCheckingPayments ? (
+                          <>
+                            <Loader2 className="w-5 h-5 animate-spin" />
+                            <span className="text-xs sm:text-sm">{checkingMessage}</span>
+                          </>
+                        ) : isPaymentError ? (
+                          <span className="text-xs">Payment Availability Unavailable</span>
                         ) : !paymentAvailability.paystack ? (
                           <span className="text-xs">{arePaymentsUnavailable ? PAYMENTS_UNAVAILABLE_MESSAGE : 'PAYSTACK UNAVAILABLE'}</span>
                         ) : isSubmitting ? (

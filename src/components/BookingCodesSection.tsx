@@ -39,6 +39,7 @@ import {
   Zap,
   Gift,
   AlertTriangle,
+  Loader2,
 } from "lucide-react";
 import { toast } from "sonner";
 import { motion, AnimatePresence } from "motion/react";
@@ -73,7 +74,14 @@ export default function BookingCodesSection({
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<"available" | "my_codes">("available");
   const { isOutOfStock } = useServiceStatus();
-  const { bothUnavailable: arePaymentsUnavailable } = usePaymentAvailability();
+  const {
+    isChecking: isCheckingPayments,
+    isReady: isPaymentReady,
+    isError: isPaymentError,
+    checkingMessage,
+    errorMessage: paymentErrorMessage,
+    bothUnavailable: arePaymentsUnavailable,
+  } = usePaymentAvailability();
   const isBookingOutOfStock = isOutOfStock("booking_codes");
 
   // Filters
@@ -438,6 +446,10 @@ export default function BookingCodesSection({
 
     if (Number(checkoutCode.price) > 0) {
       const liveAvailability = await fetchLivePaymentAvailability();
+      if (!liveAvailability) {
+        toast.error(paymentErrorMessage);
+        return;
+      }
       if (!isGatewayAvailable(selectedPaymentMethod, liveAvailability)) {
         const fallback = resolveSelectedGateway(selectedPaymentMethod, liveAvailability);
         if (fallback) {
@@ -1374,9 +1386,9 @@ export default function BookingCodesSection({
                   )}
                   <Button
                     onClick={handleProceedToPayment}
-                    disabled={isProcessingPayment || isBookingOutOfStock || (Number(checkoutCode.price) > 0 && arePaymentsUnavailable)}
+                    disabled={isProcessingPayment || isBookingOutOfStock || (Number(checkoutCode.price) > 0 && (!isPaymentReady || arePaymentsUnavailable))}
                     className={`h-12 w-full rounded-xl font-black text-xs sm:text-sm uppercase tracking-wider shadow-lg ${
-                      isBookingOutOfStock || (Number(checkoutCode.price) > 0 && arePaymentsUnavailable)
+                      isBookingOutOfStock || (Number(checkoutCode.price) > 0 && (!isPaymentReady || arePaymentsUnavailable))
                         ? "bg-slate-800 text-red-400 border border-red-500/40 cursor-not-allowed"
                         : Number(checkoutCode.price) === 0
                         ? "bg-gradient-to-r from-emerald-400 via-green-400 to-teal-400 text-slate-950 border border-emerald-300/40 shadow-[0_2px_20px_rgba(16,185,129,0.3)] hover:brightness-110 cursor-pointer"
@@ -1387,6 +1399,15 @@ export default function BookingCodesSection({
                   >
                     {isBookingOutOfStock
                       ? "Out of Stock"
+                      : Number(checkoutCode.price) > 0 && isCheckingPayments
+                      ? (
+                        <span className="inline-flex items-center gap-2 text-slate-200">
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>{checkingMessage}</span>
+                        </span>
+                      )
+                      : Number(checkoutCode.price) > 0 && isPaymentError
+                      ? "Payment Availability Unavailable"
                       : Number(checkoutCode.price) > 0 && arePaymentsUnavailable
                       ? PAYMENTS_UNAVAILABLE_MESSAGE
                       : isProcessingPayment

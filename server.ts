@@ -3066,11 +3066,9 @@ app.get('/api/settings/payment-methods', async (_req, res) => {
         });
     } catch (err: any) {
         console.warn('[Payment Methods Settings Get Notice]:', err?.message || err);
-        return res.json({
-            success: true,
-            paystack: true,
-            moolre: true,
-            fallback: true,
+        return res.status(503).json({
+            success: false,
+            error: 'Unable to load payment availability settings.',
         });
     }
 });

@@ -4,29 +4,41 @@ import { auth, db } from '@/src/lib/firebase';
 import { getApiUrl } from '@/src/lib/api';
 import type { PaymentGatewayChoice } from '@/src/lib/moolre';
 import {
+  CHECKING_PAYMENT_AVAILABILITY_MESSAGE,
   DEFAULT_PAYMENT_GATEWAY_AVAILABILITY,
+  PAYMENT_AVAILABILITY_ERROR_MESSAGE,
   PAYMENTS_UNAVAILABLE_MESSAGE,
+  type PaymentAvailabilityStatus,
   type PaymentGatewayAvailability,
   getOrderedPaymentGateways,
   getGatewayUnavailableMessage,
   isGatewayAvailable,
   normalizePaymentTimestamp,
   parsePaymentGatewayAvailabilityDoc,
+  parsePaymentMethodsApiResponse,
   resolveSelectedGateway,
 } from '@/src/lib/paymentAvailability';
 
 interface PaymentAvailabilityStoreState {
-  availability: PaymentGatewayAvailability;
+  availability: PaymentGatewayAvailability | null;
+  status: PaymentAvailabilityStatus;
   loading: boolean;
+  error: string | null;
 }
 
+const FETCH_TIMEOUT_MS = 10000;
+
 let storeState: PaymentAvailabilityStoreState = {
-  availability: { ...DEFAULT_PAYMENT_GATEWAY_AVAILABILITY },
+  availability: null,
+  status: 'loading',
   loading: true,
+  error: null,
 };
 
 let initialized = false;
 let hasRealtimeSnapshot = false;
+let snapshotUnsubscribe: (() => void) | null = null;
+let inFlightApiFetch: Promise<PaymentGatewayAvailability | null> | null = null;
 const listeners = new Set<(state: PaymentAvailabilityStoreState) => void>();
 
 function notifyListeners() {
@@ -35,95 +47,163 @@ function notifyListeners() {
   }
 }
 
-function initSharedPaymentAvailabilityListener() {
-  if (initialized || typeof window === 'undefined') return;
-  initialized = true;
+async function fetchPaymentMethodsFromApi(): Promise<PaymentGatewayAvailability | null> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeoutId = controller
+    ? setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS)
+    : null;
 
-  // 1. Non-blocking no-store bootstrap fetch
-  fetch(getApiUrl('/api/settings/payment-methods'), { cache: 'no-store' })
-    .then((res) => res.json().then((data) => ({ ok: res.ok, data })))
-    .then(({ ok, data }) => {
-      if (hasRealtimeSnapshot) return;
-      if (ok && data?.success) {
-        storeState = {
-          availability: {
-            paystack: data.paystack === false ? false : true,
-            moolre: data.moolre === false ? false : true,
-            updatedAt: normalizePaymentTimestamp(data.updatedAt),
-            updatedBy: data.updatedBy ? String(data.updatedBy) : null,
-          },
-          loading: false,
-        };
-      } else {
-        storeState = { ...storeState, loading: false };
-      }
-      notifyListeners();
-    })
-    .catch(() => {
-      if (!hasRealtimeSnapshot) {
-        storeState = { ...storeState, loading: false };
-        notifyListeners();
-      }
-    });
-
-  // 2. Real-time Firestore listener on `settings/payment_methods`
   try {
-    onSnapshot(
+    const res = await fetch(getApiUrl('/api/settings/payment-methods'), {
+      cache: 'no-store',
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    const data = await res.json().catch(() => null);
+    return parsePaymentMethodsApiResponse(res.ok, data);
+  } catch {
+    return null;
+  } finally {
+    if (timeoutId) {
+      clearTimeout(timeoutId);
+    }
+  }
+}
+
+function attachRealtimeListener() {
+  if (typeof window === 'undefined' || snapshotUnsubscribe) return;
+  try {
+    snapshotUnsubscribe = onSnapshot(
       doc(db, 'settings', 'payment_methods'),
       (snapshot) => {
         hasRealtimeSnapshot = true;
-        if (!snapshot.exists()) {
-          storeState = {
-            availability: { ...DEFAULT_PAYMENT_GATEWAY_AVAILABILITY },
-            loading: false,
-          };
-          notifyListeners();
-          return;
-        }
+        const parsed = snapshot.exists()
+          ? parsePaymentGatewayAvailabilityDoc(snapshot.data() || {})
+          : { ...DEFAULT_PAYMENT_GATEWAY_AVAILABILITY };
         storeState = {
-          availability: parsePaymentGatewayAvailabilityDoc(snapshot.data() || {}),
+          availability: parsed,
+          status: 'ready',
           loading: false,
+          error: null,
         };
         notifyListeners();
       },
       (err) => {
         console.warn('[Payment Methods] Real-time listener notice:', err?.message || err);
-        storeState = { ...storeState, loading: false };
-        notifyListeners();
+        hasRealtimeSnapshot = false;
+        if (snapshotUnsubscribe) {
+          snapshotUnsubscribe();
+          snapshotUnsubscribe = null;
+        }
+        if (storeState.status !== 'ready' && !inFlightApiFetch) {
+          storeState = {
+            availability: null,
+            status: 'error',
+            loading: false,
+            error: PAYMENT_AVAILABILITY_ERROR_MESSAGE,
+          };
+          notifyListeners();
+        }
       }
     );
   } catch {
-    storeState = { ...storeState, loading: false };
-    notifyListeners();
+    snapshotUnsubscribe = null;
   }
+}
+
+function runApiBootstrapOrRetry(): Promise<PaymentGatewayAvailability | null> {
+  if (inFlightApiFetch) {
+    return inFlightApiFetch;
+  }
+
+  inFlightApiFetch = (async () => {
+    const fresh = await fetchPaymentMethodsFromApi();
+    if (hasRealtimeSnapshot && storeState.status === 'ready' && storeState.availability) {
+      return storeState.availability;
+    }
+    if (fresh) {
+      storeState = {
+        availability: fresh,
+        status: 'ready',
+        loading: false,
+        error: null,
+      };
+      notifyListeners();
+      return fresh;
+    }
+    if (!hasRealtimeSnapshot) {
+      storeState = {
+        availability: null,
+        status: 'error',
+        loading: false,
+        error: PAYMENT_AVAILABILITY_ERROR_MESSAGE,
+      };
+      notifyListeners();
+    }
+    return null;
+  })().finally(() => {
+    inFlightApiFetch = null;
+  });
+
+  return inFlightApiFetch;
+}
+
+function initSharedPaymentAvailabilityListener() {
+  if (initialized || typeof window === 'undefined') return;
+  initialized = true;
+
+  attachRealtimeListener();
+  void runApiBootstrapOrRetry();
+}
+
+/**
+ * Retries loading payment availability settings after a load failure,
+ * keeping existing form state (phone number, selected product) intact.
+ */
+export async function retryPaymentAvailability(): Promise<PaymentGatewayAvailability | null> {
+  if (typeof window === 'undefined') return null;
+
+  storeState = {
+    availability: storeState.status === 'ready' ? storeState.availability : null,
+    status: 'loading',
+    loading: true,
+    error: null,
+  };
+  notifyListeners();
+
+  attachRealtimeListener();
+  return runApiBootstrapOrRetry();
 }
 
 /**
  * Fetches live payment method availability from the backend right before opening
- * a client-initiated popup (e.g. Paystack Inline). Falls back to current known
- * client state only if the request itself fails to connect.
+ * a client-initiated popup (e.g. Paystack Inline). Never assumes both gateways
+ * are available if settings failed to load.
  */
-export async function fetchLivePaymentAvailability(): Promise<PaymentGatewayAvailability> {
-  try {
-    const res = await fetch(getApiUrl('/api/settings/payment-methods'), {
-      cache: 'no-store',
-    });
-    const data = await res.json().catch(() => ({}));
-    if (res.ok && data?.success) {
-      const fresh: PaymentGatewayAvailability = {
-        paystack: data.paystack === false ? false : true,
-        moolre: data.moolre === false ? false : true,
-        updatedAt: normalizePaymentTimestamp(data.updatedAt),
-        updatedBy: data.updatedBy ? String(data.updatedBy) : null,
-      };
-      storeState = { availability: fresh, loading: false };
-      notifyListeners();
-      return fresh;
-    }
-  } catch {
-    // Fall back to latest snapshot already held in memory
+export async function fetchLivePaymentAvailability(): Promise<PaymentGatewayAvailability | null> {
+  const fresh = await fetchPaymentMethodsFromApi();
+  if (fresh) {
+    storeState = {
+      availability: fresh,
+      status: 'ready',
+      loading: false,
+      error: null,
+    };
+    notifyListeners();
+    return fresh;
   }
-  return storeState.availability;
+
+  if (hasRealtimeSnapshot && storeState.status === 'ready' && storeState.availability) {
+    return storeState.availability;
+  }
+
+  storeState = {
+    availability: null,
+    status: 'error',
+    loading: false,
+    error: PAYMENT_AVAILABILITY_ERROR_MESSAGE,
+  };
+  notifyListeners();
+  return null;
 }
 
 export async function updatePaymentAvailabilitySetting(
@@ -157,7 +237,12 @@ export async function updatePaymentAvailabilitySetting(
   };
 
   hasRealtimeSnapshot = true;
-  storeState = { availability: confirmed, loading: false };
+  storeState = {
+    availability: confirmed,
+    status: 'ready',
+    loading: false,
+    error: null,
+  };
   notifyListeners();
   return confirmed;
 }
@@ -180,35 +265,51 @@ export function usePaymentAvailability() {
     };
   }, []);
 
-  const { availability } = state;
-  const isPaystackAvailable = availability.paystack !== false;
-  const isMoolreAvailable = availability.moolre !== false;
-  const bothUnavailable = !isPaystackAvailable && !isMoolreAvailable;
-  const anyAvailable = !bothUnavailable;
+  const isReady = state.status === 'ready' && state.availability !== null;
+  const isError = state.status === 'error';
+  const isChecking = state.status === 'loading';
+  const effectiveAvailability = state.availability ?? DEFAULT_PAYMENT_GATEWAY_AVAILABILITY;
+
+  const isPaystackAvailable = isReady && state.availability!.paystack !== false;
+  const isMoolreAvailable = isReady && state.availability!.moolre !== false;
+  const bothUnavailable = isReady && !isPaystackAvailable && !isMoolreAvailable;
+  const anyAvailable = isReady && (isPaystackAvailable || isMoolreAvailable);
 
   const orderedGateways = useMemo(
-    () => getOrderedPaymentGateways(availability),
-    [availability.paystack, availability.moolre]
+    () => getOrderedPaymentGateways(effectiveAvailability),
+    [effectiveAvailability.paystack, effectiveAvailability.moolre]
   );
 
   const checkAvailable = useCallback(
-    (gateway: PaymentGatewayChoice) => isGatewayAvailable(gateway, availability),
-    [availability.paystack, availability.moolre]
+    (gateway: PaymentGatewayChoice) =>
+      isReady && state.availability !== null && isGatewayAvailable(gateway, state.availability),
+    [isReady, state.availability]
   );
 
   const resolveGateway = useCallback(
-    (current: PaymentGatewayChoice) => resolveSelectedGateway(current, availability),
-    [availability.paystack, availability.moolre]
+    (current: PaymentGatewayChoice) =>
+      isReady && state.availability !== null ? resolveSelectedGateway(current, state.availability) : null,
+    [isReady, state.availability]
   );
 
   const getUnavailableMessage = useCallback(
-    (gateway: PaymentGatewayChoice) => getGatewayUnavailableMessage(gateway, availability),
-    [availability.paystack, availability.moolre]
+    (gateway: PaymentGatewayChoice) => getGatewayUnavailableMessage(gateway, effectiveAvailability),
+    [effectiveAvailability.paystack, effectiveAvailability.moolre]
   );
 
+  const retry = useCallback(() => retryPaymentAvailability(), []);
+
   return {
-    availability,
+    availability: effectiveAvailability,
+    resolvedAvailability: state.availability,
+    status: state.status,
     loading: state.loading,
+    isChecking,
+    isReady,
+    isError,
+    error: state.error,
+    checkingMessage: CHECKING_PAYMENT_AVAILABILITY_MESSAGE,
+    errorMessage: state.error || PAYMENT_AVAILABILITY_ERROR_MESSAGE,
     isPaystackAvailable,
     isMoolreAvailable,
     anyAvailable,
@@ -218,5 +319,6 @@ export function usePaymentAvailability() {
     isGatewayAvailable: checkAvailable,
     resolveGateway,
     getUnavailableMessage,
+    retry,
   };
 }

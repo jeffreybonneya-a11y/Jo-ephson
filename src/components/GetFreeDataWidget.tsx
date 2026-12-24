@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { motion } from 'motion/react';
-import { Sparkles, Gift, X, Loader2, Trophy, Frown, CheckCircle2, ChevronRight, Crown, Clock } from 'lucide-react';
+import { Sparkles, Gift, X, Loader2, Trophy, Frown, CheckCircle2, ChevronRight, Crown, Clock, AlertTriangle, RefreshCw } from 'lucide-react';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import { db, auth } from '../lib/firebase';
@@ -101,7 +101,15 @@ export const GetFreeDataWidget: React.FC = () => {
     return () => window.removeEventListener('OPEN_FREE_DATA_MODAL', handleTrigger);
   }, [currentUser, servicePrice]);
   
-  const { isPaystackAvailable } = usePaymentAvailability();
+  const {
+    isChecking: isCheckingPayments,
+    isReady: isPaymentReady,
+    isError: isPaymentError,
+    isPaystackAvailable,
+    checkingMessage,
+    errorMessage: paymentErrorMessage,
+    retry: retryPaymentAvailability,
+  } = usePaymentAvailability();
   const [stage, setStage] = useState<'pay' | 'spin' | 'win_form' | 'win_success' | 'loss' | 'daily_limit'>('pay');
   
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
@@ -211,6 +219,10 @@ export const GetFreeDataWidget: React.FC = () => {
     }
 
     const liveAvailability = await fetchLivePaymentAvailability();
+    if (!liveAvailability) {
+      toast.error(paymentErrorMessage);
+      return;
+    }
     if (!liveAvailability.paystack) {
       toast.error("Paystack is temporarily unavailable. Please try again later.");
       return;
@@ -538,15 +550,42 @@ export const GetFreeDataWidget: React.FC = () => {
                       </div>
                     </div>
 
+                    {servicePrice > 0 && isPaymentError && (
+                      <div
+                        role="alert"
+                        className="w-full p-3 rounded-2xl bg-red-950/50 border border-red-500/40 text-red-200 flex items-center justify-between gap-2.5 text-left text-[11px] font-semibold"
+                      >
+                        <div className="flex items-start gap-2 min-w-0">
+                          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-400" />
+                          <span>{paymentErrorMessage}</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void retryPaymentAvailability()}
+                          className="px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-wider shrink-0 bg-red-500/20 hover:bg-red-500/30 text-white border border-red-400/50 inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          Retry
+                        </button>
+                      </div>
+                    )}
+
                     {/* Direct Pay Action Button */}
                     <div className="w-full pt-1 shrink-0">
                       <button
                         type="button"
-                        disabled={isSubmitting || (servicePrice > 0 && !isPaystackAvailable)}
+                        disabled={isSubmitting || (servicePrice > 0 && (!isPaymentReady || !isPaystackAvailable))}
                         onClick={handleInitiatePayment}
                         className="w-full h-11 sm:h-12 bg-gradient-to-r from-amber-400 via-yellow-400 to-amber-500 hover:brightness-110 text-slate-950 font-black rounded-xl flex items-center justify-center gap-2 shadow-[0_4px_15px_rgba(245,158,11,0.3)] uppercase tracking-wider text-xs sm:text-sm transition-all active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                       >
-                        {servicePrice > 0 && !isPaystackAvailable ? (
+                        {servicePrice > 0 && isCheckingPayments ? (
+                          <>
+                            <Loader2 className="w-4 h-4 animate-spin text-slate-950" />
+                            <span className="text-[11px] px-2">{checkingMessage}</span>
+                          </>
+                        ) : servicePrice > 0 && isPaymentError ? (
+                          <span className="text-[11px] px-2">Payment Availability Unavailable</span>
+                        ) : servicePrice > 0 && !isPaystackAvailable ? (
                           <span className="text-[11px] px-2">{PAYMENTS_UNAVAILABLE_MESSAGE}</span>
                         ) : isSubmitting ? (
                           <>

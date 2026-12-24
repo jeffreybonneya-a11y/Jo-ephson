@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { motion } from 'motion/react';
-import { Gift, Sparkles, X, Trophy, RefreshCw, CheckCircle2, Loader2, Crown, Zap, Clock } from 'lucide-react';
+import { Gift, Sparkles, X, Trophy, RefreshCw, CheckCircle2, Loader2, Crown, Zap, Clock, AlertTriangle } from 'lucide-react';
 import { toast } from 'sonner';
 import { auth } from '../lib/firebase';
 import { openPaystackPopup } from '../lib/paystack';
@@ -116,7 +116,15 @@ export default function FreeDataFloatingWidget(_props: FreeDataFloatingWidgetPro
     }
   };
 
-  const { isPaystackAvailable } = usePaymentAvailability();
+  const {
+    isChecking: isCheckingPayments,
+    isReady: isPaymentReady,
+    isError: isPaymentError,
+    isPaystackAvailable,
+    checkingMessage,
+    errorMessage: paymentErrorMessage,
+    retry: retryPaymentAvailability,
+  } = usePaymentAvailability();
 
   // Step 1: Process Paystack Payment of GH₵1
   const handlePaystackPayment = async () => {
@@ -126,6 +134,10 @@ export default function FreeDataFloatingWidget(_props: FreeDataFloatingWidgetPro
       return;
     }
     const liveAvailability = await fetchLivePaymentAvailability();
+    if (!liveAvailability) {
+      toast.error(paymentErrorMessage);
+      return;
+    }
     if (!liveAvailability.paystack) {
       toast.error("Paystack is temporarily unavailable. Please try again later.");
       return;
@@ -364,12 +376,40 @@ export default function FreeDataFloatingWidget(_props: FreeDataFloatingWidgetPro
                       <span className="text-lg font-black text-amber-300">GH₵ 1.00</span>
                     </div>
 
+                    {isPaymentError && (
+                      <div
+                        role="alert"
+                        className="w-full p-3.5 rounded-2xl bg-red-950/50 border border-red-500/40 text-red-200 flex items-center justify-between gap-3 text-left text-xs font-semibold"
+                      >
+                        <div className="flex items-start gap-2 min-w-0">
+                          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-400" />
+                          <span>{paymentErrorMessage}</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void retryPaymentAvailability()}
+                          className="px-3 py-1.5 rounded-lg text-[11px] font-black uppercase tracking-wider shrink-0 bg-red-500/20 hover:bg-red-500/30 text-white border border-red-400/50 inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          Retry
+                        </button>
+                      </div>
+                    )}
+
                     <button
-                      disabled={isPaying || !isPaystackAvailable}
+                      type="button"
+                      disabled={isPaying || !isPaymentReady || !isPaystackAvailable}
                       onClick={handlePaystackPayment}
                       className="w-full h-13 rounded-2xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black uppercase text-sm tracking-wider flex items-center justify-center gap-2 shadow-lg shadow-amber-400/20 transition-all active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                     >
-                      {!isPaystackAvailable ? (
+                      {isCheckingPayments ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span className="text-xs px-2">{checkingMessage}</span>
+                        </>
+                      ) : isPaymentError ? (
+                        <span className="text-xs px-2">Payment Availability Unavailable</span>
+                      ) : !isPaystackAvailable ? (
                         <span className="text-xs px-2">{PAYMENTS_UNAVAILABLE_MESSAGE}</span>
                       ) : isPaying ? (
                         <>

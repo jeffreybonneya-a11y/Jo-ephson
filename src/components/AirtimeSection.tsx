@@ -40,7 +40,14 @@ const MTN_PREFIXES = ["024", "025", "053", "054", "055", "059"];
 const QUICK_AMOUNTS = [5, 10, 20, 50, 100, 200];
 
 export default function AirtimeSection({ profile, agentContext }: AirtimeSectionProps) {
-  const { bothUnavailable: arePaymentsUnavailable } = usePaymentAvailability();
+  const {
+    isChecking: isCheckingPayments,
+    isReady: isPaymentReady,
+    isError: isPaymentError,
+    checkingMessage,
+    errorMessage: paymentErrorMessage,
+    bothUnavailable: arePaymentsUnavailable,
+  } = usePaymentAvailability();
   const [airtimeSettings, setAirtimeSettings] = useState<{
     enabled: boolean;
     serviceCharge: number;
@@ -159,6 +166,10 @@ export default function AirtimeSection({ profile, agentContext }: AirtimeSection
     }
 
     const liveAvailability = await fetchLivePaymentAvailability();
+    if (!liveAvailability) {
+      toast.error(paymentErrorMessage);
+      return;
+    }
     if (!isGatewayAvailable(selectedPaymentMethod, liveAvailability)) {
       const fallback = resolveSelectedGateway(selectedPaymentMethod, liveAvailability);
       if (fallback) {
@@ -630,7 +641,7 @@ export default function AirtimeSection({ profile, agentContext }: AirtimeSection
 
                 <Button
                   id="airtime-submit-pay-btn"
-                  disabled={isSubmitting || !airtimeSettings.enabled || !isPhoneValid || airtimeAmount < 1 || arePaymentsUnavailable}
+                  disabled={isSubmitting || !airtimeSettings.enabled || !isPhoneValid || airtimeAmount < 1 || !isPaymentReady || arePaymentsUnavailable}
                   onClick={handleInitiatePayment}
                   className={`w-full h-12 rounded-2xl font-black text-xs uppercase tracking-widest shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                     selectedPaymentMethod === "moolre"
@@ -638,7 +649,14 @@ export default function AirtimeSection({ profile, agentContext }: AirtimeSection
                       : "bg-amber-400 hover:bg-amber-500 text-slate-950"
                   }`}
                 >
-                  {arePaymentsUnavailable ? (
+                  {isCheckingPayments ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>{checkingMessage}</span>
+                    </>
+                  ) : isPaymentError ? (
+                    <span className="text-[11px]">Payment Availability Unavailable</span>
+                  ) : arePaymentsUnavailable ? (
                     <span className="text-[11px]">{PAYMENTS_UNAVAILABLE_MESSAGE}</span>
                   ) : isSubmitting ? (
                     <>
