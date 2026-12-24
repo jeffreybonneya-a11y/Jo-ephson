@@ -30,11 +30,14 @@ import WhatsAppChannelButton from './components/WhatsAppChannelButton';
 import WelcomePage from './components/WelcomePage';
 import BrandWordmark from './components/BrandWordmark';
 import SeoPageLayout from './components/SeoPageLayout';
-import HomeSeoContent from './components/HomeSeoContent';
+import BlogIndexPage from './components/BlogIndexPage';
+import BlogArticlePage from './components/BlogArticlePage';
 import AppDownloadModal from './components/AppDownloadModal';
 import WhatsAppChannelAdModal from './components/WhatsAppChannelAdModal';
 import ReferralPromoModal from './components/ReferralPromoModal';
 import { getSeoPageData, SeoPageData, SEO_PAGES } from './data/seoPages';
+import { BlogPost, getBlogPostBySlug, getBlogPostUrl } from './data/blogPosts';
+import { canonicalizeUrl, SEO_CONFIG } from './lib/seoConfig';
 import { getApiUrl, getOptionalAuthHeaders } from './lib/api';
 import { cleanupMonetagInPagePush } from './lib/monetag';
 import { useServiceStatus } from './hooks/useServiceStatus';
@@ -50,10 +53,21 @@ export default function App() {
   const [currentSeoPage, setCurrentSeoPage] = useState<SeoPageData | null>(() => {
     if (typeof window !== 'undefined') {
       const p = window.location.pathname;
-      if (p === '/' || p === '' || p === '/index.html') {
+      if (p === '/' || p === '' || p === '/index.html' || p.startsWith('/blog') || p.startsWith('/tutorials')) {
         return null;
       }
       return getSeoPageData(p);
+    }
+    return null;
+  });
+  const [blogRoute, setBlogRoute] = useState<{ mode: 'index' | 'tutorials' | 'article'; post?: BlogPost } | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const p = window.location.pathname.replace(/\/+$/, '') || '/';
+    if (p === '/blog') return { mode: 'index' };
+    if (p === '/tutorials') return { mode: 'tutorials' };
+    if (p.startsWith('/blog/')) {
+      const found = getBlogPostBySlug(p.slice('/blog/'.length));
+      if (found) return { mode: 'article', post: found };
     }
     return null;
   });
@@ -100,24 +114,81 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const updateMeta = (title: string, desc: string, canonicalUrl: string) => {
+      document.title = title;
+      const canonical = document.querySelector("link[rel='canonical']") as HTMLLinkElement;
+      if (canonical) canonical.href = canonicalUrl;
+      const metaDesc = document.querySelector("meta[name='description']") as HTMLMetaElement;
+      if (metaDesc) metaDesc.content = desc;
+    };
+
     const handleRouteCheck = () => {
-      const p = window.location.pathname;
-      const isRoot = p === '/' || p === '' || p === '/index.html';
+      const rawPath = window.location.pathname;
+      const p = rawPath.replace(/\/+$/, '') || '/';
+      const isRoot = p === '/' || p === '/index.html';
+
+      if (p === '/blog') {
+        setCurrentSeoPage(null);
+        setBlogRoute({ mode: 'index' });
+        updateMeta(
+          `Blog & Data Guides for Ghana | ${SEO_CONFIG.brandName}`,
+          'Original mobile data guides, MTN/Telecel/AT price comparisons, Mobile Money tutorials, WAEC checker help, and reseller tips for Ghana.',
+          canonicalizeUrl('/blog')
+        );
+        return;
+      }
+
+      if (p === '/tutorials') {
+        setCurrentSeoPage(null);
+        setBlogRoute({ mode: 'tutorials' });
+        updateMeta(
+          `Data & Mobile Money Tutorials | ${SEO_CONFIG.brandName}`,
+          'Step-by-step Ghana tutorials on checking MTN, Telecel, and AT data balances, buying data with Mobile Money, tracking orders, and ordering without login.',
+          canonicalizeUrl('/tutorials')
+        );
+        return;
+      }
+
+      if (p.startsWith('/blog/')) {
+        const post = getBlogPostBySlug(p.slice('/blog/'.length));
+        if (post) {
+          setCurrentSeoPage(null);
+          setBlogRoute({ mode: 'article', post });
+          updateMeta(post.metaTitle, post.metaDescription, getBlogPostUrl(post.slug));
+          return;
+        }
+      }
+
+      setBlogRoute(null);
       const page = isRoot ? null : getSeoPageData(p);
       setCurrentSeoPage(page);
       if (page) {
-        document.title = page.metaTitle;
-        const canonical = document.querySelector("link[rel='canonical']") as HTMLLinkElement;
-        if (canonical) canonical.href = page.canonicalUrl;
-        const metaDesc = document.querySelector("meta[name='description']") as HTMLMetaElement;
-        if (metaDesc) metaDesc.content = page.metaDescription;
+        updateMeta(page.metaTitle, page.metaDescription, page.canonicalUrl);
       } else {
         const homeSeo = SEO_PAGES['home'];
-        document.title = homeSeo?.metaTitle || "#1 Cheapest Data Bundles in Ghana | MTN, Telecel & AT | DATAGHANAnow";
-        const canonical = document.querySelector("link[rel='canonical']") as HTMLLinkElement;
-        if (canonical) canonical.href = homeSeo?.canonicalUrl || "https://kingjdeals.site/";
-        const metaDesc = document.querySelector("meta[name='description']") as HTMLMetaElement;
-        if (metaDesc) metaDesc.content = homeSeo?.metaDescription || "Buy cheap MTN, Telecel and AT data bundles in Ghana at affordable prices. Enjoy competitive data deals, convenient Mobile Money payments and fast delivery with DATAGHANAnow.";
+        updateMeta(
+          homeSeo?.metaTitle || SEO_CONFIG.homeTitle,
+          homeSeo?.metaDescription || SEO_CONFIG.homeDescription,
+          homeSeo?.canonicalUrl || canonicalizeUrl('/')
+        );
+        const netParam = new URLSearchParams(window.location.search).get('network')?.toLowerCase().trim();
+        const mappedNetwork =
+          netParam === 'mtn'
+            ? 'MTN'
+            : netParam === 'airteltigo' || netParam === 'at'
+            ? 'AirtelTigo'
+            : netParam === 'telecel'
+            ? 'Telecel'
+            : null;
+        if (mappedNetwork) {
+          setIsHistoryView(false);
+          setIsAdminView(false);
+          setIsStreamView(false);
+          setIsDownloadView(false);
+          window.setTimeout(() => {
+            window.dispatchEvent(new CustomEvent('SELECT_BUNDLE_TAB', { detail: { tab: mappedNetwork, scroll: true } }));
+          }, 0);
+        }
       }
     };
 
@@ -129,6 +200,7 @@ export default function App() {
   const handleNavigateToStore = (targetCategory?: string, targetTab?: string) => {
     window.history.pushState({}, '', '/');
     setCurrentSeoPage(null);
+    setBlogRoute(null);
     if (targetTab) {
       sessionStorage.setItem('preferred_bundle_tab', targetTab);
       window.dispatchEvent(new CustomEvent('SELECT_BUNDLE_TAB', { detail: { tab: targetTab, category: targetCategory } }));
@@ -136,7 +208,15 @@ export default function App() {
   };
 
   useEffect(() => {
-    document.title = currentSeoPage ? currentSeoPage.metaTitle : "DATAGHANAnow | Data Deals & Digital Services in Ghana";
+    if (blogRoute?.mode === 'article' && blogRoute.post) {
+      document.title = blogRoute.post.metaTitle;
+    } else if (blogRoute?.mode === 'tutorials') {
+      document.title = `Data & Mobile Money Tutorials | ${SEO_CONFIG.brandName}`;
+    } else if (blogRoute?.mode === 'index') {
+      document.title = `Blog & Data Guides for Ghana | ${SEO_CONFIG.brandName}`;
+    } else {
+      document.title = currentSeoPage ? currentSeoPage.metaTitle : SEO_CONFIG.homeTitle;
+    }
     const activeLogo = branding.logoUrl || '/dataghananow-logo.png';
     if (activeLogo) {
       let link = document.querySelector("link[rel~='icon']") as HTMLLinkElement;
@@ -147,7 +227,7 @@ export default function App() {
       }
       link.href = activeLogo;
     }
-  }, [branding, currentSeoPage]);
+  }, [branding, currentSeoPage, blogRoute]);
 
   useEffect(() => {
     seedFC();
@@ -686,6 +766,33 @@ export default function App() {
     setSelectedBundle(bundle);
   };
 
+  if (blogRoute?.mode === 'article' && blogRoute.post) {
+    return (
+      <>
+        <Toaster position="top-center" richColors />
+        <ChristmasAmbientAccents enabled={christmasEnabled} />
+        <BlogArticlePage post={blogRoute.post} onNavigateToStore={handleNavigateToStore} />
+        <WhatsAppChannelAdModal />
+        <PostPurchaseWhatsAppModal />
+      </>
+    );
+  }
+
+  if (blogRoute?.mode === 'index' || blogRoute?.mode === 'tutorials') {
+    return (
+      <>
+        <Toaster position="top-center" richColors />
+        <ChristmasAmbientAccents enabled={christmasEnabled} />
+        <BlogIndexPage
+          mode={blogRoute.mode === 'tutorials' ? 'tutorials' : 'blog'}
+          onNavigateToStore={handleNavigateToStore}
+        />
+        <WhatsAppChannelAdModal />
+        <PostPurchaseWhatsAppModal />
+      </>
+    );
+  }
+
   if (currentSeoPage) {
     return (
       <>
@@ -820,7 +927,6 @@ export default function App() {
           <>
             <Hero />
             <BundleList onSelectBundle={handleSelectBundle} isAgentUser={hasRegisteredAgent || !!profile?.isAgent} profile={profile} />
-            <HomeSeoContent />
           </>
         )}
       </main>

@@ -35,7 +35,18 @@ export default function NetworkPriceTable({
           <span className="hidden sm:inline text-xs text-slate-300 font-semibold">Non-Expiry</span>
         </td>
         <td className="p-3.5 font-black text-amber-300 text-sm sm:text-base">
-          {b.dataAmount}
+          <a
+            href={`/${
+              b.network === 'MTN'
+                ? 'mtn-data-bundles'
+                : b.network === 'Telecel'
+                ? 'telecel-data-bundles'
+                : 'airteltigo-data-bundles'
+            }/${b.dataAmount.trim().toLowerCase().replace(/\s+/g, '')}`}
+            className="hover:text-amber-200 underline decoration-amber-400/40 underline-offset-4 transition-colors"
+          >
+            {b.dataAmount}
+          </a>
         </td>
         <td className="p-3.5 font-black text-emerald-400 font-mono text-sm sm:text-base">
           GH₵ {b.price.toFixed(2)}
@@ -85,7 +96,7 @@ export default function NetworkPriceTable({
                 <tr>
                   <th scope="col" className="p-3.5">Network</th>
                   <th scope="col" className="p-3.5">Bundle Capacity</th>
-                  <th scope="col" className="p-3.5">Retail Price</th>
+                  <th scope="col" className="p-3.5">Base Price</th>
                   <th scope="col" className="p-3.5">Rate / GB</th>
                   <th scope="col" className="p-3.5 text-right">Action</th>
                 </tr>
@@ -117,7 +128,7 @@ export default function NetworkPriceTable({
                 <tr>
                   <th scope="col" className="p-3.5">Network</th>
                   <th scope="col" className="p-3.5">Bundle Capacity</th>
-                  <th scope="col" className="p-3.5">Retail Price</th>
+                  <th scope="col" className="p-3.5">Base Price</th>
                   <th scope="col" className="p-3.5">Rate / GB</th>
                   <th scope="col" className="p-3.5 text-right">Action</th>
                 </tr>
@@ -149,7 +160,7 @@ export default function NetworkPriceTable({
                 <tr>
                   <th scope="col" className="p-3.5">Network</th>
                   <th scope="col" className="p-3.5">Bundle Capacity</th>
-                  <th scope="col" className="p-3.5">Retail Price</th>
+                  <th scope="col" className="p-3.5">Base Price</th>
                   <th scope="col" className="p-3.5">Rate / GB</th>
                   <th scope="col" className="p-3.5 text-right">Action</th>
                 </tr>
@@ -160,6 +171,10 @@ export default function NetworkPriceTable({
             </table>
           </div>
         </div>
+
+        <p className="text-xs text-slate-400">
+          Listed prices are base retail prices in GH₵. Final checkout totals may include applicable payment charges (such as Moolre or gateway fees) or optional Fast Delivery shown before you pay.
+        </p>
       </div>
     );
   }
@@ -219,7 +234,7 @@ export default function NetworkPriceTable({
             <tr>
               <th scope="col" className="p-4">Network</th>
               <th scope="col" className="p-4">Bundle Capacity</th>
-              <th scope="col" className="p-4">Retail Price</th>
+              <th scope="col" className="p-4">Base Price</th>
               <th scope="col" className="p-4">Calculated Rate / GB</th>
               <th scope="col" className="p-4 text-right">Instant Order</th>
             </tr>
@@ -229,6 +244,9 @@ export default function NetworkPriceTable({
           </tbody>
         </table>
       </div>
+      <p className="text-xs text-slate-400">
+        Listed prices are base retail prices in GH₵. Final checkout totals may include applicable payment charges (such as Moolre or gateway fees) or optional Fast Delivery shown before you pay.
+      </p>
     </div>
   );
 }

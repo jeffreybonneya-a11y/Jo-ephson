@@ -19,6 +19,7 @@ import BrandWordmark from './BrandWordmark';
 import NetworkPriceTable from './NetworkPriceTable';
 import { useChristmasMode } from '@/src/hooks/useChristmasMode';
 import { ChristmasHeaderLights } from './ChristmasDecorations';
+import { canonicalizeUrl, escapeJsonLd, SEO_CONFIG } from '@/src/lib/seoConfig';
 
 interface SeoPageLayoutProps {
   data: SeoPageData;
@@ -47,14 +48,14 @@ export default function SeoPageLayout({ data, onNavigateToStore, user }: SeoPage
         "@type": "ListItem",
         "position": 1,
         "name": "Home",
-        "item": "https://kingjdeals.site/"
+        "item": canonicalizeUrl('/')
       },
       ...(data.categoryPath !== data.path ? [
         {
           "@type": "ListItem",
           "position": 2,
           "name": data.category,
-          "item": `https://kingjdeals.site${data.categoryPath}`
+          "item": canonicalizeUrl(data.categoryPath)
         },
         {
           "@type": "ListItem",
@@ -86,41 +87,87 @@ export default function SeoPageLayout({ data, onNavigateToStore, user }: SeoPage
     }))
   } : null;
 
-  const serviceSchema = {
+  const productSchema = data.bundleOffer ? {
+    "@context": "https://schema.org",
+    "@type": "Product",
+    "name": `${data.bundleOffer.networkLabel} ${data.bundleOffer.dataAmount} Data Bundle`,
+    "description": data.metaDescription,
+    "sku": data.bundleOffer.id,
+    "brand": {
+      "@type": "Brand",
+      "name": data.bundleOffer.networkLabel
+    },
+    "offers": {
+      "@type": "Offer",
+      "url": data.canonicalUrl,
+      "priceCurrency": data.bundleOffer.priceCurrency,
+      "price": data.bundleOffer.price.toFixed(2),
+      "availability": data.bundleOffer.active
+        ? "https://schema.org/InStock"
+        : "https://schema.org/OutOfStock",
+      "seller": {
+        "@type": "Organization",
+        "name": SEO_CONFIG.brandName,
+        "url": canonicalizeUrl('/')
+      }
+    }
+  } : null;
+
+  const serviceSchema = !productSchema ? {
     "@context": "https://schema.org",
     "@type": "Service",
     "name": data.h1,
     "description": data.metaDescription,
     "provider": {
       "@type": "Organization",
-      "name": "DataGhanaNow",
-      "url": "https://kingjdeals.site/",
-      "logo": "https://kingjdeals.site/dataghananow-logo.png"
+      "name": SEO_CONFIG.brandName,
+      "url": canonicalizeUrl('/'),
+      "logo": canonicalizeUrl(SEO_CONFIG.logoPath)
     },
     "areaServed": {
       "@type": "Country",
       "name": "Ghana"
     },
     "url": data.canonicalUrl
-  };
+  } : null;
+
+  const tableNetwork =
+    data.priceTableNetwork ||
+    (data.slug === 'mtn-data-bundles'
+      ? 'MTN'
+      : data.slug === 'telecel-data-bundles'
+      ? 'Telecel'
+      : data.slug === 'airteltigo-data-bundles'
+      ? 'AirtelTigo'
+      : data.slug === 'data-bundles'
+      ? 'ALL'
+      : undefined);
 
   return (
     <div className="min-h-screen bg-[#070D1E] text-slate-100 font-sans selection:bg-amber-400 selection:text-slate-950">
       {/* Schema.org JSON-LD structured data */}
       <script
         type="application/ld+json"
-        dangerouslySetInnerHTML={{ __html: JSON.stringify(breadcrumbSchema) }}
+        dangerouslySetInnerHTML={{ __html: escapeJsonLd(breadcrumbSchema) }}
       />
       {faqSchema && (
         <script
           type="application/ld+json"
-          dangerouslySetInnerHTML={{ __html: JSON.stringify(faqSchema) }}
+          dangerouslySetInnerHTML={{ __html: escapeJsonLd(faqSchema) }}
         />
       )}
-      <script
-        type="application/ld+json"
-        dangerouslySetInnerHTML={{ __html: JSON.stringify(serviceSchema) }}
-      />
+      {productSchema && (
+        <script
+          type="application/ld+json"
+          dangerouslySetInnerHTML={{ __html: escapeJsonLd(productSchema) }}
+        />
+      )}
+      {serviceSchema && (
+        <script
+          type="application/ld+json"
+          dangerouslySetInnerHTML={{ __html: escapeJsonLd(serviceSchema) }}
+        />
+      )}
 
       {/* Top Header Navigation */}
       <header className="sticky top-0 z-50 bg-[#070D1E]/90 backdrop-blur-md border-b border-slate-800/80">
@@ -137,11 +184,12 @@ export default function SeoPageLayout({ data, onNavigateToStore, user }: SeoPage
           </a>
 
           <nav className="hidden md:flex items-center gap-6 text-sm font-semibold text-slate-300">
-            <a href="/data-bundles" className="hover:text-amber-400 transition-colors">Data Bundles</a>
-            <a href="/results-checker" className="hover:text-amber-400 transition-colors">Results Checker</a>
-            <a href="/booking-codes" className="hover:text-amber-400 transition-colors">Booking Codes</a>
-            <a href="/game-coins" className="hover:text-amber-400 transition-colors">Game Coins</a>
-            <a href="/pc-games" className="hover:text-amber-400 transition-colors">PC Games</a>
+            <a href="/data-bundle-prices" className="hover:text-amber-400 transition-colors">Prices</a>
+            <a href="/mtn-data-bundles" className="hover:text-amber-400 transition-colors">MTN</a>
+            <a href="/telecel-data-bundles" className="hover:text-amber-400 transition-colors">Telecel</a>
+            <a href="/airteltigo-data-bundles" className="hover:text-amber-400 transition-colors">AT</a>
+            <a href="/results-checker" className="hover:text-amber-400 transition-colors">Checkers</a>
+            <a href="/blog" className="hover:text-amber-400 transition-colors">Blog</a>
           </nav>
 
           <button
@@ -243,29 +291,39 @@ export default function SeoPageLayout({ data, onNavigateToStore, user }: SeoPage
           </div>
         </section>
 
+        {/* Individual Bundle Offer Summary Card */}
+        {data.bundleOffer && (
+          <section className="rounded-2xl bg-[#0D1527] border border-amber-500/30 p-6 sm:p-8 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-6">
+            <div className="space-y-1.5">
+              <p className="text-xs font-semibold text-amber-400">
+                {data.bundleOffer.networkLabel} · Non-Expiry Data
+              </p>
+              <p className="text-3xl font-black text-white">
+                {data.bundleOffer.dataAmount}
+                <span className="text-emerald-400 ml-3 font-mono">
+                  GH₵{data.bundleOffer.price.toFixed(2)}
+                </span>
+              </p>
+              <p className="text-xs text-slate-400">
+                Rate: {data.bundleOffer.pricePerGb} · Pay with Mobile Money · No login required
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigateToStore('DATA_BUNDLES', data.bundleOffer?.targetTab)}
+              className="shrink-0 px-7 py-3.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-sm inline-flex items-center gap-2 transition-colors cursor-pointer"
+            >
+              <ShoppingBag className="w-4 h-4" />
+              <span>Order {data.bundleOffer.dataAmount} Now</span>
+            </button>
+          </section>
+        )}
+
         {/* Live Active Data Bundle Price Comparison Table */}
-        {data.slug === "mtn-data-bundles" && (
+        {tableNetwork && (
           <NetworkPriceTable
-            network="MTN"
-            onSelectNetworkAndOrder={(net) => onNavigateToStore("DATA_BUNDLES", net)}
-          />
-        )}
-        {data.slug === "telecel-data-bundles" && (
-          <NetworkPriceTable
-            network="Telecel"
-            onSelectNetworkAndOrder={(net) => onNavigateToStore("DATA_BUNDLES", net)}
-          />
-        )}
-        {data.slug === "airteltigo-data-bundles" && (
-          <NetworkPriceTable
-            network="AirtelTigo"
-            onSelectNetworkAndOrder={(net) => onNavigateToStore("DATA_BUNDLES", net)}
-          />
-        )}
-        {data.slug === "data-bundles" && (
-          <NetworkPriceTable
-            network="ALL"
-            onSelectNetworkAndOrder={(net) => onNavigateToStore("DATA_BUNDLES", net)}
+            network={tableNetwork}
+            onSelectNetworkAndOrder={(net) => onNavigateToStore('DATA_BUNDLES', net)}
           />
         )}
 

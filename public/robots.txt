@@ -1,9 +1,18 @@
 User-agent: *
 Allow: /
 
-# Private & Administrative Routes
+# Private, Administrative, Auth, Agent Dashboard & Payment Callback Routes
 Disallow: /admin
 Disallow: /api/
+Disallow: /store/
+Disallow: /orders
+Disallow: /order-history
+Disallow: /auth
+Disallow: /login
+Disallow: /callback
+Disallow: /payment-cancelled
+Disallow: /payment/
+Disallow: /downloads/
 
 # Sitemap Indexing
 Sitemap: https://kingjdeals.site/sitemap.xml

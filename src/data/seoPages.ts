@@ -1,3 +1,7 @@
+import { canonicalizeUrl, SEO_CONFIG } from '../lib/seoConfig';
+import type { BundleOfferMeta } from './bundleSeoPages';
+import { getBundleSeoPageData, getAllActiveBundleSeoPaths } from './bundleSeoPages';
+
 export interface SeoFaq {
   question: string;
   answer: string;
@@ -32,6 +36,10 @@ export interface SeoPageData {
   guidelines: string[];
   faqs: SeoFaq[];
   relatedLinks: SeoRelatedLink[];
+  /** Optional Product/Offer metadata for individual bundle SEO pages */
+  bundleOffer?: BundleOfferMeta;
+  /** Optional network table key to render live pricing on price/comparison pages */
+  priceTableNetwork?: 'MTN' | 'Telecel' | 'AirtelTigo' | 'ALL';
 }
 
 export const SEO_PAGES: Record<string, SeoPageData> = {
@@ -41,57 +49,26 @@ export const SEO_PAGES: Record<string, SeoPageData> = {
   "home": {
     slug: "",
     path: "/",
-    metaTitle: "#1 Cheapest Data Bundles in Ghana | MTN, Telecel & AT | DATAGHANAnow",
-    metaDescription: "Buy cheap MTN, Telecel and AT data bundles in Ghana at affordable prices. Enjoy competitive data deals, convenient Mobile Money payments and fast delivery with DATAGHANAnow.",
-    canonicalUrl: "https://kingjdeals.site/",
-    h1: "#1 Cheapest Data Bundles in Ghana | MTN, Telecel & AT",
-    badge: "GHANA'S #1 DATA MARKETPLACE",
+    metaTitle: SEO_CONFIG.homeTitle,
+    metaDescription: SEO_CONFIG.homeDescription,
+    canonicalUrl: canonicalizeUrl('/'),
+    h1: SEO_CONFIG.homeH1,
+    badge: "",
     category: "Home",
     categoryPath: "/",
     targetCategory: "DATA_BUNDLES",
     targetTab: "MTN",
-    leadText: "Buy cheap MTN, Telecel, and AT (AirtelTigo) data bundles online in Ghana with fast digital delivery and easy Mobile Money payments.",
-    overviewHeading: "Ghana's Premier Marketplace for Cheap Mobile Data",
-    overviewParagraphs: [
-      "DATAGHANAnow is Ghana's leading online marketplace for purchasing affordable mobile data bundles across MTN, Telecel (formerly Vodafone), and AirtelTigo (AT).",
-      "Whether you are looking for non-expiry internet packages, daily data deals, wholesale data prices, or instant Mobile Money top-ups, DATAGHANAnow delivers fast, reliable service straight to your mobile phone number."
-    ],
-    featuresHeading: "Why Ghanaians Choose DATAGHANAnow",
-    features: [
-      { title: "Cheapest Market Prices", desc: "Access the most competitive rates for MTN, Telecel, and AT data packages in Ghana." },
-      { title: "Instant Mobile Money Top-Up", desc: "Pay seamlessly using MTN MoMo, Telecel Cash, or AT Money with encrypted payment security." },
-      { title: "Non-Expiry Data Packages", desc: "Enjoy data bundles that stay active until fully consumed, with no daily or monthly expiration." },
-      { title: "Multi-Network Digital Convenience", desc: "Order data for any SIM card in Ghana in one easy-to-use digital marketplace." }
-    ],
-    howItWorksHeading: "How to Buy Cheap Data Online in Ghana",
-    howItWorksSteps: [
-      { step: 1, title: "Choose Network", desc: "Select MTN, Telecel, or AirtelTigo (AT) in the store tab." },
-      { step: 2, title: "Select Data Volume", desc: "Pick your preferred gigabyte package and enter the recipient phone number." },
-      { step: 3, title: "Pay via MoMo", desc: "Authorize payment using your Mobile Money wallet or bank card." },
-      { step: 4, title: "Instant Crediting", desc: "Your data is dispatched straight to your phone line with SMS confirmation." }
-    ],
-    guidelinesHeading: "Ordering Best Practices",
-    guidelines: [
-      "Verify the recipient phone number before approving your Mobile Money prompt.",
-      "Ensure your SIM line is active under Ghana National Communications Authority guidelines.",
-      "Most orders process within 5 to 15 minutes under normal network operations."
-    ],
-    faqs: [
-      { question: "Where can I buy the cheapest data bundles in Ghana?", answer: "DATAGHANAnow offers the cheapest mobile data bundles in Ghana across MTN, Telecel, and AirtelTigo (AT) with instant online ordering." },
-      { question: "How much does 1GB of MTN data cost?", answer: "1GB of MTN data on DATAGHANAnow costs GH₵5.00 with instant Mobile Money delivery." },
-      { question: "What is the price of 10GB MTN data?", answer: "10GB of MTN data on DATAGHANAnow costs GH₵50.00." },
-      { question: "What is the smallest Telecel bundle available?", answer: "The smallest Telecel data bundle available on DATAGHANAnow is 10GB for GH₵40.00 (which is only GH₵4.00 per GB)." },
-      { question: "How much does 10GB Telecel data cost?", answer: "10GB of Telecel data costs GH₵40.00 on DATAGHANAnow." },
-      { question: "How much does AirtelTigo data cost?", answer: "AirtelTigo (AT) data bundles start at GH₵5.00 for 1GB up to GH₵40.00 for 8GB." },
-      { question: "How do I pay for data on DATAGHANAnow?", answer: "You can pay using any Ghana Mobile Money wallet (MTN MoMo, Telecel Cash, AT Money) or debit card." },
-      { question: "Do the data packages expire?", answer: "Most packages available on DATAGHANAnow are non-expiry bundles, allowing you to use your data at your own pace." }
-    ],
-    relatedLinks: [
-      { label: "Cheap MTN Data Bundles", href: "/mtn-data-bundles", description: "Buy cheap MTN data bundles in Ghana." },
-      { label: "Cheap Telecel Data Bundles", href: "/telecel-data-bundles", description: "Order Telecel mobile internet packages." },
-      { label: "Cheap AT Data Bundles", href: "/airteltigo-data-bundles", description: "Get AirtelTigo data deals." },
-      { label: "WAEC Results Checkers", href: "/results-checker", description: "Buy WASSCE, BECE, and NOVDEC checker cards." }
-    ]
+    leadText: "Affordable MTN, Telecel & AT non-expiry data bundles with Mobile Money — no registration required.",
+    overviewHeading: "",
+    overviewParagraphs: [],
+    featuresHeading: "",
+    features: [],
+    howItWorksHeading: "",
+    howItWorksSteps: [],
+    guidelinesHeading: "",
+    guidelines: [],
+    faqs: [],
+    relatedLinks: []
   },
 
   // ==========================================
@@ -1106,13 +1083,503 @@ export const SEO_PAGES: Record<string, SeoPageData> = {
       { label: "Contact Support", href: "/contact", description: "Reach customer support." },
       { label: "Home Storefront", href: "/", description: "Return to home page." }
     ]
+  },
+
+  // ==========================================
+  // 21. DATA BUNDLE PRICES (COMPARISON HUB)
+  // ==========================================
+  "data-bundle-prices": {
+    slug: "data-bundle-prices",
+    path: "/data-bundle-prices",
+    metaTitle: `Data Bundle Prices in Ghana (MTN, Telecel & AT) | ${SEO_CONFIG.brandName}`,
+    metaDescription: "Compare live MTN, Telecel, and AT (AirtelTigo) data bundle prices in Ghana with calculated cost per GB. Order online with Mobile Money without registration.",
+    canonicalUrl: canonicalizeUrl('/data-bundle-prices'),
+    h1: "Data Bundle Prices in Ghana",
+    badge: "LIVE PRICE COMPARISON",
+    category: "Data Bundles",
+    categoryPath: "/data-bundles",
+    targetCategory: "DATA_BUNDLES",
+    targetTab: "MTN",
+    priceTableNetwork: "ALL",
+    leadText: "Compare active MTN, Telecel, and AT (AirtelTigo) data bundle prices and calculated cost per GB in one clear table.",
+    overviewHeading: "Compare MTN, Telecel & AT Prices Side by Side",
+    overviewParagraphs: [
+      "Choosing the right mobile data plan starts with knowing the true cost per gigabyte. Below you can compare active retail prices across MTN (1GB–100GB), Telecel (10GB–100GB), and AT/AirtelTigo (1GB–8GB).",
+      "All tables are synced with our active catalog. Final checkout totals always reflect current pricing and any applicable payment gateway fee."
+    ],
+    featuresHeading: "How to Get the Best Rate Per GB",
+    features: [
+      { title: "Check Larger Tiers", desc: "Mid-size and bulk packages often lower your cost per GB compared with buying small 1GB packs repeatedly." },
+      { title: "Match Signal Strength", desc: "Choose the network with the strongest 4G reception at your home, campus, or office." }
+    ],
+    howItWorksHeading: "How to Order From the Price List",
+    howItWorksSteps: [
+      { step: 1, title: "Compare Packages", desc: "Review the active bundles and Rate / GB column below." },
+      { step: 2, title: "Select Your Bundle", desc: "Click any bundle size to view its details or tap Order to jump to checkout." },
+      { step: 3, title: "Pay With MoMo", desc: "Complete checkout with Mobile Money without creating an account." }
+    ],
+    guidelinesHeading: "Pricing Notes",
+    guidelines: [
+      "Prices are shown in Ghana Cedis (GHS) and update when active catalog rates change.",
+      "Availability may vary temporarily when a telecom provider is under maintenance."
+    ],
+    faqs: [
+      { question: "Which network offers the cheapest data per GB in Ghana?", answer: "Telecel bulk packages (10GB to 100GB) frequently offer competitive per-GB rates, while MTN provides the widest selection starting from 1GB. Compare the live Rate / GB column below." },
+      { question: "Can I buy directly from these prices without logging in?", answer: "Yes. Every active bundle can be ordered directly via Mobile Money without registration." }
+    ],
+    relatedLinks: [
+      { label: "MTN Data Prices", href: "/mtn-data-prices", description: "Dedicated MTN Ghana price list (1GB–100GB)." },
+      { label: "Telecel Data Prices", href: "/telecel-data-prices", description: "Dedicated Telecel price list (10GB–100GB)." },
+      { label: "AT Data Prices", href: "/at-data-prices", description: "Dedicated AT (AirtelTigo) price list (1GB–8GB)." },
+      { label: "MTN vs Telecel vs AT Guide", href: "/blog/mtn-vs-telecel-vs-at-data-prices-in-ghana", description: "Read our detailed network comparison article." }
+    ]
+  },
+
+  // ==========================================
+  // 22. MTN DATA PRICES
+  // ==========================================
+  "mtn-data-prices": {
+    slug: "mtn-data-prices",
+    path: "/mtn-data-prices",
+    metaTitle: `MTN Data Prices in Ghana (1GB to 100GB) | ${SEO_CONFIG.brandName}`,
+    metaDescription: "View current MTN Ghana data bundle prices from 1GB to 100GB with calculated rate per GB. Buy MTN non-expiry data online with Mobile Money.",
+    canonicalUrl: canonicalizeUrl('/mtn-data-prices'),
+    h1: "MTN Data Prices in Ghana",
+    badge: "MTN GHANA PRICE LIST",
+    category: "MTN Data Bundles",
+    categoryPath: "/mtn-data-bundles",
+    targetCategory: "DATA_BUNDLES",
+    targetTab: "MTN",
+    priceTableNetwork: "MTN",
+    leadText: "Check current MTN Ghana data bundle prices and cost per GB from 1GB all the way up to 100GB.",
+    overviewHeading: "Updated MTN Ghana Data Bundle Rates",
+    overviewParagraphs: [
+      "Use this live table to compare every active MTN data package on DataGhanaNow. Tap any bundle size to open its dedicated detail page or click Order to go straight to checkout.",
+      "Popular choices include 1GB and 5GB for everyday browsing, 10GB and 20GB for students, and 30GB to 100GB for remote work and hotspots."
+    ],
+    featuresHeading: "MTN Price Comparison Highlights",
+    features: [
+      { title: "Full Size Range", desc: "Active options cover light, medium, and heavy monthly usage from 1GB to 100GB." },
+      { title: "Cost Per GB Shown Clearly", desc: "Spot higher-value tiers instantly using the calculated Rate / GB column." }
+    ],
+    howItWorksHeading: "How to Buy MTN Data at These Rates",
+    howItWorksSteps: [
+      { step: 1, title: "Pick Your GB Size", desc: "Select your MTN package from the table below." },
+      { step: 2, title: "Enter MTN Number", desc: "Provide the 10-digit MTN Ghana recipient phone number." },
+      { step: 3, title: "Approve MoMo Payment", desc: "Complete payment via Mobile Money and dial *124# after delivery." }
+    ],
+    guidelinesHeading: "Order Tips",
+    guidelines: [
+      "Confirm the recipient SIM is an active MTN Ghana number.",
+      "Keep your order reference handy for tracking."
+    ],
+    faqs: [
+      { question: "How do I check my MTN data balance after buying?", answer: "Dial *124# on your MTN SIM or open the myMTN app." },
+      { question: "Do I need an account to order MTN bundles?", answer: "No. Order directly with Mobile Money without registration." }
+    ],
+    relatedLinks: [
+      { label: "MTN Data Bundles", href: "/mtn-data-bundles", description: "Main MTN data ordering guide." },
+      { label: "How to Buy Cheap MTN Data", href: "/blog/how-to-buy-cheap-mtn-data-bundles-in-ghana", description: "Step-by-step tutorial." },
+      { label: "All Data Bundle Prices", href: "/data-bundle-prices", description: "Compare MTN, Telecel, and AT together." },
+      { label: "MTN 10GB Bundle", href: "/mtn-data-bundles/10gb", description: "View details for our popular 10GB package." }
+    ]
+  },
+
+  // ==========================================
+  // 23. TELECEL DATA PRICES
+  // ==========================================
+  "telecel-data-prices": {
+    slug: "telecel-data-prices",
+    path: "/telecel-data-prices",
+    metaTitle: `Telecel Data Prices in Ghana (10GB to 100GB) | ${SEO_CONFIG.brandName}`,
+    metaDescription: "Compare live Telecel Ghana (formerly Vodafone) data bundle prices from 10GB to 100GB and cost per GB. Order online with Mobile Money.",
+    canonicalUrl: canonicalizeUrl('/telecel-data-prices'),
+    h1: "Telecel Data Prices in Ghana",
+    badge: "TELECEL GHANA PRICE LIST",
+    category: "Telecel Data Bundles",
+    categoryPath: "/telecel-data-bundles",
+    targetCategory: "DATA_BUNDLES",
+    targetTab: "Telecel",
+    priceTableNetwork: "Telecel",
+    leadText: "Browse current Telecel Ghana bulk data bundle prices from 10GB to 100GB with transparent rate per GB.",
+    overviewHeading: "Updated Telecel Ghana Data Bundle Rates",
+    overviewParagraphs: [
+      "Telecel (formerly Vodafone Ghana) bulk packages on DataGhanaNow start at 10GB and scale up to 100GB, making them ideal for routers, remote workers, streaming, and heavy downloads.",
+      "Compare the live Rate / GB column below to choose the best tier for your budget."
+    ],
+    featuresHeading: "Telecel Bulk Bundle Benefits",
+    features: [
+      { title: "Strong Per-GB Value", desc: "Larger Telecel tiers typically lower your effective cost per gigabyte." },
+      { title: "Easy MoMo Payment", desc: "Pay with MTN MoMo, Telecel Cash, or AT Money at checkout." }
+    ],
+    howItWorksHeading: "How to Order Telecel Data",
+    howItWorksSteps: [
+      { step: 1, title: "Select 10GB–100GB", desc: "Pick your Telecel bundle from the live table below." },
+      { step: 2, title: "Enter Telecel Number", desc: "Double-check the 10-digit Telecel recipient phone number." },
+      { step: 3, title: "Confirm Checkout", desc: "Pay with Mobile Money and check your balance via *126# after delivery." }
+    ],
+    guidelinesHeading: "Before Ordering Telecel",
+    guidelines: [
+      "Active Telecel data bundles on DataGhanaNow start from 10GB.",
+      "Ensure the recipient SIM is active on Telecel Ghana."
+    ],
+    faqs: [
+      { question: "What is the smallest Telecel bundle on DataGhanaNow?", answer: "Telecel packages start at 10GB and go up to 100GB." },
+      { question: "How do I check my Telecel data balance?", answer: "Dial *126# or open the Telecel Play app." }
+    ],
+    relatedLinks: [
+      { label: "Telecel Data Bundles", href: "/telecel-data-bundles", description: "Main Telecel Ghana ordering page." },
+      { label: "How to Buy Telecel Data", href: "/blog/how-to-buy-telecel-data-bundles-online-in-ghana", description: "Step-by-step ordering tutorial." },
+      { label: "All Data Bundle Prices", href: "/data-bundle-prices", description: "Compare all three networks." },
+      { label: "Telecel 10GB Bundle", href: "/telecel-data-bundles/10gb", description: "Open dedicated 10GB product page." }
+    ]
+  },
+
+  // ==========================================
+  // 24. AT DATA PRICES
+  // ==========================================
+  "at-data-prices": {
+    slug: "at-data-prices",
+    path: "/at-data-prices",
+    metaTitle: `AT (AirtelTigo) Data Prices in Ghana (1GB to 8GB) | ${SEO_CONFIG.brandName}`,
+    metaDescription: "Compare live AT (AirtelTigo) Ghana data bundle prices from 1GB to 8GB with calculated rate per GB. Buy AT data online using Mobile Money.",
+    canonicalUrl: canonicalizeUrl('/at-data-prices'),
+    h1: "AT Data Prices in Ghana",
+    badge: "AT (AIRTELTIGO) PRICE LIST",
+    category: "AT Data Bundles",
+    categoryPath: "/airteltigo-data-bundles",
+    targetCategory: "DATA_BUNDLES",
+    targetTab: "AirtelTigo",
+    priceTableNetwork: "AirtelTigo",
+    leadText: "Check live AT (formerly AirtelTigo) Ghana data bundle prices and cost per GB across 1GB to 8GB packages.",
+    overviewHeading: "Updated AT (AirtelTigo) Data Bundle Rates",
+    overviewParagraphs: [
+      "AT Ghana packages on DataGhanaNow cover practical everyday sizes from 1GB to 8GB — great for messaging, social apps, emails, and lightweight browsing.",
+      "Tap any package size below to open its product page or click Order to go straight to checkout."
+    ],
+    featuresHeading: "AT Bundle Highlights",
+    features: [
+      { title: "Budget-Friendly Sizes", desc: "Simple tiers from 1GB to 8GB tailored for everyday mobile users." },
+      { title: "No Login Needed", desc: "Enter the recipient AT number and pay directly via Mobile Money." }
+    ],
+    howItWorksHeading: "How to Order AT Data",
+    howItWorksSteps: [
+      { step: 1, title: "Select AT Package", desc: "Choose any active bundle from 1GB to 8GB." },
+      { step: 2, title: "Enter AT Number", desc: "Provide the recipient AT (AirtelTigo) phone number." },
+      { step: 3, title: "Pay With MoMo", desc: "Approve the prompt and dial *124# or *504# to confirm delivery." }
+    ],
+    guidelinesHeading: "Order Notes",
+    guidelines: [
+      "Confirm the recipient SIM belongs to AT (AirtelTigo) Ghana before paying.",
+      "Keep your order reference for live status checks."
+    ],
+    faqs: [
+      { question: "How do I check my AT data balance?", answer: "Dial *124# or *504# on your AT SIM, or check the MyAT app." },
+      { question: "Can I buy AT data using MTN MoMo?", answer: "Yes. Supported Mobile Money wallets work across checkout." }
+    ],
+    relatedLinks: [
+      { label: "AT Data Bundles", href: "/airteltigo-data-bundles", description: "Main AT (AirtelTigo) ordering page." },
+      { label: "How to Buy AT Data", href: "/blog/how-to-buy-airteltigo-data-bundles-online-in-ghana", description: "Step-by-step AT ordering guide." },
+      { label: "All Data Bundle Prices", href: "/data-bundle-prices", description: "Compare MTN, Telecel, and AT." },
+      { label: "Check AT Data Balance", href: "/blog/how-to-check-at-data-balance-in-ghana", description: "Quick USSD balance codes." }
+    ]
+  },
+
+  // ==========================================
+  // 25. NON-EXPIRY DATA BUNDLES
+  // ==========================================
+  "non-expiry-data-bundles": {
+    slug: "non-expiry-data-bundles",
+    path: "/non-expiry-data-bundles",
+    metaTitle: `Non-Expiry Data Bundles in Ghana (MTN, Telecel & AT) | ${SEO_CONFIG.brandName}`,
+    metaDescription: "Buy non-expiry mobile data bundles in Ghana across MTN, Telecel, and AT. Keep your data until fully used and pay easily with Mobile Money.",
+    canonicalUrl: canonicalizeUrl('/non-expiry-data-bundles'),
+    h1: "Non-Expiry Data Bundles in Ghana",
+    badge: "NO DAILY EXPIRATION",
+    category: "Data Bundles",
+    categoryPath: "/data-bundles",
+    targetCategory: "DATA_BUNDLES",
+    targetTab: "MTN",
+    priceTableNetwork: "ALL",
+    leadText: "Shop non-expiry MTN, Telecel, and AT mobile data bundles in Ghana so you stop losing unused gigabytes at midnight or month-end.",
+    overviewHeading: "Why Ghanaians Prefer Non-Expiry Data",
+    overviewParagraphs: [
+      "Standard short-term bundles force you to rush through your gigabytes before a 24-hour, 7-day, or 30-day timer runs out. Non-expiry bundles are designed to stay active on your SIM until you use them up, giving students, families, and remote workers far more predictable value.",
+      "Compare every active MTN, Telecel, and AT package in the live price tables below."
+    ],
+    featuresHeading: "Key Advantages",
+    features: [
+      { title: "Use at Your Own Pace", desc: "Ideal for light browsers, backup SIMs, and students with uneven weekly demand." },
+      { title: "Available Across Major Networks", desc: "Order non-expiry options on MTN, Telecel, and AT in one place." }
+    ],
+    howItWorksHeading: "How to Order Non-Expiry Data",
+    howItWorksSteps: [
+      { step: 1, title: "Select Your Network", desc: "Pick MTN, Telecel, or AT based on reception in your area." },
+      { step: 2, title: "Choose GB Capacity", desc: "Select a bundle from the live table below." },
+      { step: 3, title: "Pay With Mobile Money", desc: "Complete checkout with no login required." }
+    ],
+    guidelinesHeading: "Usage Reminders",
+    guidelines: [
+      "Keep your SIM line active in accordance with telecom operator guidelines.",
+      "Check your remaining balance anytime via *124# (MTN/AT) or *126# (Telecel)."
+    ],
+    faqs: [
+      { question: "Will my non-expiry data vanish after 30 days?", answer: "Non-expiry packages are designed to remain on your line until consumed, subject to standard carrier active-SIM rules." },
+      { question: "Read more about how non-expiry bundles work", answer: "Check our detailed Non-Expiry Data Bundles Explained article in the DataGhanaNow Blog." }
+    ],
+    relatedLinks: [
+      { label: "Non-Expiry Data Explained", href: "/blog/non-expiry-data-bundles-in-ghana-explained", description: "Full guide on saving with non-expiry data." },
+      { label: "Data Bundle Prices", href: "/data-bundle-prices", description: "Compare all active prices per GB." },
+      { label: "MTN Data Bundles", href: "/mtn-data-bundles", description: "Browse 1GB to 100GB MTN options." },
+      { label: "Telecel Data Bundles", href: "/telecel-data-bundles", description: "Browse 10GB to 100GB Telecel options." }
+    ]
+  },
+
+  // ==========================================
+  // 26. BUY DATA WITH MOBILE MONEY
+  // ==========================================
+  "buy-data-with-momo": {
+    slug: "buy-data-with-momo",
+    path: "/buy-data-with-momo",
+    metaTitle: `Buy Data With Mobile Money (MoMo) in Ghana | ${SEO_CONFIG.brandName}`,
+    metaDescription: "Pay for MTN, Telecel, and AT data bundles online in Ghana using Mobile Money (MTN MoMo, Telecel Cash, AT Money). Safe checkout with no login required.",
+    canonicalUrl: canonicalizeUrl('/buy-data-with-momo'),
+    h1: "Buy Data Bundles With Mobile Money in Ghana",
+    badge: "MOMO CHECKOUT GUIDE",
+    category: "Data Bundles",
+    categoryPath: "/data-bundles",
+    targetCategory: "DATA_BUNDLES",
+    targetTab: "MTN",
+    leadText: "Use MTN MoMo, Telecel Cash, or AT Money to purchase mobile data bundles and digital services online safely in Ghana.",
+    overviewHeading: "Simple, Transparent Mobile Money Payments",
+    overviewParagraphs: [
+      "DataGhanaNow supports verified Ghanaian Mobile Money checkout gateways so you can buy data for yourself, family members, or customers anytime without leaving your phone.",
+      "Before you approve any Mobile Money prompt, checkout displays the exact itemized total including any applicable gateway fee."
+    ],
+    featuresHeading: "MoMo Checkout Benefits",
+    features: [
+      { title: "Pay From Any Wallet", desc: "Use MTN MoMo, Telecel Cash, or AT Money on supported payment gateways." },
+      { title: "Order for Someone Else", desc: "Send data to any recipient phone number while paying from your own wallet." },
+      { title: "No PIN Shared Online", desc: "You only enter your Mobile Money PIN inside your telecom operator prompt." }
+    ],
+    howItWorksHeading: "How to Pay With MoMo",
+    howItWorksSteps: [
+      { step: 1, title: "Select Product", desc: "Choose your data bundle or result checker on DataGhanaNow." },
+      { step: 2, title: "Enter Recipient Number", desc: "Type the phone number that should receive the data." },
+      { step: 3, title: "Approve MoMo Prompt", desc: "Select an available gateway, review the total, and confirm on your phone." }
+    ],
+    guidelinesHeading: "Mobile Money Safety Tips",
+    guidelines: [
+      "Never share your MoMo PIN or OTP with anyone.",
+      "Verify the merchant name and GHS amount on the USSD prompt before entering your PIN."
+    ],
+    faqs: [
+      { question: "What if the MoMo prompt does not pop up immediately?", answer: "Check your approvals menu (for example *170# > My Wallet > My Approvals on MTN) and ensure you have cellular signal." },
+      { question: "Can I pay with a different wallet than the recipient network?", answer: "Yes. You can pay from MTN MoMo for a Telecel or AT data bundle, and vice versa." }
+    ],
+    relatedLinks: [
+      { label: "MoMo Payment Tutorial", href: "/blog/how-to-buy-data-bundles-with-momo-in-ghana", description: "Detailed step-by-step Mobile Money guide." },
+      { label: "Safe MoMo Payment Tips", href: "/blog/safe-online-mobile-money-payment-tips-in-ghana", description: "Protect your wallet when paying online." },
+      { label: "Buy Data Without Login", href: "/buy-data-without-login", description: "How guest ordering works." },
+      { label: "Data Bundle Prices", href: "/data-bundle-prices", description: "Compare live bundle pricing." }
+    ]
+  },
+
+  // ==========================================
+  // 27. BUY DATA WITHOUT LOGIN
+  // ==========================================
+  "buy-data-without-login": {
+    slug: "buy-data-without-login",
+    path: "/buy-data-without-login",
+    metaTitle: `Buy Data Bundles Without Login or Registration in Ghana | ${SEO_CONFIG.brandName}`,
+    metaDescription: "Order MTN, Telecel, and AT mobile data bundles online in Ghana without creating an account or logging in. Fast Mobile Money guest checkout.",
+    canonicalUrl: canonicalizeUrl('/buy-data-without-login'),
+    h1: "Buy Data Bundles Without Login in Ghana",
+    badge: "NO REGISTRATION NEEDED",
+    category: "Data Bundles",
+    categoryPath: "/data-bundles",
+    targetCategory: "DATA_BUNDLES",
+    targetTab: "MTN",
+    leadText: "Skip sign-up forms and passwords. Buy MTN, Telecel, and AT data bundles directly on DataGhanaNow as a guest shopper.",
+    overviewHeading: "Fast Guest Ordering Across All Networks",
+    overviewParagraphs: [
+      "When you just need data fast, registering an account gets in the way. On DataGhanaNow, every customer can select a package, enter a phone number, and pay with Mobile Money immediately — no login required.",
+      "Signing in is completely optional and only needed if you want synced multi-device order history or to run an Agent Store reseller link."
+    ],
+    featuresHeading: "Why Guest Checkout Works Better",
+    features: [
+      { title: "Zero Sign-Up Friction", desc: "Go straight from choosing a bundle to Mobile Money checkout." },
+      { title: "Order Reference Provided", desc: "Receive a unique order reference to track status and contact support if needed." }
+    ],
+    howItWorksHeading: "Order in 3 Quick Steps",
+    howItWorksSteps: [
+      { step: 1, title: "Pick Your Bundle", desc: "Open the storefront and choose MTN, Telecel, or AT." },
+      { step: 2, title: "Enter Phone Number", desc: "Type the 10-digit recipient number carefully." },
+      { step: 3, title: "Pay & Save Reference", desc: "Confirm Mobile Money payment and keep your reference number." }
+    ],
+    guidelinesHeading: "Tips for Guest Shoppers",
+    guidelines: [
+      "Screenshot your order reference after payment confirmation.",
+      "Use Order History or WhatsApp support with your reference for any delivery questions."
+    ],
+    faqs: [
+      { question: "Is guest checkout safe without an account?", answer: "Yes. Payments process directly through verified payment gateways and every paid order receives a tracked reference." },
+      { question: "Can I create an account later to become an agent?", answer: "Yes. Anytime you want to start reselling, sign in and open the Agent Store dashboard." }
+    ],
+    relatedLinks: [
+      { label: "How to Track Your Order", href: "/blog/how-to-track-your-data-bundle-order", description: "Understand order statuses and tracking." },
+      { label: "Buy Data With MoMo", href: "/buy-data-with-momo", description: "Learn about Mobile Money checkout." },
+      { label: "Data Bundle Prices", href: "/data-bundle-prices", description: "Browse all active packages." },
+      { label: "Become a Data Reseller", href: "/data-reseller-ghana", description: "Optional reseller storefront program." }
+    ]
+  },
+
+  // ==========================================
+  // 28. DATA RESELLER GHANA (AGENT STORE)
+  // ==========================================
+  "data-reseller-ghana": {
+    slug: "data-reseller-ghana",
+    path: "/data-reseller-ghana",
+    metaTitle: `Become a Data Reseller in Ghana | Agent Store | ${SEO_CONFIG.brandName}`,
+    metaDescription: "Start selling MTN, Telecel, and AT data bundles in Ghana with the DataGhanaNow Agent Store. Get a shareable store link and earn commission on verified sales.",
+    canonicalUrl: canonicalizeUrl('/data-reseller-ghana'),
+    h1: "Become a Data Reseller in Ghana",
+    badge: "AGENT STORE PROGRAM",
+    category: "Agent Store",
+    categoryPath: "/data-reseller-ghana",
+    targetCategory: "STATIC",
+    leadText: "Launch your own mobile data reseller storefront on DataGhanaNow and earn commission selling MTN, Telecel, and AT data bundles.",
+    overviewHeading: "Build Your Digital Data Business With Zero Physical Stock",
+    overviewParagraphs: [
+      "The DataGhanaNow Agent Store helps students, entrepreneurs, WhatsApp group admins, and retail shops sell mobile data bundles online using a personalized shareable link.",
+      "Set your own retail selling prices above wholesale agent rates and let customers pay directly online through Mobile Money checkout."
+    ],
+    featuresHeading: "What Agents Receive",
+    features: [
+      { title: "Personal Shareable Store Link", desc: "Share your branded Agent Store URL across WhatsApp statuses, campus groups, and social media." },
+      { title: "Flexible Retail Markup", desc: "Adjust your selling prices inside the Agent Store dashboard." },
+      { title: "Transparent Commission Tracking", desc: "Track verified customer orders and earned commissions cleanly in one view." }
+    ],
+    howItWorksHeading: "How to Start Selling Data",
+    howItWorksSteps: [
+      { step: 1, title: "Sign In to DataGhanaNow", desc: "Create or sign in to your free account on the storefront." },
+      { step: 2, title: "Open Agent Store", desc: "Register your store name and choose your custom shareable link slug." },
+      { step: 3, title: "Set Your Prices", desc: "Configure your preferred markup across MTN, Telecel, and AT bundles." },
+      { step: 4, title: "Share & Earn", desc: "Share your link with buyers and track verified sales inside your dashboard." }
+    ],
+    guidelinesHeading: "Reseller Best Practices",
+    guidelines: [
+      "Always advise buyers to double-check recipient phone numbers before paying.",
+      "Keep pricing competitive for repeat weekly and monthly customers."
+    ],
+    faqs: [
+      { question: "Who can become a data agent on DataGhanaNow?", answer: "Anyone in Ghana with a smartphone and internet connection can register an Agent Store account." },
+      { question: "Do I need to buy bulk vouchers upfront?", answer: "No. Customers order and pay online through your Agent Store link." }
+    ],
+    relatedLinks: [
+      { label: "Data Reseller Guide", href: "/blog/how-to-become-a-data-reseller-in-ghana", description: "Practical tips for growing your data business." },
+      { label: "Data Bundle Prices", href: "/data-bundle-prices", description: "Compare retail prices across networks." },
+      { label: "Student Saving Tips", href: "/blog/how-students-can-save-money-on-mobile-data-in-ghana", description: "Guide for campus buyers and resellers." },
+      { label: "Contact Support", href: "/contact", description: "Reach out for agent assistance." }
+    ]
+  },
+
+  // ==========================================
+  // 29. FREQUENTLY ASKED QUESTIONS HUB
+  // ==========================================
+  "faqs": {
+    slug: "faqs",
+    path: "/faqs",
+    metaTitle: `Frequently Asked Questions (FAQs) | ${SEO_CONFIG.brandName}`,
+    metaDescription: "Find clear answers about buying MTN, Telecel, and AT data bundles, Mobile Money payments, non-expiry data, WAEC checkers, and order tracking on DataGhanaNow.",
+    canonicalUrl: canonicalizeUrl('/faqs'),
+    h1: "Frequently Asked Questions",
+    badge: "HELP CENTER & FAQS",
+    category: "FAQs",
+    categoryPath: "/faqs",
+    targetCategory: "STATIC",
+    leadText: "Answers to the most common questions about data bundles, Mobile Money checkout, non-expiry validity, WAEC checkers, and reseller accounts.",
+    overviewHeading: "Quick Answers Before You Order",
+    overviewParagraphs: [
+      "Need help ordering MTN, Telecel, or AT data bundles, tracking a recent purchase, or launching an Agent Store? Browse the answers below or contact our support team on WhatsApp."
+    ],
+    featuresHeading: "Popular Help Topics",
+    features: [
+      { title: "Data Pricing & Validity", desc: "Compare live rates per GB and learn how non-expiry bundles work across networks." },
+      { title: "Payments & Tracking", desc: "Learn how Mobile Money prompts, order references, and support checks work." }
+    ],
+    howItWorksHeading: "Still Need Help?",
+    howItWorksSteps: [
+      { step: 1, title: "Check Order History", desc: "Verify your order status using your order reference." },
+      { step: 2, title: "Read Our Tutorials", desc: "Browse step-by-step guides in the Blog & Tutorials section." },
+      { step: 3, title: "Message Support", desc: "Contact customer care via WhatsApp between 7:00 AM and 10:00 PM daily." }
+    ],
+    guidelinesHeading: "Support Tip",
+    guidelines: [
+      "Include your order reference number and recipient phone number whenever contacting support about an order."
+    ],
+    faqs: [
+      { question: "Do I need an account to buy data on DataGhanaNow?", answer: "No. Customers can buy MTN, Telecel, and AT data bundles directly without registering or logging in." },
+      { question: "Which payment methods are supported?", answer: "Payments are processed through verified Ghanaian payment gateways supporting Mobile Money (MTN MoMo, Telecel Cash, AT Money)." },
+      { question: "How do I check my data balance after delivery?", answer: "Dial *124# on MTN, *126# on Telecel, or *124# / *504# on AT (AirtelTigo)." },
+      { question: "What is the smallest Telecel bundle available?", answer: "Active Telecel data bundles on DataGhanaNow start from 10GB and go up to 100GB." },
+      { question: "Do data bundles expire?", answer: "Most bundles listed on DataGhanaNow are non-expiry packages designed to stay active until exhausted, subject to standard carrier active-SIM policies." },
+      { question: "Can I buy data for another person’s phone number?", answer: "Yes. Enter the recipient phone number at checkout while paying from your own Mobile Money wallet." },
+      { question: "What happens if I enter the wrong phone number?", answer: "Data credited to an incorrect phone number cannot be recalled by telecom operators, so always double-check every digit before paying." },
+      { question: "How can I become a data reseller?", answer: "Sign in to DataGhanaNow and open the Agent Store to create your shareable reseller storefront link." }
+    ],
+    relatedLinks: [
+      { label: "Data Bundle Prices", href: "/data-bundle-prices", description: "Compare live MTN, Telecel & AT rates." },
+      { label: "Blog & Tutorials", href: "/blog", description: "Browse all 20 helpful guides and tutorials." },
+      { label: "Contact Us", href: "/contact", description: "Reach customer support on WhatsApp or phone." },
+      { label: "Refund Policy", href: "/refund-policy", description: "Review failed-order resolution policies." }
+    ]
   }
 };
 
-export function getSeoPageData(pathOrSlug: string): SeoPageData | null {
+// Alias redirects for duplicate URLs so search engines consolidate authority cleanly
+export const SEO_ALIAS_REDIRECTS: Record<string, string> = {
+  '/at-data-bundles': '/airteltigo-data-bundles',
+  '/result-checkers': '/results-checker',
+};
+
+export function resolveSeoRedirect(path: string): string | null {
+  const clean = (path || '').replace(/\/+$/, '') || '/';
+  if (SEO_ALIAS_REDIRECTS[clean]) return SEO_ALIAS_REDIRECTS[clean];
+  // Handle /at-data-bundles/:size -> /airteltigo-data-bundles/:size
+  const atBundleMatch = clean.match(/^\/at-data-bundles\/([a-zA-Z0-9.]+)$/);
+  if (atBundleMatch) {
+    return `/airteltigo-data-bundles/${atBundleMatch[1].toLowerCase()}`;
+  }
+  return null;
+}
+
+export function getSeoPageData(pathOrSlug: string, liveBundles?: any[]): SeoPageData | null {
   const clean = pathOrSlug.replace(/^\/+/, '').replace(/\/+$/, '');
   if (!clean || clean === 'index' || clean === 'index.html') {
-    return SEO_PAGES['home'];
+    const home = SEO_PAGES['home'];
+    return home ? { ...home, canonicalUrl: canonicalizeUrl('/') } : null;
   }
-  return SEO_PAGES[clean] || null;
+
+  // Client-side alias handling (mirrors server 301 redirects)
+  const redirectTarget = resolveSeoRedirect(`/${clean}`);
+  const effectiveKey = redirectTarget ? redirectTarget.replace(/^\/+/, '') : clean;
+
+  if (SEO_PAGES[effectiveKey]) {
+    const page = SEO_PAGES[effectiveKey];
+    return { ...page, canonicalUrl: canonicalizeUrl(page.path) };
+  }
+
+  // Individual active bundle SEO pages (/mtn-data-bundles/1gb, /telecel-data-bundles/10gb, etc.)
+  return getBundleSeoPageData(effectiveKey, liveBundles);
+}
+
+export function getAllStaticSeoPaths(): string[] {
+  return Object.values(SEO_PAGES).map((p) => p.path);
+}
+
+export function getAllSitemapSeoPaths(liveBundles?: any[]): string[] {
+  const staticPaths = getAllStaticSeoPaths();
+  const bundlePaths = getAllActiveBundleSeoPaths(liveBundles);
+  return Array.from(new Set([...staticPaths, ...bundlePaths]));
 }

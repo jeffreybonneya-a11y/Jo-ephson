@@ -166,10 +166,70 @@ export default function HomeSeoContent({ onSelectNetwork }: HomeSeoContentProps)
           </div>
         </div>
 
+        {/* Become a Data Agent & Guides Section */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 pt-4 border-t border-slate-800">
+          <div className="rounded-2xl bg-[#0D1527] border border-amber-500/25 p-6 space-y-3">
+            <h3 className="text-lg sm:text-xl font-black text-white tracking-tight">
+              Become a Data Agent in Ghana
+            </h3>
+            <p className="text-sm text-slate-300 leading-relaxed">
+              Launch your own shareable Agent Store link to sell MTN, Telecel, and AT data bundles to classmates, friends, and WhatsApp groups — with commission tracking on verified sales.
+            </p>
+            <div className="flex flex-wrap gap-3 pt-1">
+              <a
+                href="/data-reseller-ghana"
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-xs transition-colors"
+              >
+                <span>Learn About Agent Store</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </a>
+              <a
+                href="/blog/how-to-become-a-data-reseller-in-ghana"
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 font-bold text-xs transition-colors"
+              >
+                <span>Read Reseller Guide</span>
+              </a>
+            </div>
+          </div>
+
+          <div className="rounded-2xl bg-[#0D1527] border border-slate-800 p-6 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-lg sm:text-xl font-black text-white tracking-tight">
+                Helpful Guides &amp; Tutorials
+              </h3>
+              <a href="/blog" className="text-xs font-bold text-amber-400 hover:text-amber-300">
+                View All →
+              </a>
+            </div>
+            <ul className="space-y-2 text-sm">
+              <li>
+                <a href="/blog/how-to-buy-cheap-mtn-data-bundles-in-ghana" className="text-slate-300 hover:text-amber-300 transition-colors">
+                  How to Buy Cheap MTN Data Bundles in Ghana
+                </a>
+              </li>
+              <li>
+                <a href="/blog/mtn-vs-telecel-vs-at-data-prices-in-ghana" className="text-slate-300 hover:text-amber-300 transition-colors">
+                  MTN vs Telecel vs AT Data Prices in Ghana
+                </a>
+              </li>
+              <li>
+                <a href="/blog/how-to-buy-data-bundles-with-momo-in-ghana" className="text-slate-300 hover:text-amber-300 transition-colors">
+                  How to Buy Data Bundles With MoMo in Ghana
+                </a>
+              </li>
+              <li>
+                <a href="/blog/how-to-check-mtn-data-balance-in-ghana" className="text-slate-300 hover:text-amber-300 transition-colors">
+                  How to Check MTN, Telecel &amp; AT Data Balances
+                </a>
+              </li>
+            </ul>
+          </div>
+        </div>
+
         {/* Related Category Links for SEO Crawlers & Shoppers */}
         <div className="space-y-4 pt-4 border-t border-slate-800">
           <h4 className="text-xs font-black uppercase tracking-wider text-slate-400 text-center">
-            Explore Dedicated Ghana Data Guides & Checkers
+            Explore Ghana Data Bundles, Price Lists &amp; Digital Services
           </h4>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             {data.relatedLinks.map((link, idx) => (

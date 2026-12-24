@@ -10,15 +10,20 @@ export interface SeoBundleRow {
   active: boolean;
 }
 
+/**
+ * Verified fallback BASE retail prices (GH₵) synchronized with active Firestore bundle docs.
+ * Final checkout totals may additionally include applicable payment gateway charges
+ * or optional Fast Delivery fees displayed at checkout.
+ */
 export const BASELINE_MTN_BUNDLES: SeoBundleRow[] = [
-  { id: "3L8nooTyvoR7xPJPnRXE", network: "MTN", dataAmount: "1GB", volumeGb: 1, price: 5.00, pricePerGb: "GH₵5.00 / GB", active: true },
-  { id: "vD66q9VuII8KU6zGeF78", network: "MTN", dataAmount: "2GB", volumeGb: 2, price: 11.00, pricePerGb: "GH₵5.50 / GB", active: true },
-  { id: "s0nT7lhxIqqUChcuVJfN", network: "MTN", dataAmount: "3GB", volumeGb: 3, price: 15.00, pricePerGb: "GH₵5.00 / GB", active: true },
-  { id: "4qIkmTP5774nTpGNZhjy", network: "MTN", dataAmount: "4GB", volumeGb: 4, price: 22.00, pricePerGb: "GH₵5.50 / GB", active: true },
-  { id: "5sYYeACsOqAYsR5wNoyq", network: "MTN", dataAmount: "5GB", volumeGb: 5, price: 25.00, pricePerGb: "GH₵5.00 / GB", active: true },
+  { id: "3L8nooTyvoR7xPJPnRXE", network: "MTN", dataAmount: "1GB", volumeGb: 1, price: 4.50, pricePerGb: "GH₵4.50 / GB", active: true },
+  { id: "vD66q9VuII8KU6zGeF78", network: "MTN", dataAmount: "2GB", volumeGb: 2, price: 10.50, pricePerGb: "GH₵5.25 / GB", active: true },
+  { id: "s0nT7lhxIqqUChcuVJfN", network: "MTN", dataAmount: "3GB", volumeGb: 3, price: 14.50, pricePerGb: "GH₵4.83 / GB", active: true },
+  { id: "4qIkmTP5774nTpGNZhjy", network: "MTN", dataAmount: "4GB", volumeGb: 4, price: 19.50, pricePerGb: "GH₵4.88 / GB", active: true },
+  { id: "5sYYeACsOqAYsR5wNoyq", network: "MTN", dataAmount: "5GB", volumeGb: 5, price: 24.50, pricePerGb: "GH₵4.90 / GB", active: true },
   { id: "Lv6VQoxGrfZBYIwMUc7B", network: "MTN", dataAmount: "6GB", volumeGb: 6, price: 30.00, pricePerGb: "GH₵5.00 / GB", active: true },
   { id: "w86WpMignbTe6LU1LqUN", network: "MTN", dataAmount: "8GB", volumeGb: 8, price: 40.00, pricePerGb: "GH₵5.00 / GB", active: true },
-  { id: "JYDyxeAhxqxZhjhM8wIm", network: "MTN", dataAmount: "10GB", volumeGb: 10, price: 50.00, pricePerGb: "GH₵5.00 / GB", active: true },
+  { id: "JYDyxeAhxqxZhjhM8wIm", network: "MTN", dataAmount: "10GB", volumeGb: 10, price: 45.50, pricePerGb: "GH₵4.55 / GB", active: true },
   { id: "37cYQNvCLHh4ldlC2RaU", network: "MTN", dataAmount: "15GB", volumeGb: 15, price: 70.00, pricePerGb: "GH₵4.67 / GB", active: true },
   { id: "aPvKda1VNKRAXOBaqR0L", network: "MTN", dataAmount: "20GB", volumeGb: 20, price: 100.00, pricePerGb: "GH₵5.00 / GB", active: true },
   { id: "Xva5ljNEk38q407pDjPz", network: "MTN", dataAmount: "25GB", volumeGb: 25, price: 110.00, pricePerGb: "GH₵4.40 / GB", active: true },
@@ -40,9 +45,9 @@ export const BASELINE_TELECEL_BUNDLES: SeoBundleRow[] = [
 ];
 
 export const BASELINE_AIRTELTIGO_BUNDLES: SeoBundleRow[] = [
-  { id: "6shKViSkBm1hF4k3D1EE", network: "AirtelTigo", dataAmount: "1GB", volumeGb: 1, price: 5.00, pricePerGb: "GH₵5.00 / GB", active: true },
-  { id: "E5oIDdstaj0w5UeKG8F0", network: "AirtelTigo", dataAmount: "2GB", volumeGb: 2, price: 10.00, pricePerGb: "GH₵5.00 / GB", active: true },
-  { id: "opatulZQFQAD81EJnduC", network: "AirtelTigo", dataAmount: "3GB", volumeGb: 3, price: 15.00, pricePerGb: "GH₵5.00 / GB", active: true },
+  { id: "6shKViSkBm1hF4k3D1EE", network: "AirtelTigo", dataAmount: "1GB", volumeGb: 1, price: 4.50, pricePerGb: "GH₵4.50 / GB", active: true },
+  { id: "E5oIDdstaj0w5UeKG8F0", network: "AirtelTigo", dataAmount: "2GB", volumeGb: 2, price: 9.00, pricePerGb: "GH₵4.50 / GB", active: true },
+  { id: "opatulZQFQAD81EJnduC", network: "AirtelTigo", dataAmount: "3GB", volumeGb: 3, price: 14.00, pricePerGb: "GH₵4.67 / GB", active: true },
   { id: "nuBZqCDIzmAB9KRIuoMl", network: "AirtelTigo", dataAmount: "4GB", volumeGb: 4, price: 20.00, pricePerGb: "GH₵5.00 / GB", active: true },
   { id: "zbm2RpQcSNgsA06C0pCf", network: "AirtelTigo", dataAmount: "5GB", volumeGb: 5, price: 25.00, pricePerGb: "GH₵5.00 / GB", active: true },
   { id: "QtAbGKdkjDbbMndoTsrr", network: "AirtelTigo", dataAmount: "6GB", volumeGb: 6, price: 30.00, pricePerGb: "GH₵5.00 / GB", active: true },

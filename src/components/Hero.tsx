@@ -111,8 +111,16 @@ export default function Hero() {
         <div className="absolute top-1/3 -left-28 w-[400px] h-[400px] bg-blue-900/[0.1] blur-[120px] rounded-full" />
       </div>
 
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 relative z-10 space-y-6">
-        
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 relative z-10 space-y-5">
+        <div className="text-center max-w-3xl mx-auto pt-1 pb-1 space-y-1.5">
+          <h1 className="font-serif text-2xl sm:text-3xl md:text-4xl font-black tracking-tight text-white">
+            Cheap Data Bundles in Ghana
+          </h1>
+          <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+            Affordable MTN, Telecel &amp; AT non-expiry data bundles with Mobile Money — no registration required.
+          </p>
+        </div>
+
         {/* SECTION 2: NEW YELLOW/ORANGE NAVIGATION DASHBOARD (7 Items) */}
         <motion.div
           initial={{ opacity: 0, y: 15 }}

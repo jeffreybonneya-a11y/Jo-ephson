@@ -31,11 +31,17 @@ export default function BrandWordmark({
     >
       <div className="relative inline-flex items-center">
         <ChristmasSantaHatOverlay enabled={showSantaHat} size={size} />
-        <img 
-          src="/dataghananow-logo.png" 
-          alt="DataGhanaNow" 
-          className={`${sizeStyles.height} w-auto object-contain transition-transform duration-200 group-hover:scale-[1.02] transform-gpu drop-shadow-[0_2px_6px_rgba(0,0,0,0.5)]`}
-        />
+        <picture className="inline-flex items-center">
+          <source srcSet="/dataghananow-logo.webp" type="image/webp" />
+          <img
+            src="/dataghananow-logo.png"
+            alt="DataGhanaNow"
+            width={1300}
+            height={564}
+            decoding="async"
+            className={`${sizeStyles.height} w-auto object-contain transition-transform duration-200 group-hover:scale-[1.02] transform-gpu drop-shadow-[0_2px_6px_rgba(0,0,0,0.5)]`}
+          />
+        </picture>
       </div>
 
       {showTagline && (

@@ -210,6 +210,29 @@ export default function BundleList({
   };
 
   useEffect(() => {
+    const scrollToBundleTabs = () => {
+      const doScroll = () => {
+        const el = document.getElementById('bundle-tabs');
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          return true;
+        }
+        return false;
+      };
+      if (!doScroll()) {
+        window.setTimeout(doScroll, 100);
+      }
+      window.setTimeout(doScroll, 280);
+    };
+
+    const resolveNetworkParam = (): string | null => {
+      const netParam = new URLSearchParams(window.location.search).get('network')?.toLowerCase().trim();
+      if (netParam === 'mtn') return 'MTN';
+      if (netParam === 'airteltigo' || netParam === 'at') return 'AirtelTigo';
+      if (netParam === 'telecel') return 'Telecel';
+      return null;
+    };
+
     const handleSelectTabEvent = (e: any) => {
       const tab = e?.detail?.tab;
       if (tab) {
@@ -226,13 +249,21 @@ export default function BundleList({
           setActiveTab("PC Games");
           setActivePCGamesSubTab(tab);
         }
+        if (e?.detail?.scroll) {
+          scrollToBundleTabs();
+        }
       }
     };
+
+    const queryNetwork = resolveNetworkParam();
     const preferredTab = sessionStorage.getItem('preferred_bundle_tab');
     if (preferredTab) {
       sessionStorage.removeItem('preferred_bundle_tab');
-      handleSelectTabEvent({ detail: { tab: preferredTab } });
+      handleSelectTabEvent({ detail: { tab: preferredTab, scroll: Boolean(queryNetwork) || window.location.hash === '#bundle-tabs' } });
+    } else if (queryNetwork) {
+      handleSelectTabEvent({ detail: { tab: queryNetwork, scroll: true } });
     }
+
     window.addEventListener('SELECT_BUNDLE_TAB', handleSelectTabEvent);
     return () => window.removeEventListener('SELECT_BUNDLE_TAB', handleSelectTabEvent);
   }, []);
@@ -779,7 +810,7 @@ export default function BundleList({
         <Tabs
           value={activeTab}
           onValueChange={setActiveTab}
-          className="w-full max-w-6xl mx-auto"
+          className="w-full max-w-6xl mx-auto scroll-mt-20"
           id="bundle-tabs"
         >
           {/* ROYAL NAVIGATION CATEGORY BAR */}

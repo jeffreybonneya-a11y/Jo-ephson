@@ -7,8 +7,16 @@ import dotenv from 'dotenv';
 import fs from 'fs';
 import os from 'os';
 import { createServer as createViteServer } from 'vite';
-import { getSeoPageData } from './src/data/seoPages';
-import { renderSeoHtml } from './src/lib/serverSeoHtml';
+import { getSeoPageData, resolveSeoRedirect } from './src/data/seoPages';
+import { getBlogPostBySlug } from './src/data/blogPosts';
+import { buildRobotsTxt, canonicalizeUrl } from './src/lib/seoConfig';
+import {
+  renderSeoHtml,
+  renderBlogIndexHtml,
+  renderBlogArticleHtml,
+  renderNotFoundHtml,
+  buildDynamicSitemapXml,
+} from './src/lib/serverSeoHtml';
 import { processUssdRequest } from './src/server/ussd';
 import { normalizeGhanaPhone, getGhanaPhoneVariants, phonesMatch } from './src/lib/phoneUtils';
 import { isFcDetailsProduct } from './src/lib/orderDisplay';
@@ -4923,179 +4931,29 @@ app.get('/ads.txt', (req, res) => {
   }
 });
 
-app.get('/robots.txt', (req, res) => {
+app.get('/robots.txt', (_req, res) => {
   res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.setHeader('Cache-Control', 'public, max-age=3600');
   res.setHeader('X-Content-Type-Options', 'nosniff');
-
-  const robotsPath = path.join(process.cwd(), 'public', 'robots.txt');
-  if (fs.existsSync(robotsPath)) {
-    return res.sendFile(robotsPath);
-  }
-
-  res.send(`User-agent: *
-Allow: /
-
-# Private & Administrative Routes
-Disallow: /admin
-Disallow: /api/
-
-# Sitemap Indexing
-Sitemap: https://kingjdeals.site/sitemap.xml`);
+  return res.send(buildRobotsTxt());
 });
 
 // Explicit sitemap routes and trailing slash / extensionless redirects
-app.get(['/sitemap', '/sitemap/'], (req, res) => {
-  res.redirect(301, 'https://kingjdeals.site/sitemap.xml');
+app.get(['/sitemap', '/sitemap/'], (_req, res) => {
+  res.redirect(301, canonicalizeUrl('/sitemap.xml'));
 });
 
-app.get(['/sitemap.xml', '/sitemap.xml/'], (req, res) => {
+app.get(['/sitemap.xml', '/sitemap.xml/'], async (_req, res) => {
   res.setHeader('Content-Type', 'application/xml; charset=utf-8');
-  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.setHeader('Cache-Control', 'public, max-age=3600');
   res.setHeader('X-Content-Type-Options', 'nosniff');
-
-  const sitemapPath = path.join(process.cwd(), 'public', 'sitemap.xml');
-  if (fs.existsSync(sitemapPath)) {
-    return res.sendFile(sitemapPath);
+  try {
+    const liveBundles = await getLiveBundlesForSeo();
+    return res.send(buildDynamicSitemapXml(liveBundles));
+  } catch (err) {
+    console.warn('[Sitemap] Dynamic generation fallback notice:', err);
+    return res.send(buildDynamicSitemapXml());
   }
-
-  const today = new Date().toISOString().split('T')[0];
-  res.send(`<?xml version="1.0" encoding="UTF-8"?>
-<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-  <!-- Homepage -->
-  <url>
-    <loc>https://kingjdeals.site/</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>daily</changefreq>
-    <priority>1.0</priority>
-  </url>
-
-  <!-- Category Hubs -->
-  <url>
-    <loc>https://kingjdeals.site/data-bundles</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>daily</changefreq>
-    <priority>0.9</priority>
-  </url>
-  <url>
-    <loc>https://kingjdeals.site/results-checker</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>daily</changefreq>
-    <priority>0.9</priority>
-  </url>
-  <url>
-    <loc>https://kingjdeals.site/booking-codes</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>daily</changefreq>
-    <priority>0.8</priority>
-  </url>
-  <url>
-    <loc>https://kingjdeals.site/game-coins</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>daily</changefreq>
-    <priority>0.8</priority>
-  </url>
-  <url>
-    <loc>https://kingjdeals.site/pc-games</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>daily</changefreq>
-    <priority>0.8</priority>
-  </url>
-  <url>
-    <loc>https://kingjdeals.site/premium-apps</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>weekly</changefreq>
-    <priority>0.7</priority>
-  </url>
-
-  <!-- Specific Service Pages -->
-  <url>
-    <loc>https://kingjdeals.site/mtn-data-bundles</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>daily</changefreq>
-    <priority>0.9</priority>
-  </url>
-  <url>
-    <loc>https://kingjdeals.site/telecel-data-bundles</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>daily</changefreq>
-    <priority>0.8</priority>
-  </url>
-  <url>
-    <loc>https://kingjdeals.site/airteltigo-data-bundles</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>daily</changefreq>
-    <priority>0.8</priority>
-  </url>
-  <url>
-    <loc>https://kingjdeals.site/wassce-results-checker</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>daily</changefreq>
-    <priority>0.9</priority>
-  </url>
-  <url>
-    <loc>https://kingjdeals.site/bece-results-checker</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>daily</changefreq>
-    <priority>0.8</priority>
-  </url>
-  <url>
-    <loc>https://kingjdeals.site/novdec-results-checker</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>daily</changefreq>
-    <priority>0.8</priority>
-  </url>
-  <url>
-    <loc>https://kingjdeals.site/fc-mobile-points</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>daily</changefreq>
-    <priority>0.8</priority>
-  </url>
-  <url>
-    <loc>https://kingjdeals.site/pubg-mobile-uc</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>daily</changefreq>
-    <priority>0.8</priority>
-  </url>
-  <url>
-    <loc>https://kingjdeals.site/fc-26</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>daily</changefreq>
-    <priority>0.8</priority>
-  </url>
-
-  <!-- Informational and Policy Pages -->
-  <url>
-    <loc>https://kingjdeals.site/about</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>weekly</changefreq>
-    <priority>0.6</priority>
-  </url>
-  <url>
-    <loc>https://kingjdeals.site/contact</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>weekly</changefreq>
-    <priority>0.6</priority>
-  </url>
-  <url>
-    <loc>https://kingjdeals.site/privacy</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>monthly</changefreq>
-    <priority>0.4</priority>
-  </url>
-  <url>
-    <loc>https://kingjdeals.site/terms</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>monthly</changefreq>
-    <priority>0.4</priority>
-  </url>
-  <url>
-    <loc>https://kingjdeals.site/refund-policy</loc>
-    <lastmod>${today}</lastmod>
-    <changefreq>monthly</changefreq>
-    <priority>0.4</priority>
-  </url>
-</urlset>`);
 });
 
 function getValidApkPath(): { path: string; size: number; mtime: Date; filename: string } | null {
@@ -5259,24 +5117,85 @@ async function startServer() {
 
   const isProd = process.env.NODE_ENV === "production" || (typeof __filename !== 'undefined' && __filename.includes('dist'));
 
+  const isSpaPrivateRoute = (p: string) =>
+    p === '/admin' ||
+    p.startsWith('/admin/') ||
+    p.startsWith('/store/') ||
+    p === '/orders' ||
+    p.startsWith('/orders/') ||
+    p === '/order-history' ||
+    p === '/payment-cancelled' ||
+    p.startsWith('/auth') ||
+    p.startsWith('/login');
+
+  const isAssetOrInternalPath = (p: string) =>
+    p.startsWith('/api/') ||
+    p.startsWith('/@') ||
+    p.startsWith('/src/') ||
+    p.startsWith('/node_modules/') ||
+    p.startsWith('/assets/') ||
+    p.startsWith('/images/') ||
+    p.startsWith('/downloads/') ||
+    /\.(js|mjs|ts|tsx|css|map|png|jpg|jpeg|webp|gif|svg|ico|woff2?|ttf|eot|json|xml|txt|apk)$/i.test(p);
+
+  const resolveSsrHtml = async (
+    reqPath: string,
+    template: string
+  ): Promise<{ status: number; html: string } | null> => {
+    const cleanPath = (reqPath || '/').replace(/\/+$/, '') || '/';
+
+    if (cleanPath === '/blog') {
+      return { status: 200, html: renderBlogIndexHtml(template, 'blog') };
+    }
+    if (cleanPath === '/tutorials') {
+      return { status: 200, html: renderBlogIndexHtml(template, 'tutorials') };
+    }
+    if (cleanPath.startsWith('/blog/')) {
+      const slug = cleanPath.slice('/blog/'.length);
+      const post = getBlogPostBySlug(slug);
+      if (post) {
+        return { status: 200, html: renderBlogArticleHtml(template, post) };
+      }
+      return { status: 404, html: renderNotFoundHtml(template, reqPath) };
+    }
+
+    const liveBundles = await getLiveBundlesForSeo();
+    const seo = getSeoPageData(cleanPath, liveBundles);
+    if (seo) {
+      return { status: 200, html: renderSeoHtml(template, seo, liveBundles) };
+    }
+
+    if (!isSpaPrivateRoute(cleanPath) && !isAssetOrInternalPath(cleanPath)) {
+      return { status: 404, html: renderNotFoundHtml(template, reqPath) };
+    }
+
+    return null;
+  };
+
   if (!isProd) {
     const vite = await createViteServer({ server: { middlewareMode: true }, appType: "spa" });
-    
-    // SEO Routes Middleware in Development
+
+    // SEO Routes, 301 Alias Redirects, Blog SSR & Genuine 404 Middleware in Development
     app.use(async (req, res, next) => {
       if (req.method !== 'GET') return next();
-      const seo = getSeoPageData(req.path);
-      if (!seo) return next();
+      if (isAssetOrInternalPath(req.path)) return next();
+
+      const redirectTarget = resolveSeoRedirect(req.path);
+      if (redirectTarget) {
+        return res.redirect(301, redirectTarget);
+      }
+
       try {
         const indexPath = path.join(process.cwd(), 'index.html');
         if (fs.existsSync(indexPath)) {
           let template = fs.readFileSync(indexPath, 'utf8');
           template = await vite.transformIndexHtml(req.url, template);
-          const liveBundles = await getLiveBundlesForSeo();
-          const html = renderSeoHtml(template, seo, liveBundles);
-          res.setHeader('Content-Type', 'text/html; charset=utf-8');
-          res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-          return res.status(200).send(html);
+          const rendered = await resolveSsrHtml(req.path, template);
+          if (rendered) {
+            res.setHeader('Content-Type', 'text/html; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+            return res.status(rendered.status).send(rendered.html);
+          }
         }
       } catch (err) {
         console.warn("[Dev SEO Route Middleware Error]", err);
@@ -5290,21 +5209,14 @@ async function startServer() {
     app.use(express.static(distPath));
     app.get('*', async (req, res) => {
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-      const seo = getSeoPageData(req.path);
+
+      const redirectTarget = resolveSeoRedirect(req.path);
+      if (redirectTarget) {
+        return res.redirect(301, redirectTarget);
+      }
+
       const indexPath = path.join(distPath, 'index.html');
       const fileExists = fs.existsSync(indexPath);
-
-      if (seo && fileExists) {
-        try {
-          const template = fs.readFileSync(indexPath, 'utf8');
-          const liveBundles = await getLiveBundlesForSeo();
-          const html = renderSeoHtml(template, seo, liveBundles);
-          res.setHeader('Content-Type', 'text/html; charset=utf-8');
-          return res.status(200).send(html);
-        } catch (err) {
-          console.error("[Prod SEO Serve Error]", err);
-        }
-      }
 
       if (!fileExists) {
         console.error("[Production HTML Fallback Error] dist/index.html missing at path:", indexPath);
@@ -5313,6 +5225,19 @@ async function startServer() {
           error: "Service Unavailable: Application build output missing (dist/index.html). Please run 'npm run build'.",
           timestamp: new Date().toISOString()
         });
+      }
+
+      if (!isAssetOrInternalPath(req.path)) {
+        try {
+          const template = fs.readFileSync(indexPath, 'utf8');
+          const rendered = await resolveSsrHtml(req.path, template);
+          if (rendered) {
+            res.setHeader('Content-Type', 'text/html; charset=utf-8');
+            return res.status(rendered.status).send(rendered.html);
+          }
+        } catch (err) {
+          console.error("[Prod SEO Serve Error]", err);
+        }
       }
 
       res.sendFile(indexPath, (err) => {
