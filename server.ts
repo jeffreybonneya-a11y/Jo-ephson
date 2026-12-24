@@ -12,6 +12,7 @@ import { renderSeoHtml } from './src/lib/serverSeoHtml';
 import { processUssdRequest } from './src/server/ussd';
 import { normalizeGhanaPhone, getGhanaPhoneVariants, phonesMatch } from './src/lib/phoneUtils';
 import { isFcDetailsProduct } from './src/lib/orderDisplay';
+import { deriveBundleNetwork, formatBundleOrderTitle, hasConflictingBundleNetwork } from './src/lib/bundleNetwork';
 import { getPcGameCatalogItem, isPcGameIdentifier } from './src/lib/pcGamesCatalog';
 import {
     DEFAULT_PAYMENT_GATEWAY_AVAILABILITY,
@@ -868,12 +869,13 @@ async function calculateAuthoritativePrice(params: {
         }
     }
 
-    if (!bundleDoc) {
+    if (!bundleDoc && params.bundleId) {
         try {
-            const cRef = clientCollection(serverClientDb, 'bundles');
-            const q = clientQuery(cRef, clientWhere('network', '==', params.recipientNetwork), clientLimit(50));
-            const snap = await clientGetDocs(q);
-            const found = snap.docs.find(d => d.id === params.bundleId || (d.data().name && params.bundleId && d.data().name.includes(params.bundleId)));
+            const allBundles = await serverFirestoreOps.listCollection('bundles', 500);
+            const found = allBundles.find(d => {
+                const data = d.data() || {};
+                return d.id === params.bundleId || (data.name && String(data.name).includes(params.bundleId!));
+            });
             if (found) {
                 bundleDoc = found.data();
             }
@@ -887,14 +889,16 @@ async function calculateAuthoritativePrice(params: {
         }
     }
 
+    const resolvedNetwork = deriveBundleNetwork(bundleDoc, params.recipientNetwork);
+
     if (bundleDoc) {
         basePrice = Number(bundleDoc.price) || 0;
         wholesalePrice = Number(bundleDoc.wholesalePrice || bundleDoc.price) || basePrice;
         bundleName = bundleDoc.name || bundleDoc.dataAmount || "";
         dataAmount = bundleDoc.dataAmount || "";
-        category = bundleDoc.category || params.recipientNetwork;
+        category = bundleDoc.category || resolvedNetwork;
     } else {
-        bundleName = params.bundleId || params.recipientNetwork;
+        bundleName = params.bundleId || resolvedNetwork;
         basePrice = 0;
     }
 
@@ -904,7 +908,7 @@ async function calculateAuthoritativePrice(params: {
         const hcSnap = await getFirestoreDoc('settings', 'hidden_charges');
         if (hcSnap && hcSnap.exists) {
             const hc = hcSnap.data();
-            const net = params.recipientNetwork.toUpperCase();
+            const net = resolvedNetwork.toUpperCase();
             if (params.agentId) {
                 if (bundleDoc?.wholesaleHiddenFee != null) {
                     hiddenFee = Number(bundleDoc.wholesaleHiddenFee);
@@ -948,11 +952,11 @@ async function calculateAuthoritativePrice(params: {
         agentProfit = Math.max(0, agentPrice - wholesalePrice);
     }
 
-    // Fast Delivery calculation
+    // Fast Delivery calculation (strictly gated by resolved authoritative network)
     const isAgent = Boolean(params.agentId);
     const fdResult = await verifyFastDeliverySettings({
         requestedFastDelivery: params.isFastDelivery,
-        network: params.recipientNetwork,
+        network: resolvedNetwork,
         isAgent: isAgent,
         basePrice: basePrice
     });
@@ -961,6 +965,7 @@ async function calculateAuthoritativePrice(params: {
 
     return {
         bundleDoc,
+        resolvedNetwork,
         basePrice: fdResult.basePrice,
         fastDelivery: fdResult.isFastDelivery,
         fastDeliveryFee: fdResult.fastDeliveryFee,
@@ -994,8 +999,8 @@ app.post('/api/orders/create', async (req, res) => {
             customerName: providedName
         } = req.body;
 
-        if (!recipientNetwork) {
-            return res.status(400).json({ success: false, error: 'recipientNetwork is required' });
+        if (!recipientNetwork && !bundleId) {
+            return res.status(400).json({ success: false, error: 'bundleId or recipientNetwork is required' });
         }
 
         const normalizedPaymentMethod = String(paymentMethod || 'paystack').trim().toLowerCase();
@@ -1010,12 +1015,32 @@ app.post('/api/orders/create', async (req, res) => {
             }
         }
 
+        const pricing = await calculateAuthoritativePrice({
+            bundleId,
+            recipientNetwork: String(recipientNetwork || ''),
+            isFastDelivery: Boolean(fastDelivery),
+            agentId
+        });
+
+        if (pricing.bundleDoc && recipientNetwork && hasConflictingBundleNetwork(pricing.bundleDoc, recipientNetwork)) {
+            return res.status(400).json({
+                success: false,
+                code: 'NETWORK_MISMATCH',
+                error: 'Selected network does not match the selected bundle. Please close checkout and select another bundle.',
+            });
+        }
+
+        const authoritativeNetwork = pricing.resolvedNetwork || deriveBundleNetwork(null, recipientNetwork);
+        if (!authoritativeNetwork) {
+            return res.status(400).json({ success: false, error: 'recipientNetwork is required' });
+        }
+
         const serviceId = determineServiceId({
-            recipientNetwork,
+            recipientNetwork: authoritativeNetwork,
             serviceType: req.body.serviceType,
             bookingCodeId: req.body.bookingCodeId,
             metadata: req.body.metadata,
-            bundleName: req.body.bundleName || req.body.bundle,
+            bundleName: pricing.bundleName || req.body.bundleName || req.body.bundle,
             bundleId
         });
         const stocked = await isServiceStocked(serviceId);
@@ -1029,11 +1054,11 @@ app.post('/api/orders/create', async (req, res) => {
 
         const cleanPhone = (recipientPhone || '').replace(/[^0-9]/g, '').trim();
         const isPcGameOrder = isPcGameIdentifier({
-            recipientNetwork,
+            recipientNetwork: authoritativeNetwork,
             serviceType: req.body.serviceType,
             bundleId,
         });
-        const isGame = recipientNetwork.includes('FC Mobile') || recipientNetwork.includes('PUBG');
+        const isGame = authoritativeNetwork.includes('FC Mobile') || authoritativeNetwork.includes('PUBG');
         
         if (!isGame && (!cleanPhone || !/^0[0-9]{9}$/.test(cleanPhone))) {
             return res.status(400).json({
@@ -1041,13 +1066,6 @@ app.post('/api/orders/create', async (req, res) => {
                 error: 'Phone must start with 0 and be 10 digits total (e.g., 05XXXXXXXX)'
             });
         }
-
-        const pricing = await calculateAuthoritativePrice({
-            bundleId,
-            recipientNetwork,
-            isFastDelivery: isPcGameOrder ? false : Boolean(fastDelivery),
-            agentId
-        });
 
         if (isPcGameOrder) {
             if (!pricing.bundleDoc) {
@@ -1092,14 +1110,15 @@ app.post('/api/orders/create', async (req, res) => {
 
         const orderBundleTitle = isPcGameOrder
             ? (pricing.bundleName || 'PC Game')
-            : (pricing.bundleName ? `${recipientNetwork} ${pricing.bundleName}` : `${recipientNetwork} Bundle`);
+            : formatBundleOrderTitle(authoritativeNetwork, pricing.bundleName, pricing.dataAmount);
         const allowsFcDetails = !isPcGameOrder && isFcDetailsProduct({
-            network: recipientNetwork,
+            network: authoritativeNetwork,
             category: pricing.category,
             bundle: orderBundleTitle,
         });
         const cleanFcUserId = allowsFcDetails && fcUserId ? String(fcUserId).trim().slice(0, 120) : '';
         const cleanFcUsername = allowsFcDetails && fcUsername ? String(fcUsername).trim().slice(0, 120) : '';
+        const finalOrderNetwork = isPcGameOrder ? "PC Games" : authoritativeNetwork;
 
         const serializableOrderData: any = {
             id: orderId,
@@ -1108,7 +1127,7 @@ app.post('/api/orders/create', async (req, res) => {
             orderAccessToken: orderAccessToken,
             email: customerEmail,
             phone: cleanPhone || "",
-            network: isPcGameOrder ? "PC Games" : recipientNetwork,
+            network: finalOrderNetwork,
             bundle: orderBundleTitle,
             ...(isPcGameOrder ? { bundleName: orderBundleTitle, category: pricing.category || 'PC Games', serviceType: 'pc_games', customerPhone: cleanPhone || "" } : {}),
             bundleId: bundleId || "",
@@ -1154,7 +1173,7 @@ app.post('/api/orders/create', async (req, res) => {
                     name: customerName,
                     email: customerEmail,
                     phone: cleanPhone,
-                    network: recipientNetwork
+                    network: finalOrderNetwork
                 },
                 wholesale_price: pricing.wholesalePrice,
                 agent_price: pricing.agentPrice,
@@ -1196,7 +1215,7 @@ app.post('/api/orders/create', async (req, res) => {
             amount: pricing.finalAmount,
             customerEmail,
             customerPhone: cleanPhone,
-            network: recipientNetwork,
+            network: finalOrderNetwork,
             bundle: serializableOrderData.bundle,
             persistedToFirestore,
             orderDocData: serializableOrderData,

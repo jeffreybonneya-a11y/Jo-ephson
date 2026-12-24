@@ -9,6 +9,7 @@ import { openPaystackPopup } from "@/src/lib/paystack";
 import { useServiceStatus } from "@/src/hooks/useServiceStatus";
 import { getServiceIdForProduct } from "@/src/lib/serviceStatus";
 import { isFcDetailsNetwork } from "@/src/lib/orderDisplay";
+import { normalizeBundleNetwork, formatBundleOrderTitle } from "@/src/lib/bundleNetwork";
 import PaymentMethodSelector from "@/src/components/PaymentMethodSelector";
 import MoolrePaymentModal from "@/src/components/MoolrePaymentModal";
 import type { PaymentGatewayChoice, MoolreInitPayload } from "@/src/lib/moolre";
@@ -23,13 +24,6 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import {
   Dialog,
   DialogContent,
@@ -209,11 +203,15 @@ export default function CheckoutForm({
     return () => unsubFast();
   }, []);
 
+  const lockedNetwork = bundle
+    ? normalizeBundleNetwork(bundle.network, bundle.category)
+    : "";
+
   useEffect(() => {
     if (bundle) {
-      setIsFastDelivery(bundle.network === "MTN" && !!bundle.fastDelivery);
+      setIsFastDelivery(lockedNetwork === "MTN" && !!bundle.fastDelivery);
     }
-  }, [bundle]);
+  }, [bundle, lockedNetwork]);
 
   useEffect(() => {
     const unsub = onSnapshot(doc(db, "settings", "hidden_charges"), (docSnap) => {
@@ -246,26 +244,12 @@ export default function CheckoutForm({
   } = useForm<z.infer<typeof formSchema>>({
     resolver: zodResolver(formSchema),
     defaultValues: {
-      recipientNetwork:
-        bundle?.network &&
-        [
-          "MTN",
-          "Telecel",
-          "AirtelTigo",
-          "FC Mobile",
-          "FC Mobile Points",
-          "FC Mobile Silver",
-          "PUBG Mobile",
-          "PUBG Mobile UC",
-          "PC Games",
-        ].includes(bundle.network)
-          ? bundle.network
-          : "MTN",
+      recipientNetwork: lockedNetwork || "MTN",
       amountSent: bundle?.price || 0,
     },
   });
 
-  const watchNetwork = watch("recipientNetwork");
+  const effectiveNetwork = lockedNetwork || watch("recipientNetwork") || "MTN";
   const { isOutOfStock, getServiceName } = useServiceStatus();
   const {
     isChecking: isCheckingPayments,
@@ -279,7 +263,8 @@ export default function CheckoutForm({
   const activeServiceId = bundle
     ? getServiceIdForProduct({
         ...bundle,
-        recipientNetwork: watchNetwork || bundle.network,
+        network: effectiveNetwork,
+        recipientNetwork: effectiveNetwork,
       })
     : null;
   const isServiceUnavailable = activeServiceId ? isOutOfStock(activeServiceId) : false;
@@ -293,33 +278,29 @@ export default function CheckoutForm({
   const amountStr = String(bundle?.dataAmount || bundle?.name || "");
   const gbMatch = amountStr.match(/(\d+(?:\.\d+)?)\s*GB/i);
   const gbValue = gbMatch ? parseFloat(gbMatch[1]) : 0;
-  const isTelecel1to5 = bundle?.network === "Telecel" && gbValue >= 1 && gbValue <= 5;
+  const isTelecel1to5 = effectiveNetwork === "Telecel" && gbValue >= 1 && gbValue <= 5;
 
   const isGame =
-    watchNetwork === "FC Mobile Points" ||
-    watchNetwork === "FC Mobile Silver" ||
-    watchNetwork === "FC Mobile" ||
-    watchNetwork === "PUBG Mobile" ||
-    watchNetwork === "PUBG Mobile UC";
+    effectiveNetwork === "FC Mobile Points" ||
+    effectiveNetwork === "FC Mobile Silver" ||
+    effectiveNetwork === "FC Mobile" ||
+    effectiveNetwork === "PUBG Mobile" ||
+    effectiveNetwork === "PUBG Mobile UC";
 
   const isFC =
-    watchNetwork === "FC Mobile Points" ||
-    watchNetwork === "FC Mobile Silver" ||
-    watchNetwork === "FC Mobile";
+    effectiveNetwork === "FC Mobile Points" ||
+    effectiveNetwork === "FC Mobile Silver" ||
+    effectiveNetwork === "FC Mobile";
 
-  const isPCGameBundle =
-    watchNetwork === "PC Games" || bundle?.network === "PC Games";
+  const isPCGameBundle = effectiveNetwork === "PC Games";
 
   // Context check: Wholesale vs Retail
   const isAgentStorePurchase = !!agentContext;
   const isWholesaleContext = isAgentStorePurchase || isAgentBuyingFromOwnStore || isAgentBuyingOnHomePage || isAgentUser;
 
-  const isMTN = bundle?.network === "MTN" || watchNetwork === "MTN";
-  const isTelecel = bundle?.network === "Telecel" || watchNetwork === "Telecel";
-  const isAirtelTigo =
-    bundle?.network === "AirtelTigo" ||
-    (bundle?.network as string) === "AT" ||
-    watchNetwork === "AirtelTigo";
+  const isMTN = effectiveNetwork === "MTN";
+  const isTelecel = effectiveNetwork === "Telecel";
+  const isAirtelTigo = effectiveNetwork === "AirtelTigo";
 
   let networkHiddenCharge = 0;
 
@@ -377,24 +358,11 @@ export default function CheckoutForm({
   }, [bundle?.id, bundle?.network, setValue]);
 
   useEffect(() => {
-    if (
-      bundle &&
-      [
-        "MTN",
-        "Telecel",
-        "AirtelTigo",
-        "FC Mobile",
-        "FC Mobile Points",
-        "FC Mobile Silver",
-        "PUBG Mobile",
-        "PUBG Mobile UC",
-        "PC Games",
-      ].includes(bundle.network)
-    ) {
-      setValue("recipientNetwork", bundle.network);
+    if (bundle && lockedNetwork) {
+      setValue("recipientNetwork", lockedNetwork);
       setValue("amountSent", bundle.price);
     }
-  }, [bundle, setValue]);
+  }, [bundle, lockedNetwork, setValue]);
 
   useEffect(() => {
     if (profile?.phoneNumber) {
@@ -495,15 +463,16 @@ export default function CheckoutForm({
       const capturedRef = typeof window !== 'undefined'
         ? (localStorage.getItem('dgn_referred_by') || sessionStorage.getItem('dgn_referred_by') || profile?.referredBy || '')
         : (profile?.referredBy || '');
-      const isPcGame = data.recipientNetwork === 'PC Games' || bundle.network === 'PC Games';
-      const includeFcFields = !isPcGame && isFcDetailsNetwork(data.recipientNetwork);
+      const orderNetwork = lockedNetwork || normalizeBundleNetwork(data.recipientNetwork);
+      const isPcGame = orderNetwork === 'PC Games';
+      const includeFcFields = !isPcGame && isFcDetailsNetwork(orderNetwork);
       const cleanFcUserId = includeFcFields ? String(data.fcUserId || "").trim() : "";
       const cleanFcUsername = includeFcFields ? String(data.fcUsername || "").trim() : "";
       setMoolreBasePayload({
         productType: isPcGame ? 'pc_game' : 'data',
         bundleId: bundle.id,
         recipientPhone: cleanPhone,
-        recipientNetwork: isPcGame ? 'PC Games' : data.recipientNetwork,
+        recipientNetwork: isPcGame ? 'PC Games' : orderNetwork,
         fastDelivery: isPcGame ? false : Boolean(isFastDeliveryPermitted && isFastDelivery),
         ...(cleanFcUserId ? { fcUserId: cleanFcUserId } : {}),
         ...(cleanFcUsername ? { fcUsername: cleanFcUsername } : {}),
@@ -550,7 +519,8 @@ export default function CheckoutForm({
 
       const isFastDeliveryActive = Boolean(isFastDeliveryPermitted && isFastDelivery);
 
-      const includeFcFields = isFcDetailsNetwork(data.recipientNetwork);
+      const orderNetwork = lockedNetwork || normalizeBundleNetwork(data.recipientNetwork);
+      const includeFcFields = isFcDetailsNetwork(orderNetwork);
       const cleanFcUserId = includeFcFields ? String(data.fcUserId || "").trim() : "";
       const cleanFcUsername = includeFcFields ? String(data.fcUsername || "").trim() : "";
 
@@ -561,7 +531,7 @@ export default function CheckoutForm({
         body: JSON.stringify({
           bundleId: bundle.id,
           recipientPhone: cleanPhone,
-          recipientNetwork: data.recipientNetwork,
+          recipientNetwork: orderNetwork,
           paymentMethod: 'momo_direct',
           fastDelivery: isFastDeliveryActive,
           ...(cleanFcUserId ? { fcUserId: cleanFcUserId } : {}),
@@ -657,7 +627,8 @@ export default function CheckoutForm({
 
       const isFastDeliveryActive = Boolean(isFastDeliveryPermitted && isFastDelivery);
 
-      const includeFcFields = isFcDetailsNetwork(data.recipientNetwork);
+      const orderNetwork = lockedNetwork || normalizeBundleNetwork(data.recipientNetwork);
+      const includeFcFields = isFcDetailsNetwork(orderNetwork);
       const cleanFcUserId = includeFcFields ? String(data.fcUserId || "").trim() : "";
       const cleanFcUsername = includeFcFields ? String(data.fcUsername || "").trim() : "";
 
@@ -668,7 +639,7 @@ export default function CheckoutForm({
         body: JSON.stringify({
           bundleId: bundle.id,
           recipientPhone: cleanPhone,
-          recipientNetwork: data.recipientNetwork,
+          recipientNetwork: orderNetwork,
           paymentMethod: 'paystack',
           fastDelivery: isFastDeliveryActive,
           ...(cleanFcUserId ? { fcUserId: cleanFcUserId } : {}),
@@ -770,14 +741,14 @@ export default function CheckoutForm({
             fastDelivery: isFastDeliveryActive,
             fastDeliveryFee: isFastDeliveryActive ? applicableFastDeliveryFee : 0,
             ...(isFastDeliveryActive ? { fastDeliveryType: fastDeliveryScopeType } : {}),
-            network: data.recipientNetwork,
+            network: lockedNetwork || data.recipientNetwork,
             basePrice: applicableBasePrice,
             isAgentOrder: isAgentOrderScope,
             metadata: {
               fastDelivery: isFastDeliveryActive,
               fastDeliveryFee: isFastDeliveryActive ? applicableFastDeliveryFee : 0,
               ...(isFastDeliveryActive ? { fastDeliveryType: fastDeliveryScopeType } : {}),
-              network: data.recipientNetwork,
+              network: lockedNetwork || data.recipientNetwork,
               basePrice: applicableBasePrice,
               isAgentOrder: isAgentOrderScope,
             }
@@ -1347,7 +1318,7 @@ export default function CheckoutForm({
                       {isPCGameBundle ? "PC Game" : "Bundle"}
                     </p>
                     <p className="font-black text-foreground dark:text-white text-sm sm:text-lg leading-none">
-                      {bundle.name}
+                      {bundle.name || bundle.dataAmount}
                     </p>
                   </div>
                   <div className="text-right">
@@ -1450,11 +1421,7 @@ export default function CheckoutForm({
                 </div>
 
                 <div className="grid grid-cols-1 gap-3 sm:gap-6">
-                  {watchNetwork === "FC Mobile Points" ||
-                  watchNetwork === "FC Mobile Silver" ||
-                  watchNetwork === "FC Mobile" ||
-                  watchNetwork === "PUBG Mobile" ||
-                  watchNetwork === "PUBG Mobile UC" ? (
+                  {isGame ? (
                     <>
                       <div className="space-y-1">
                         <Label
@@ -1527,7 +1494,7 @@ export default function CheckoutForm({
                         )}
                       </div>
 
-                      {isPCGameBundle ? (
+                      {isPCGameBundle && (
                         <div className="space-y-1">
                           <Label
                             className="text-[8px] sm:text-[10px] font-black uppercase tracking-[0.2em] text-slate-400 dark:text-slate-500 ml-1"
@@ -1537,43 +1504,6 @@ export default function CheckoutForm({
                           <div className="rounded-lg sm:rounded-[1.25rem] h-11 sm:h-14 px-4 bg-slate-50 dark:bg-slate-900 border-2 border-slate-100 dark:border-slate-800 flex items-center font-black text-sm sm:text-lg text-foreground">
                             PC Games
                           </div>
-                        </div>
-                      ) : (
-                        <div className="space-y-1">
-                          <Label
-                            htmlFor="recipientNetwork"
-                            className="text-[8px] sm:text-[10px] font-black uppercase tracking-[0.2em] text-slate-400 dark:text-slate-500 ml-1"
-                          >
-                            Network
-                          </Label>
-                          <Select
-                            defaultValue={bundle.network}
-                            value={watchNetwork}
-                            onValueChange={(v) =>
-                              setValue(
-                                "recipientNetwork",
-                                v as "MTN" | "Telecel" | "AirtelTigo",
-                              )
-                            }
-                          >
-                            <SelectTrigger className="rounded-lg sm:rounded-[1.25rem] h-11 sm:h-14 bg-slate-50 dark:bg-slate-900 border-2 border-slate-100 dark:border-slate-800 focus:border-primary/50 font-black text-sm sm:text-lg text-foreground">
-                              <SelectValue placeholder="Network" />
-                            </SelectTrigger>
-                            <SelectContent className="rounded-xl border-2 dark:bg-slate-950 dark:border-slate-800">
-                              <SelectItem value="MTN" className="font-black">
-                                MTN
-                              </SelectItem>
-                              <SelectItem value="Telecel" className="font-black">
-                                Telecel
-                              </SelectItem>
-                              <SelectItem
-                                value="AirtelTigo"
-                                className="font-black"
-                              >
-                                AirtelTigo
-                              </SelectItem>
-                            </SelectContent>
-                          </Select>
                         </div>
                       )}
                     </>
@@ -1706,9 +1636,9 @@ export default function CheckoutForm({
         isOpen={moolreModalOpen}
         onClose={() => setMoolreModalOpen(false)}
         productLabel={
-          bundle?.network === 'PC Games'
+          effectiveNetwork === 'PC Games'
             ? (bundle?.name || 'PC Game')
-            : `${bundle?.network || ''} ${bundle?.name || ''}`.trim()
+            : formatBundleOrderTitle(effectiveNetwork || bundle?.network || '', bundle?.name, bundle?.dataAmount)
         }
         displayAmount={finalAmountToCharge}
         initialPhone={savedFormData?.recipientPhone || ''}
