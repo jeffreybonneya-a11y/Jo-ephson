@@ -3489,6 +3489,7 @@ async function incrementAdminAgentProfitBalance(
 const serverAdminOrderOps = {
     getDoc: getAdminFirestoreDoc,
     patchDoc: patchAdminFirestoreDoc,
+    upsertDoc: upsertAdminFirestoreDoc,
     incrementAgentProfit: incrementAdminAgentProfitBalance,
 };
 
@@ -3630,15 +3631,58 @@ async function handleAdminUpdateOrderStatus(req: express.Request, res: express.R
                 console.warn(`[Admin Order Status] efootballOrders sync notice for ${orderId}:`, efErr?.message || efErr);
             }
 
-            // Handle Agent Access Unlock / Relock
+            // Handle Agent Access Unlock / Relock (upsert so missing users/{uid} docs never fail with 5 NOT_FOUND)
             let agentUnlocked = false;
             let agentRelocked = false;
             const targetUserId = String(existingData.userId || '').trim();
             if (targetUserId && (agentUnlockAction === 'grant' || (requestedStatus === 'delivered' && isAgentUnlockOrderDoc(existingData)))) {
-                await serverAdminOrderOps.patchDoc('users', targetUserId, { isAgent: true }, idToken);
+                const userSnap = await serverAdminOrderOps.getDoc('users', targetUserId, idToken).catch(() => ({ exists: false, data: {} }));
+                if (userSnap && userSnap.exists) {
+                    await serverAdminOrderOps.upsertDoc(
+                        'users',
+                        targetUserId,
+                        { isAgent: true, updatedAt: { __firestoreTimestamp: nowIso } },
+                        idToken
+                    );
+                } else {
+                    const rawEmail = String(existingData.email || '').trim();
+                    const fallbackEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)
+                        ? rawEmail
+                        : `agent-${targetUserId.slice(0, 12)}@dataghananow.com`;
+                    const fallbackName =
+                        String(existingData.customerName || existingData.agentName || existingData.agent_name || '').trim() ||
+                        (fallbackEmail.includes('@') ? fallbackEmail.split('@')[0] : 'Agent Customer');
+                    const fallbackPhone = String(existingData.phone || '').trim();
+                    await serverAdminOrderOps.upsertDoc(
+                        'users',
+                        targetUserId,
+                        {
+                            uid: targetUserId,
+                            id: targetUserId,
+                            email: fallbackEmail,
+                            fullName: fallbackName,
+                            displayName: fallbackName,
+                            ...(fallbackPhone ? { phoneNumber: fallbackPhone } : {}),
+                            role: 'user',
+                            isAgent: true,
+                            walletBalance: 0,
+                            createdAt: { __firestoreTimestamp: nowIso },
+                            updatedAt: { __firestoreTimestamp: nowIso },
+                        },
+                        idToken
+                    );
+                }
                 agentUnlocked = true;
             } else if (targetUserId && agentUnlockAction === 'relock') {
-                await serverAdminOrderOps.patchDoc('users', targetUserId, { isAgent: false }, idToken);
+                const userSnap = await serverAdminOrderOps.getDoc('users', targetUserId, idToken).catch(() => ({ exists: false, data: {} }));
+                if (userSnap && userSnap.exists) {
+                    await serverAdminOrderOps.upsertDoc(
+                        'users',
+                        targetUserId,
+                        { isAgent: false, updatedAt: { __firestoreTimestamp: nowIso } },
+                        idToken
+                    );
+                }
                 agentRelocked = true;
             }
 

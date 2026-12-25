@@ -1910,6 +1910,10 @@ export default function AdminDashboard() {
   };
 
   const handleRelockStore = async (userId: string, orderId?: string) => {
+    if (orderId && updatingOrderIds[orderId]) return;
+    if (orderId) {
+      setUpdatingOrderIds((prev) => ({ ...prev, [orderId]: true }));
+    }
     try {
       if (orderId) {
         await persistOrderStatusViaBackend(orderId, "declined", undefined, {
@@ -1918,19 +1922,33 @@ export default function AdminDashboard() {
       } else {
         await updateDoc(doc(db, "users", userId), { isAgent: false });
       }
+      if (userId) {
+        setUsers((prev) =>
+          prev.map((u: any) =>
+            u.id === userId || u.uid === userId ? { ...u, isAgent: false } : u
+          )
+        );
+      }
       toast.success("Agent store relocked successfully! 👑");
     } catch (e: any) {
       toast.error(`Update failed: ${e.message}`);
+    } finally {
+      if (orderId) {
+        setUpdatingOrderIds((prev) => ({ ...prev, [orderId]: false }));
+      }
     }
   };
 
   const handleUnlockStore = async (userId: string, orderId?: string, currentStatus?: string) => {
     if (orderId && updatingOrderIds[orderId]) return;
     const isReopen = String(currentStatus || "").toLowerCase() === "declined";
+    const isRetryUnlock = String(currentStatus || "").toLowerCase() === "delivered";
     const confirmed = window.confirm(
       isReopen
         ? "Reopen this customer's Agent Store and mark the order delivered?"
-        : "Manually unlock Agent Access for this customer? This marks the order as delivered and activates their Agent Store even if payment is not complete."
+        : isRetryUnlock
+          ? "Activate Agent Access for this customer now? This ensures their user profile exists and sets isAgent to true."
+          : "Manually unlock Agent Access for this customer? This marks the order as delivered and activates their Agent Store even if payment is not complete."
     );
     if (!confirmed) return;
 
@@ -1944,6 +1962,17 @@ export default function AdminDashboard() {
         });
       } else {
         await updateDoc(doc(db, "users", userId), { isAgent: true });
+      }
+      if (userId) {
+        setUsers((prev) => {
+          const exists = prev.some((u: any) => u.id === userId || u.uid === userId);
+          if (exists) {
+            return prev.map((u: any) =>
+              u.id === userId || u.uid === userId ? { ...u, isAgent: true } : u
+            );
+          }
+          return [...prev, { id: userId, uid: userId, isAgent: true }];
+        });
       }
       toast.success(
         isReopen
@@ -3747,21 +3776,45 @@ export default function AdminDashboard() {
                                   {order.status === "delivered" &&
                                     (order.bundle === "AGENT ACCESS UNLOCK" || order.serviceType === "agent_unlock") &&
                                     order.userId && (
-                                      <Button
-                                        size="sm"
-                                        variant="destructive"
-                                        disabled={Boolean(updatingOrderIds[order.id])}
-                                        className="h-9 px-4 rounded-xl font-black uppercase text-[10px] shadow-sm flex items-center gap-2 cursor-pointer disabled:opacity-60"
-                                        onClick={() =>
-                                          handleRelockStore(
-                                            order.userId || "",
-                                            order.id,
-                                          )
-                                        }
-                                      >
-                                        <Lock className="w-3 h-3" />
-                                        Relock Store
-                                      </Button>
+                                      <>
+                                        {!agents.some((a: any) => a.id === order.userId) &&
+                                          !users.some((u: any) => (u.id === order.userId || u.uid === order.userId) && u.isAgent === true) && (
+                                            <Button
+                                              size="sm"
+                                              disabled={Boolean(updatingOrderIds[order.id])}
+                                              className="h-9 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black uppercase text-[10px] shadow-sm flex items-center gap-2 cursor-pointer disabled:opacity-60"
+                                              onClick={() =>
+                                                handleUnlockStore(
+                                                  order.userId || "",
+                                                  order.id,
+                                                  order.status,
+                                                )
+                                              }
+                                            >
+                                              {updatingOrderIds[order.id] ? (
+                                                <Loader2 className="w-3 h-3 animate-spin" />
+                                              ) : (
+                                                <LockOpen className="w-3 h-3" />
+                                              )}
+                                              Unlock Access
+                                            </Button>
+                                          )}
+                                        <Button
+                                          size="sm"
+                                          variant="destructive"
+                                          disabled={Boolean(updatingOrderIds[order.id])}
+                                          className="h-9 px-4 rounded-xl font-black uppercase text-[10px] shadow-sm flex items-center gap-2 cursor-pointer disabled:opacity-60"
+                                          onClick={() =>
+                                            handleRelockStore(
+                                              order.userId || "",
+                                              order.id,
+                                            )
+                                          }
+                                        >
+                                          <Lock className="w-3 h-3" />
+                                          Relock Store
+                                        </Button>
+                                      </>
                                     )}
                                   {order.status !== "delivered" &&
                                     (order.bundle === "AGENT ACCESS UNLOCK" || order.serviceType === "agent_unlock") &&
