@@ -848,6 +848,8 @@ export default function App() {
     );
   }
 
+  const isSharedAgentStoreRoute = isAgentStoreView && !(isDownloadView && downloadReadyUrl);
+
   return (
     <div className="min-h-screen bg-background font-sans antialiased">
       <Toaster position="top-center" richColors />
@@ -876,22 +878,24 @@ export default function App() {
         </motion.div>
       )}
 
-      <Navbar 
-        onAdminView={(v) => { setIsAdminView(v); setIsHistoryView(false); setIsStreamView(false); setIsDownloadView(false); }} 
-        onHistoryView={(v) => { setIsHistoryView(v); setIsAdminView(false); setIsStreamView(false); setIsDownloadView(false); }}
-        onStreamView={(v) => { setIsStreamView(v); setIsAdminView(false); setIsHistoryView(false); setIsDownloadView(false); }}
-        onDownloadView={(v) => { setIsDownloadView(v); setIsAdminView(false); setIsHistoryView(false); setIsStreamView(false); }}
-        isAdminView={isAdminView}
-        isHistoryView={isHistoryView}
-        isStreamView={isStreamView}
-        isDownloadView={isDownloadView}
-        downloadReady={!!downloadReadyUrl}
-        isAdmin={isAdmin}
-        user={user}
-        profile={profile}
-        isAuthLoading={isAuthLoading}
-        agentContext={agentContext}
-      />
+      {!isSharedAgentStoreRoute && (
+        <Navbar 
+          onAdminView={(v) => { setIsAdminView(v); setIsHistoryView(false); setIsStreamView(false); setIsDownloadView(false); }} 
+          onHistoryView={(v) => { setIsHistoryView(v); setIsAdminView(false); setIsStreamView(false); setIsDownloadView(false); }}
+          onStreamView={(v) => { setIsStreamView(v); setIsAdminView(false); setIsHistoryView(false); setIsDownloadView(false); }}
+          onDownloadView={(v) => { setIsDownloadView(v); setIsAdminView(false); setIsHistoryView(false); setIsStreamView(false); }}
+          isAdminView={isAdminView}
+          isHistoryView={isHistoryView}
+          isStreamView={isStreamView}
+          isDownloadView={isDownloadView}
+          downloadReady={!!downloadReadyUrl}
+          isAdmin={isAdmin}
+          user={user}
+          profile={profile}
+          isAuthLoading={isAuthLoading}
+          agentContext={agentContext}
+        />
+      )}
       
       <main>
         <Suspense fallback={<PageViewFallback />}>
@@ -908,7 +912,7 @@ export default function App() {
               </div>
             ) : agentContext ? (
               <div className="min-h-screen">
-                <div className="pt-24 pb-12 text-center bg-gradient-to-b from-primary/5 to-transparent">
+                <div className="pt-8 sm:pt-10 pb-10 px-4 text-center bg-gradient-to-b from-primary/5 to-transparent">
                   <div className="inline-flex items-center gap-2 px-6 py-2 rounded-full bg-slate-900 text-white text-xs font-black uppercase tracking-widest mb-6 shadow-lg">
                     <Crown className="w-4 h-4 text-primary" />
                     VERIFIED ROYAL AGENT
@@ -923,7 +927,7 @@ export default function App() {
                 <BundleList onSelectBundle={handleSelectBundle} agentContext={agentContext} />
               </div>
             ) : (
-              <div className="flex flex-col items-center justify-center min-h-[70vh] px-4 pt-20">
+              <div className="flex flex-col items-center justify-center min-h-[70vh] px-4 py-10">
                 <div className="max-w-md w-full bg-white dark:bg-slate-950 rounded-[2rem] p-8 text-center border-2 border-slate-200 dark:border-slate-800 shadow-xl space-y-5">
                   <div className="w-16 h-16 rounded-2xl bg-amber-500/10 text-amber-500 flex items-center justify-center mx-auto">
                     <AlertTriangle className="w-8 h-8" />
