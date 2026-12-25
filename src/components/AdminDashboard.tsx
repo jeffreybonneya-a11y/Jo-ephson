@@ -7,6 +7,8 @@ import {
   isFirestoreQuotaCoolingDown,
   logFirestoreNotice,
   invalidatePublicCatalogCaches,
+  getBundleOfferKey,
+  isBundleActiveAndValid,
 } from "@/src/lib/publicStoreCache";
 import {
   collection,
@@ -152,33 +154,13 @@ const parseDataAmountToMB = (amountStr: string): number => {
 export const getCleanAdminBundles = (rawBundles: Bundle[]): Bundle[] => {
   if (!Array.isArray(rawBundles)) return [];
 
-  // 1. Filter out inactive documents (active === false)
-  const activeOnly = rawBundles.filter((b) => b.active !== false);
+  // 1. Filter out inactive, deleted, obsolete, and Telecel <10GB offers via shared catalog rules
+  const validOffers = rawBundles.filter((b) => isBundleActiveAndValid(b));
 
-  // 2. Filter out Telecel 1GB, 2GB, 3GB, 4GB, and 5GB offers (must be >= 10GB)
-  const validOffers = activeOnly.filter((b) => {
-    const net = (b.network || b.category || "").trim().toLowerCase();
-    if (net === "telecel") {
-      const amtStr = (b.dataAmount || b.name || "").trim().toLowerCase();
-      const numMatch = amtStr.match(/([\d.,]+)/);
-      if (!numMatch) return true;
-      const val = parseFloat(numMatch[1].replace(/,/g, ""));
-      if (amtStr.includes("mb")) return false;
-      if (val >= 1 && val <= 5) return false;
-      if (val < 10) return false;
-    }
-    return true;
-  });
-
-  // 3. Clean deduplication by composite identity key
+  // 2. Clean deduplication using shared strict offer identity key
   const seenMap = new Map<string, Bundle>();
   for (const b of validOffers) {
-    const net = (b.network || b.category || "").trim().toLowerCase();
-    const amount = (b.dataAmount || "").trim().toLowerCase().replace(/\s/g, "");
-    const name = (b.name || "").trim().toLowerCase().replace(/\s/g, "");
-    const pType = (b.packageType || "").trim().toLowerCase().replace(/\s/g, "");
-
-    const key = `${net}__${amount || name}__${name}__${pType}`;
+    const key = getBundleOfferKey(b);
     if (!seenMap.has(key)) {
       seenMap.set(key, b);
     }
@@ -1190,167 +1172,8 @@ export default function AdminDashboard() {
     }
   };
 
-  useEffect(() => {
-    const CORE_SEED_KEY = "dgn_core_bundles_seeded_v1";
-    try {
-      if (localStorage.getItem(CORE_SEED_KEY) === "1") return;
-    } catch {}
-    if (isFirestoreQuotaCoolingDown()) return;
-
-    const seed = async () => {
-      // MTN
-      const q = query(collection(db, "bundles"), where("network", "==", "MTN"), limit(50));
-      const snaps = await getDocs(q);
-      const existing = snaps.docs.map((d) =>
-        String(d.data().dataAmount).toLowerCase().replace(/\s/g, ""),
-      );
-
-      const newBundles = [
-        {
-          name: "MTN 15GB",
-          dataAmount: "15GB",
-          price: 70,
-          network: "MTN",
-          active: true,
-        },
-        {
-          name: "MTN 20GB",
-          dataAmount: "20GB",
-          price: 100,
-          network: "MTN",
-          active: true,
-        },
-        {
-          name: "MTN 25GB",
-          dataAmount: "25GB",
-          price: 110,
-          network: "MTN",
-          active: true,
-        },
-        {
-          name: "MTN 30GB",
-          dataAmount: "30GB",
-          price: 130,
-          network: "MTN",
-          active: true,
-        },
-        {
-          name: "MTN 40GB",
-          dataAmount: "40GB",
-          price: 165,
-          network: "MTN",
-          active: true,
-        },
-        {
-          name: "MTN 50GB",
-          dataAmount: "50GB",
-          price: 250,
-          network: "MTN",
-          active: true,
-        },
-        {
-          name: "MTN 100GB",
-          dataAmount: "100GB",
-          price: 500,
-          network: "MTN",
-          active: true,
-        },
-      ];
-      for (const b of newBundles) {
-        if (!existing.includes(b.dataAmount.toLowerCase().replace(/\s/g, ""))) {
-          await addDoc(collection(db, "bundles"), {
-            ...b,
-            createdAt: serverTimestamp(),
-          });
-        }
-      }
-
-      // AirtelTigo
-      const qAirtel = query(
-        collection(db, "bundles"),
-        where("network", "==", "AirtelTigo"),
-        limit(50),
-      );
-      const snapsAirtel = await getDocs(qAirtel);
-      const existingAirtel = snapsAirtel.docs.map((d) =>
-        String(d.data().dataAmount).toLowerCase().replace(/\s/g, ""),
-      );
-
-      const newAirtelBundles = [
-        {
-          name: "AirtelTigo 1GB",
-          dataAmount: "1GB",
-          price: 5,
-          network: "AirtelTigo",
-          active: true,
-        },
-        {
-          name: "AirtelTigo 2GB",
-          dataAmount: "2GB",
-          price: 10,
-          network: "AirtelTigo",
-          active: true,
-        },
-        {
-          name: "AirtelTigo 3GB",
-          dataAmount: "3GB",
-          price: 15,
-          network: "AirtelTigo",
-          active: true,
-        },
-        {
-          name: "AirtelTigo 4GB",
-          dataAmount: "4GB",
-          price: 20,
-          network: "AirtelTigo",
-          active: true,
-        },
-        {
-          name: "AirtelTigo 5GB",
-          dataAmount: "5GB",
-          price: 25,
-          network: "AirtelTigo",
-          active: true,
-        },
-        {
-          name: "AirtelTigo 6GB",
-          dataAmount: "6GB",
-          price: 30,
-          network: "AirtelTigo",
-          active: true,
-        },
-        {
-          name: "AirtelTigo 7GB",
-          dataAmount: "7GB",
-          price: 35,
-          network: "AirtelTigo",
-          active: true,
-        },
-        {
-          name: "AirtelTigo 8GB",
-          dataAmount: "8GB",
-          price: 40,
-          network: "AirtelTigo",
-          active: true,
-        },
-      ];
-      for (const b of newAirtelBundles) {
-        if (
-          !existingAirtel.includes(
-            b.dataAmount.toLowerCase().replace(/\s/g, ""),
-          )
-        ) {
-          await addDoc(collection(db, "bundles"), {
-            ...b,
-            createdAt: serverTimestamp(),
-          });
-        }
-      }
-
-      try { localStorage.setItem("dgn_core_bundles_seeded_v1", "1"); } catch {}
-    };
-    seed().catch((err) => logFirestoreNotice("[Admin Core Seed]", err));
-  }, []);
+  // Core bundle seeding moved to the concurrency-safe server endpoint POST /api/admin/seed-bundles
+  // (browser-local localStorage guards and limit(50) client queries removed to prevent duplicates).
 
   const handleSaveBundle = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1396,20 +1219,10 @@ export default function AdminDashboard() {
         notifyAdminCacheInvalidation('bundles');
         toast.success("Product updated successfully!");
       } else {
-        // Prevent duplicate active bundle creation
-        const normNet = targetNet;
-        const normSize = (data.dataAmount || "").trim().toLowerCase().replace(/\s/g, "");
-        const normName = (data.name || "").trim().toLowerCase().replace(/\s/g, "");
+        // Prevent duplicate active bundle creation using shared offer identity key
+        const candidateKey = getBundleOfferKey(data);
         const activeClean = getCleanAdminBundles(bundles);
-        const duplicateExists = activeClean.some((b) => {
-          const bNet = (b.network || b.category || "").trim().toLowerCase();
-          const bSize = (b.dataAmount || "").trim().toLowerCase().replace(/\s/g, "");
-          const bName = (b.name || "").trim().toLowerCase().replace(/\s/g, "");
-          if (bNet !== normNet) return false;
-          if (normSize && bSize === normSize) return true;
-          if (normName && bName === normName) return true;
-          return false;
-        });
+        const duplicateExists = activeClean.some((b) => getBundleOfferKey(b) === candidateKey);
 
         if (duplicateExists) {
           toast.error(`An active ${data.network || data.category} offer for ${data.dataAmount || data.name} already exists! Please edit the existing offer instead.`);

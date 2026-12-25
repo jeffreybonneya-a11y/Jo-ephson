@@ -29,7 +29,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import {
   subscribePublicSetting,
   subscribePublicBundles,
-  filterAndDeduplicateStorefrontBundles,
+  deduplicateActiveBundlesWithAliases,
 } from "@/src/lib/publicStoreCache";
 import fcMobileIcon from "@/src/assets/images/ea_sports_fc_mobile_cover_fixed_1782486697588.jpg";
 import pubgMobileIcon from "@/src/assets/images/pubg_mobile_cover_1782399506286.jpg";
@@ -81,6 +81,7 @@ export default function BundleList({
   profile = null,
 }: BundleListProps) {
   const [bundles, setBundles] = useState<Bundle[]>([]);
+  const [bundleAliasMap, setBundleAliasMap] = useState<Record<string, string[]>>({});
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState("MTN");
   const [activeGameCoinSubTab, setActiveGameCoinSubTab] = useState("FC_MOBILE");
@@ -435,7 +436,9 @@ export default function BundleList({
     });
 
     const unsubBundles = subscribePublicBundles((rawBundles) => {
-      setBundles(filterAndDeduplicateStorefrontBundles(rawBundles));
+      const { bundles: cleanBundles, aliasMap } = deduplicateActiveBundlesWithAliases(rawBundles);
+      setBundles(cleanBundles);
+      setBundleAliasMap(aliasMap);
       setLoading(false);
     });
 
@@ -460,9 +463,10 @@ export default function BundleList({
           isAgentMode,
           isAgentUser,
           isDiscountActive,
+          bundleAliasIds: bundleAliasMap[b.id],
         })
       ),
-    [bundles, agentContext, isAgentMode, isAgentUser, isDiscountActive]
+    [bundles, bundleAliasMap, agentContext, isAgentMode, isAgentUser, isDiscountActive]
   );
 
   const filteredBundles = useMemo(

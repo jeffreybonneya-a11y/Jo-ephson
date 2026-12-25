@@ -90,38 +90,36 @@ export function getBaselineFallbackBundles(): Bundle[] {
   })) as Bundle[];
 }
 
+import {
+  isBundleActiveAndValid,
+  getBundleOfferKey,
+  deduplicateActiveBundlesWithAliases as sharedDeduplicateActiveBundlesWithAliases,
+  getSavedAgentPriceForBundle,
+  resolveAgentSavedPriceWithConflicts,
+  type DeduplicatedBundleCatalog,
+} from './bundleCatalogShared';
+
+export {
+  isBundleActiveAndValid,
+  getBundleOfferKey,
+  getSavedAgentPriceForBundle,
+  resolveAgentSavedPriceWithConflicts,
+  type DeduplicatedBundleCatalog,
+};
+
+/**
+ * Returns one canonical active bundle per legitimate offer plus an aliasMap
+ * linking each canonical bundle ID to all sibling (active and inactive) Firestore
+ * document IDs in deterministic precedence order so previously saved agent prices are preserved.
+ */
+export function deduplicateActiveBundlesWithAliases(
+  rawBundles: Bundle[],
+): DeduplicatedBundleCatalog<Bundle> {
+  return sharedDeduplicateActiveBundlesWithAliases(rawBundles, getBaselineFallbackBundles());
+}
+
 export function filterAndDeduplicateStorefrontBundles(rawBundles: Bundle[]): Bundle[] {
-  const filtered = rawBundles.filter((b) => {
-    if (b.active === false) return false;
-    if (b.network === 'Telecel' || b.category === 'Telecel') {
-      const amountStr = String(b.dataAmount || b.name || '');
-      const gbMatch = amountStr.match(/(\d+(?:\.\d+)?)\s*GB/i);
-      if (gbMatch) {
-        const gbValue = parseFloat(gbMatch[1]);
-        if (gbValue >= 1 && gbValue <= 5) {
-          return false;
-        }
-      }
-    }
-    return true;
-  });
-
-  if (filtered.length === 0) {
-    return getBaselineFallbackBundles();
-  }
-
-  const deduplicatedMap = new Map<string, Bundle>();
-  filtered.forEach((b) => {
-    const net = (b.network || b.category || '').trim();
-    let amt = (b.dataAmount || b.name || '').trim();
-    amt = amt.replace(/^Telecel\s+Data\s+/i, '').replace(/^MTN\s+Data\s+/i, '');
-    const key = `${net}__${amt.toUpperCase()}`;
-    if (!deduplicatedMap.has(key)) {
-      deduplicatedMap.set(key, b);
-    }
-  });
-
-  return Array.from(deduplicatedMap.values());
+  return deduplicateActiveBundlesWithAliases(rawBundles).bundles;
 }
 
 function readLocalBootstrap(): PublicBootstrapPayload | null {

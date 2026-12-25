@@ -6,7 +6,15 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { auth, db } from '../lib/firebase';
 import { doc, getDoc, setDoc, updateDoc, collection, query, where, or, getDocs, onSnapshot, serverTimestamp, addDoc, deleteDoc, limit } from 'firebase/firestore';
-import { subscribePublicBundles, subscribePublicSetting, logFirestoreNotice, isFirestoreQuotaCoolingDown } from '../lib/publicStoreCache';
+import {
+  subscribePublicBundles,
+  subscribePublicSetting,
+  logFirestoreNotice,
+  isFirestoreQuotaCoolingDown,
+  deduplicateActiveBundlesWithAliases,
+  getSavedAgentPriceForBundle,
+} from '../lib/publicStoreCache';
+import { resolveBundleDisplayPricing } from '../lib/bundlePricing';
 import { toast } from 'sonner';
 import { Crown, Key, Loader2, Store, Activity, Settings, DollarSign, Wallet, Copy, Save, User, UserCheck, AlertTriangle, Check, ArrowRight, FileText, Send, Search, MessageSquare, GraduationCap } from 'lucide-react';
 import MyOrders from './MyOrders';
@@ -82,6 +90,7 @@ export default function AgentStore({ profile, onSelectBundle }: AgentStoreProps)
   const [agent, setAgent] = useState<any>(null);
   const [loadingAgent, setLoadingAgent] = useState(true);
   const [bundles, setBundles] = useState<Bundle[]>([]);
+  const [bundleAliasMap, setBundleAliasMap] = useState<Record<string, string[]>>({});
   const [loadingBundles, setLoadingBundles] = useState(true);
   const [profitRequests, setProfitRequests] = useState<any[]>([]);
   const [orders, setOrders] = useState<any[]>([]);
@@ -233,21 +242,9 @@ export default function AgentStore({ profile, onSelectBundle }: AgentStoreProps)
     }
 
     const unsubBundles = subscribePublicBundles((allBundles) => {
-      const filtered = allBundles.filter((b) => {
-        if (!b.active) return false;
-        if (b.network === 'Telecel') {
-          const amountStr = String(b.dataAmount || b.name || '');
-          const gbMatch = amountStr.match(/(\d+(?:\.\d+)?)\s*GB/i);
-          if (gbMatch) {
-            const gbValue = parseFloat(gbMatch[1]);
-            if (gbValue >= 1 && gbValue <= 5) {
-              return false;
-            }
-          }
-        }
-        return true;
-      });
-      setBundles(filtered);
+      const { bundles: cleanBundles, aliasMap } = deduplicateActiveBundlesWithAliases(allBundles);
+      setBundles(cleanBundles);
+      setBundleAliasMap(aliasMap);
       setLoadingBundles(false);
     });
 
@@ -656,7 +653,8 @@ export default function AgentStore({ profile, onSelectBundle }: AgentStoreProps)
   const handleSavePrice = async (bundleId: string, wholesalePrice: number) => {
     if (!auth.currentUser || !agent) return;
     
-    const inputVal = customPrices[bundleId];
+    const savedLegacyPrice = getSavedAgentPriceForBundle(agent.prices, bundleId, bundleAliasMap);
+    const inputVal = customPrices[bundleId] ?? (savedLegacyPrice != null ? String(savedLegacyPrice) : undefined);
     if (inputVal === undefined) return;
 
     const parsedPrice = Number(inputVal);
@@ -686,6 +684,7 @@ export default function AgentStore({ profile, onSelectBundle }: AgentStoreProps)
         },
         { merge: true }
       );
+      setCustomPrices((prev) => ({ ...prev, [bundleId]: String(parsedPrice) }));
       toast.success("Store pricing updated successfully!");
     } catch (err) {
       console.error("Save price error:", err);
@@ -1194,32 +1193,27 @@ Reference Code: ${refCode}
                           </h3>
                           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                             {networkBundles.map(bundle => {
-                              const isFCPackage = bundle.category === 'FC Mobile Points' || bundle.category === 'FC Mobile Silver' || bundle.network === 'FC Mobile Points' || bundle.network === 'FC Mobile Silver';
-                              const amountStr = String(bundle.dataAmount || bundle.name || "");
-                              const gbMatch = amountStr.match(/(\d+(?:\.\d+)?)\s*GB/i);
-                              const gbValue = gbMatch ? parseFloat(gbMatch[1]) : 0;
-                              const isTelecelReduced = bundle.network === 'Telecel' && ((gbValue >= 1 && gbValue <= 5) || (gbValue >= 10 && gbValue <= 100));
-                              const wholesaleDeduction = isFCPackage ? 1.00 : (isTelecelReduced ? 1.00 : 2.00);
-                              let wholesale = Math.max(0, Number(bundle.price) - wholesaleDeduction);
-                              
-                              // Add +2Ghc to the wholesale prices of MTN (from 1gb-6gb) in the agent store
-                              if (bundle.network === "MTN" && gbValue >= 1 && gbValue <= 6) {
-                                wholesale += 2.0;
-                              }
-
-                              // Deduct 0.30 Ghc from agent wholesale prices for MTN
-                              if (bundle.network === "MTN") {
-                                wholesale = Math.max(0, wholesale - 0.30);
-                              }
-
-                              if (bundle.wholesalePrice != null && typeof bundle.wholesalePrice === "number" && bundle.wholesalePrice > 0) {
-                                wholesale = bundle.wholesalePrice;
-                              }
-
-                              const currentVal = customPrices[bundle.id] ?? String(wholesale);
-                              const sellingPrice = customPrices[bundle.id] ? Number(customPrices[bundle.id]) : wholesale;
+                              const resolved = resolveBundleDisplayPricing(bundle, {
+                                isAgentMode: true,
+                                isAgentUser: true,
+                              });
+                              const wholesale = resolved.wholesalePrice;
+                              const savedPrice = getSavedAgentPriceForBundle(
+                                agent?.prices,
+                                bundle.id,
+                                bundleAliasMap
+                              );
+                              const currentVal =
+                                customPrices[bundle.id] ??
+                                (savedPrice != null ? String(savedPrice) : String(wholesale));
+                              const sellingPrice =
+                                customPrices[bundle.id] !== undefined && customPrices[bundle.id] !== ''
+                                  ? Number(customPrices[bundle.id])
+                                  : savedPrice != null
+                                  ? savedPrice
+                                  : wholesale;
                               const profit = sellingPrice - wholesale;
-                              const isBelowWholesale = sellingPrice < wholesale;
+                              const isBelowWholesale = isNaN(sellingPrice) || sellingPrice < wholesale;
 
                               return (
                                 <div key={bundle.id} className="bg-white dark:bg-slate-950 p-4 sm:p-6 rounded-3xl border border-slate-100 dark:border-slate-800 flex flex-col justify-between shadow-sm relative overflow-hidden">

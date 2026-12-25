@@ -24,6 +24,16 @@ import { isFcDetailsProduct } from './src/lib/orderDisplay';
 import { deriveBundleNetwork, formatBundleOrderTitle, hasConflictingBundleNetwork } from './src/lib/bundleNetwork';
 import { getPcGameCatalogItem, isPcGameIdentifier } from './src/lib/pcGamesCatalog';
 import {
+  resolveServerBundleAndAgentPricing,
+  type AgentPriceConflict,
+  type BundleLike,
+} from './src/lib/bundleCatalogShared';
+import {
+  getSeedBundlesForCatalog,
+  seedBundleCatalogSafely,
+  type SeedCatalogName,
+} from './src/server/bundleSeeding';
+import {
   BASELINE_AIRTELTIGO_BUNDLES,
   BASELINE_MTN_BUNDLES,
   BASELINE_TELECEL_BUNDLES,
@@ -938,6 +948,21 @@ async function verifyAdminAuth(req: express.Request): Promise<boolean> {
     return ADMIN_EMAILS_LIST.includes(user.email.toLowerCase().trim());
 }
 
+async function getAllBundlesForAuthoritativePricing(): Promise<BundleLike[]> {
+    try {
+        const cached = await getLiveBundlesForSeo();
+        if (Array.isArray(cached) && cached.length > 0) {
+            return cached;
+        }
+    } catch {}
+    try {
+        const docs = await serverFirestoreOps.listCollection('bundles', 5000);
+        return docs.map((d) => ({ id: d.id, ...(d.data() || {}) }));
+    } catch {
+        return [];
+    }
+}
+
 async function calculateAuthoritativePrice(params: {
     bundleId?: string;
     recipientNetwork: string;
@@ -946,52 +971,97 @@ async function calculateAuthoritativePrice(params: {
     paymentMethod?: string;
 }) {
     let basePrice = 0;
-    let wholesalePrice = 0;
+    let wholesalePrice: number | null = 0;
+    let wholesalePriceMissing = false;
+    let wholesaleSource: 'explicit_override' | 'formula' | 'missing' = 'missing';
     let bundleName = "";
     let dataAmount = "";
     let category = "";
     let agentProfit = 0;
     let agentPrice = 0;
+    let canonicalBundleId: string | null = null;
+    let savedPriceSourceId: string | null = null;
+    let pricingConflict: AgentPriceConflict | null = null;
+    let belowWholesaleRejected = false;
 
-    let bundleDoc: any = null;
-    if (params.bundleId) {
-        const snap = await getFirestoreDoc('bundles', params.bundleId);
-        if (snap && snap.exists) {
-            bundleDoc = snap.data();
+    const allBundles = await getAllBundlesForAuthoritativePricing();
+    let directBundleDoc: BundleLike | null = null;
+    const requestedBundleId = params.bundleId ? String(params.bundleId).trim() : '';
+
+    if (requestedBundleId) {
+        const inCatalog = allBundles.find((d) => String(d?.id || '') === requestedBundleId);
+        if (inCatalog) {
+            directBundleDoc = inCatalog;
+        } else {
+            const snap = await getFirestoreDoc('bundles', requestedBundleId);
+            if (snap && snap.exists) {
+                directBundleDoc = { id: snap.id || requestedBundleId, ...(snap.data() || {}) };
+            }
         }
     }
 
-    if (!bundleDoc && params.bundleId) {
+    if (!directBundleDoc && isPcGameIdentifier({ recipientNetwork: params.recipientNetwork, bundleId: requestedBundleId })) {
+        const catalogPcGame = getPcGameCatalogItem(requestedBundleId);
+        if (catalogPcGame) {
+            directBundleDoc = { ...catalogPcGame };
+        }
+    }
+
+    // Fetch authoritative agent pricing map before running shared resolver
+    let agentDetails: any = null;
+    if (params.agentId) {
         try {
-            const allBundles = await serverFirestoreOps.listCollection('bundles', 500);
-            const found = allBundles.find(d => {
-                const data = d.data() || {};
-                return d.id === params.bundleId || (data.name && String(data.name).includes(params.bundleId!));
-            });
-            if (found) {
-                bundleDoc = found.data();
+            let agentSnap = await getFirestoreDoc('agents', params.agentId);
+            if (!agentSnap || !agentSnap.exists) {
+                agentSnap = await getFirestoreDoc('agent_stores', params.agentId);
+            }
+            if (agentSnap && agentSnap.exists) {
+                agentDetails = agentSnap.data();
             }
         } catch (e) {}
     }
 
-    if (!bundleDoc && isPcGameIdentifier({ recipientNetwork: params.recipientNetwork, bundleId: params.bundleId })) {
-        const catalogPcGame = getPcGameCatalogItem(params.bundleId);
-        if (catalogPcGame) {
-            bundleDoc = { ...catalogPcGame };
-        }
-    }
+    const pricingResolution = resolveServerBundleAndAgentPricing({
+        allBundles,
+        directBundleDoc,
+        bundleId: requestedBundleId || undefined,
+        agentId: params.agentId,
+        agentPrices: agentDetails?.prices || null,
+    });
 
+    const bundleDoc = pricingResolution.bundleDoc;
     const resolvedNetwork = deriveBundleNetwork(bundleDoc, params.recipientNetwork);
 
     if (bundleDoc) {
-        basePrice = Number(bundleDoc.price) || 0;
-        wholesalePrice = Number(bundleDoc.wholesalePrice || bundleDoc.price) || basePrice;
+        basePrice = pricingResolution.basePrice;
+        wholesalePrice = pricingResolution.wholesalePrice;
+        wholesalePriceMissing = pricingResolution.wholesalePriceMissing;
+        wholesaleSource = pricingResolution.wholesaleSource;
+        canonicalBundleId = pricingResolution.canonicalBundleId;
+        savedPriceSourceId = pricingResolution.savedPriceSourceId;
+        pricingConflict = pricingResolution.pricingConflict;
+        belowWholesaleRejected = pricingResolution.belowWholesaleRejected;
+        agentPrice = pricingResolution.agentPrice;
+        agentProfit = pricingResolution.agentProfit;
         bundleName = bundleDoc.name || bundleDoc.dataAmount || "";
         dataAmount = bundleDoc.dataAmount || "";
         category = bundleDoc.category || resolvedNetwork;
+
+        if (pricingConflict) {
+            console.warn(
+                `[Agent Pricing Conflict] agent=${params.agentId || 'unknown'} canonical=${canonicalBundleId} selected=${pricingConflict.selectedSourceId}@${pricingConflict.selectedPrice} reason=${pricingConflict.reason} entries=${JSON.stringify(pricingConflict.conflictingEntries)}`
+            );
+        }
+        if (belowWholesaleRejected && params.agentId) {
+            console.warn(
+                `[Agent Pricing Guard] Rejected saved price below wholesale floor for agent=${params.agentId} bundle=${canonicalBundleId} source=${savedPriceSourceId}; using wholesale=${wholesalePrice}`
+            );
+        }
     } else {
-        bundleName = params.bundleId || resolvedNetwork;
+        bundleName = requestedBundleId || resolvedNetwork;
         basePrice = 0;
+        wholesalePrice = null;
+        wholesalePriceMissing = Boolean(requestedBundleId);
     }
 
     // Apply flat GHS 1.30 charge for Moolre (replacing gateway-specific charges).
@@ -1028,28 +1098,6 @@ async function calculateAuthoritativePrice(params: {
         } catch (e) {}
     }
 
-    // Agent Custom Price check if applicable
-    let agentDetails: any = null;
-    if (params.agentId) {
-        try {
-            let agentSnap = await getFirestoreDoc('agents', params.agentId);
-            if (!agentSnap || !agentSnap.exists) {
-                agentSnap = await getFirestoreDoc('agent_stores', params.agentId);
-            }
-            if (agentSnap && agentSnap.exists) {
-                agentDetails = agentSnap.data();
-                if (agentDetails.prices && params.bundleId && agentDetails.prices[params.bundleId]) {
-                    const customP = Number(agentDetails.prices[params.bundleId]);
-                    if (!isNaN(customP) && customP >= wholesalePrice) {
-                        basePrice = customP;
-                    }
-                }
-            }
-        } catch (e) {}
-        agentPrice = basePrice;
-        agentProfit = Math.max(0, agentPrice - wholesalePrice);
-    }
-
     // Fast Delivery calculation (strictly gated by resolved authoritative network)
     const isAgent = Boolean(params.agentId);
     const fdResult = await verifyFastDeliverySettings({
@@ -1063,6 +1111,7 @@ async function calculateAuthoritativePrice(params: {
 
     return {
         bundleDoc,
+        canonicalBundleId,
         resolvedNetwork,
         basePrice: fdResult.basePrice,
         fastDelivery: fdResult.isFastDelivery,
@@ -1071,8 +1120,13 @@ async function calculateAuthoritativePrice(params: {
         hiddenFee,
         finalAmount,
         wholesalePrice,
+        wholesalePriceMissing,
+        wholesaleSource,
         agentPrice,
         agentProfit,
+        savedPriceSourceId,
+        pricingConflict,
+        belowWholesaleRejected,
         agentDetails,
         bundleName,
         dataAmount,
@@ -1120,6 +1174,14 @@ app.post('/api/orders/create', async (req, res) => {
             agentId,
             paymentMethod: normalizedPaymentMethod
         });
+
+        if (pricing.bundleDoc && pricing.wholesalePriceMissing) {
+            return res.status(400).json({
+                success: false,
+                code: 'WHOLESALE_PRICE_MISSING',
+                error: 'Selected bundle is missing a valid wholesale price configuration. Please contact support.',
+            });
+        }
 
         if (pricing.bundleDoc && recipientNetwork && hasConflictingBundleNetwork(pricing.bundleDoc, recipientNetwork)) {
             return res.status(400).json({
@@ -1229,7 +1291,8 @@ app.post('/api/orders/create', async (req, res) => {
             network: finalOrderNetwork,
             bundle: orderBundleTitle,
             ...(isPcGameOrder ? { bundleName: orderBundleTitle, category: pricing.category || 'PC Games', serviceType: 'pc_games', customerPhone: cleanPhone || "" } : {}),
-            bundleId: bundleId || "",
+            bundleId: pricing.canonicalBundleId || bundleId || "",
+            ...(bundleId && pricing.canonicalBundleId && bundleId !== pricing.canonicalBundleId ? { requestedBundleId: String(bundleId) } : {}),
             amount: pricing.finalAmount,
             basePrice: pricing.basePrice,
             hiddenFee: pricing.hiddenFee,
@@ -1324,7 +1387,8 @@ app.post('/api/orders/create', async (req, res) => {
             bundle: serializableOrderData.bundle,
             persistedToFirestore,
             orderDocData: serializableOrderData,
-            agentOrderDocData: serializableAgentOrderData
+            agentOrderDocData: serializableAgentOrderData,
+            ...(pricing.pricingConflict ? { pricingConflict: pricing.pricingConflict } : {}),
         });
     } catch (err: any) {
         console.error('[Create Order Error]:', err.message || err);
@@ -5628,9 +5692,140 @@ async function verifyFirebaseIdToken(authHeader?: string) {
 
 
 
-// REST Endpoint: Seed Silver & FC
-app.get('/api/seed-fc', (req, res) => {
-    res.json({ success: true, message: 'Seeding is now handled client-side.' });
+// Atomic create-only writer for server-side bundle seeding (never overwrites existing docs)
+async function createAdminBundleIfAbsent(
+    docId: string,
+    data: Record<string, any>,
+    idToken: string
+): Promise<'created' | 'already_exists'> {
+    const adminApp = getResolvedAdminApp();
+    if (adminApp) {
+        try {
+            const { getFirestore: getAdminFirestore, FieldValue } = await import('firebase-admin/firestore');
+            const adminDb =
+                fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
+                    ? getAdminFirestore(adminApp, fbClientConfig.firestoreDatabaseId)
+                    : getAdminFirestore(adminApp);
+            await adminDb.collection('bundles').doc(docId).create({
+                ...data,
+                createdAt: FieldValue.serverTimestamp(),
+                updatedAt: FieldValue.serverTimestamp(),
+            });
+            return 'created';
+        } catch (adminErr: any) {
+            const code = adminErr?.code;
+            const msg = String(adminErr?.message || '').toUpperCase();
+            if (code === 6 || code === 'already-exists' || msg.includes('ALREADY_EXISTS')) {
+                return 'already_exists';
+            }
+            if (!idToken || !isAdminSdkPermissionError(adminErr)) {
+                throw adminErr;
+            }
+            console.warn(`[Admin Seed] Admin SDK returned PERMISSION_DENIED for bundles/${docId}; retrying create-only REST write.`);
+        }
+    }
+
+    const { baseDocsUrl } = getFirestoreRestBaseUrl();
+    const fields: Record<string, any> = {};
+    const nowIso = new Date().toISOString();
+    const payload = { ...data, createdAt: { __firestoreTimestamp: nowIso }, updatedAt: { __firestoreTimestamp: nowIso } };
+    for (const [k, v] of Object.entries(payload)) {
+        if (v !== undefined) {
+            fields[k] = encodeFirestoreRestValue(v);
+        }
+    }
+
+    const resp = await axios.patch(
+        `${baseDocsUrl}/bundles/${encodeURIComponent(docId)}?currentDocument.exists=false`,
+        { fields },
+        {
+            headers: {
+                Authorization: `Bearer ${idToken}`,
+                'Content-Type': 'application/json',
+            },
+            timeout: 12000,
+            validateStatus: () => true,
+        }
+    );
+
+    if (resp.status >= 200 && resp.status < 300) {
+        return 'created';
+    }
+    const errStatus = String(resp.data?.error?.status || '').toUpperCase();
+    const errMsg = String(resp.data?.error?.message || '').toUpperCase();
+    if (
+        resp.status === 409 ||
+        errStatus === 'ALREADY_EXISTS' ||
+        errStatus === 'FAILED_PRECONDITION' ||
+        errMsg.includes('ALREADY EXISTS') ||
+        errMsg.includes('DOCUMENT ALREADY EXISTS')
+    ) {
+        return 'already_exists';
+    }
+    const err: any = new Error(resp.data?.error?.message || `Bundle seed create failed with status ${resp.status}`);
+    err.httpStatus = resp.status;
+    throw err;
+}
+
+// REST Endpoint: Legacy non-mutating seed notice
+app.get('/api/seed-fc', (_req, res) => {
+    res.json({
+        success: true,
+        message: 'Client seeding is disabled. Use authenticated POST /api/admin/seed-bundles.',
+    });
+});
+
+// REST Endpoint: Concurrency-safe, idempotent admin-only bundle seeding
+app.post('/api/admin/seed-bundles', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    try {
+        const authUser = await verifyRequestUser(req);
+        if (!authUser) {
+            return res.status(401).json({ success: false, error: 'Authentication required' });
+        }
+        if (!ADMIN_EMAILS_LIST.includes(authUser.email.toLowerCase().trim())) {
+            return res.status(403).json({ success: false, error: 'Admin authorization required' });
+        }
+
+        const catalog = String(req.body?.catalog || '').trim().toLowerCase() as SeedCatalogName;
+        const allowedCatalogs: SeedCatalogName[] = ['core_mtn', 'core_airteltigo', 'fc_mobile_points', 'all'];
+        if (!allowedCatalogs.includes(catalog)) {
+            return res.status(400).json({
+                success: false,
+                error: `Invalid catalog "${catalog}". Allowed: ${allowedCatalogs.join(', ')}`,
+            });
+        }
+
+        const idToken = String(req.headers['authorization'] || '').slice(7).trim();
+        const candidates = getSeedBundlesForCatalog(catalog);
+        const result = await seedBundleCatalogSafely({
+            catalogName: catalog,
+            candidates,
+            lockKey: 'bundles:seed',
+            adapter: {
+                listAllBundles: async () => {
+                    const snap = await clientGetDocs(clientCollection(serverClientDb, 'bundles'));
+                    return snap.docs.map((d) => ({ id: d.id, ...(d.data() || {}) }));
+                },
+                createBundleIfAbsent: (docId, data) => createAdminBundleIfAbsent(docId, data, idToken),
+            },
+        });
+
+        if (result.created > 0) {
+            invalidateServerReadCache('bundles:all');
+            invalidateServerReadCache('public:bootstrap');
+            lastSeoBundleFetch = 0;
+        }
+
+        return res.status(200).json({ success: true, ...result });
+    } catch (err: any) {
+        console.error('[Admin Seed Bundles Error]:', err?.message || err);
+        const statusCode = err?.httpStatus === 401 || err?.httpStatus === 403 ? err.httpStatus : 500;
+        return res.status(statusCode).json({
+            success: false,
+            error: err?.message || 'Failed to seed bundle catalog',
+        });
+    }
 });
 
 // REST Endpoint: Stream Player (Secure Viewer)

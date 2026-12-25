@@ -1,10 +1,16 @@
 import { Bundle } from "@/src/types";
+import {
+  resolveAgentSavedPriceWithConflicts,
+  resolveBundleWholesalePrice,
+} from "./bundleCatalogShared";
+import { roundMoney } from "./paymentFees";
 
 export interface BundlePricingOptions {
   agentContext?: any;
   isAgentMode?: boolean;
   isAgentUser?: boolean;
   isDiscountActive?: boolean;
+  bundleAliasIds?: string[];
 }
 
 export type ProcessedBundle = Bundle & {
@@ -16,7 +22,8 @@ export type ProcessedBundle = Bundle & {
 
 /**
  * Resolves customer-facing retail price, agent wholesale price, and agent storefront price
- * from the authoritative Firestore bundle record (`bundle.price`).
+ * from the authoritative Firestore bundle record (`bundle.price`), using the shared
+ * pricing rules in `bundleCatalogShared.ts` so storefront and backend checkout stay aligned.
  */
 export function resolveBundleDisplayPricing(
   b: Bundle,
@@ -27,66 +34,41 @@ export function resolveBundleDisplayPricing(
     isAgentMode = false,
     isAgentUser = false,
     isDiscountActive = false,
+    bundleAliasIds,
   } = options;
 
   const originalPrice = Number(b.price) || 0;
-  const network = b.network || b.category || "";
-
-  const isFCPackage =
-    b.category === "FC Mobile Points" ||
-    b.category === "FC Mobile Silver" ||
-    b.network === "FC Mobile Points" ||
-    b.network === "FC Mobile Silver";
-
-  const amountStr = String(b.dataAmount || b.name || "");
-  const gbMatch = amountStr.match(/(\d+(?:\.\d+)?)\s*GB/i);
-  const gbValue = gbMatch ? parseFloat(gbMatch[1]) : 0;
-
-  const isTelecelReduced =
-    network === "Telecel" &&
-    ((gbValue >= 1 && gbValue <= 5) || (gbValue >= 10 && gbValue <= 100));
-
-  const wholesaleDeduction = isFCPackage ? 1.0 : isTelecelReduced ? 1.0 : 2.0;
-  let wholesalePrice = Math.max(0, originalPrice - wholesaleDeduction);
-
-  // Add +2Ghc to the fallback wholesale prices of MTN (1GB-6GB) in the agent store
-  if (network === "MTN" && gbValue >= 1 && gbValue <= 6) {
-    wholesalePrice += 2.0;
-  }
-
-  // Deduct 0.30 Ghc from fallback agent wholesale prices for MTN
-  if (network === "MTN") {
-    wholesalePrice = Math.max(0, wholesalePrice - 0.3);
-  }
-
-  // Manual wholesale price override if explicitly set in Admin Dashboard
-  if (
-    b.wholesalePrice != null &&
-    !isNaN(Number(b.wholesalePrice)) &&
-    Number(b.wholesalePrice) > 0
-  ) {
-    wholesalePrice = Number(b.wholesalePrice);
-  }
+  const computedWholesale = resolveBundleWholesalePrice(b);
+  const wholesalePrice = computedWholesale !== null ? computedWholesale : 0;
 
   let discountedPrice = originalPrice;
 
   if (agentContext) {
+    const aliasMap =
+      Array.isArray(bundleAliasIds) && bundleAliasIds.length > 0
+        ? { [b.id]: bundleAliasIds }
+        : undefined;
+    const saved = resolveAgentSavedPriceWithConflicts(
+      agentContext.prices,
+      b.id,
+      aliasMap,
+    );
     discountedPrice =
-      agentContext.prices?.[b.id] != null
-        ? Number(agentContext.prices[b.id])
+      saved.price !== undefined && saved.price >= wholesalePrice
+        ? roundMoney(saved.price)
         : wholesalePrice;
   } else if (isAgentMode || isAgentUser) {
     discountedPrice = wholesalePrice;
   } else if (isDiscountActive) {
     const deduction = originalPrice < 10 ? 1 : 2;
-    discountedPrice = Math.max(0, originalPrice - deduction);
+    discountedPrice = roundMoney(Math.max(0, originalPrice - deduction));
   }
 
   return {
     ...b,
-    originalPrice,
+    originalPrice: roundMoney(originalPrice),
     wholesalePrice,
-    price: discountedPrice,
+    price: roundMoney(discountedPrice),
     isDiscounted:
       !agentContext &&
       Boolean(isAgentMode || isAgentUser || isDiscountActive) &&
