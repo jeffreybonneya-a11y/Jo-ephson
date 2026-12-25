@@ -2746,7 +2746,10 @@ app.post('/api/admin/sync-payments', async (req, res) => {
             if ((entry.savedAtMs || 0) < cutoffMs) continue;
             const entryProvider = String(entry.orderData?.payment_provider || '').toLowerCase().trim();
             const entryMethod = String(entry.orderData?.paymentMethod || '').toLowerCase().trim();
-            if (entryProvider === 'moolre' || entryMethod === 'moolre') continue;
+            if (
+                (entryProvider === 'moolre' || entryMethod === 'moolre') &&
+                !(isAgentUnlockOrderDoc(entry.orderData) && entry.orderData?.persistedToFirestore === false)
+            ) continue;
             const merged = getMergedOrderData(entry.id, entry.orderData) || entry.orderData;
             missingOrders.push({
                 orderId: entry.id,
@@ -3631,7 +3634,7 @@ async function handleAdminUpdateOrderStatus(req: express.Request, res: express.R
             let agentUnlocked = false;
             let agentRelocked = false;
             const targetUserId = String(existingData.userId || '').trim();
-            if (targetUserId && (agentUnlockAction === 'grant' || (requestedStatus === 'delivered' && existingData.bundle === 'AGENT ACCESS UNLOCK'))) {
+            if (targetUserId && (agentUnlockAction === 'grant' || (requestedStatus === 'delivered' && isAgentUnlockOrderDoc(existingData)))) {
                 await serverAdminOrderOps.patchDoc('users', targetUserId, { isAgent: true }, idToken);
                 agentUnlocked = true;
             } else if (targetUserId && agentUnlockAction === 'relock') {
@@ -3769,6 +3772,55 @@ async function grantAgentAccessIdempotent(uid: string): Promise<{ granted: boole
     } catch (err: any) {
         console.warn(`[Agent Unlock] Failed to grant isAgent for ${uid}:`, err?.message || err);
         return { granted: false, alreadyAgent: false };
+    }
+}
+
+async function createPendingOrderViaRest(
+    orderId: string,
+    orderData: Record<string, any>,
+    idToken: string
+): Promise<boolean> {
+    if (!orderId || !idToken) return false;
+    try {
+        const nowIso = new Date().toISOString();
+        const payload: Record<string, any> = {
+            ...orderData,
+            createdAt: { __firestoreTimestamp: orderData.createdAtIso || nowIso },
+            updatedAt: { __firestoreTimestamp: nowIso },
+        };
+        const fields: Record<string, any> = {};
+        for (const k of Object.keys(payload)) {
+            if (payload[k] === undefined) continue;
+            const encoded = encodeFirestoreRestValue(payload[k]);
+            if (encoded !== undefined) fields[k] = encoded;
+        }
+        const { baseDocsUrl } = getFirestoreRestBaseUrl();
+        const params = new URLSearchParams();
+        params.set('currentDocument.exists', 'false');
+        const url = `${baseDocsUrl}/orders/${encodeURIComponent(orderId)}?${params.toString()}`;
+        const resp = await axios.patch(
+            url,
+            { fields },
+            {
+                headers: {
+                    Authorization: `Bearer ${idToken}`,
+                    'Content-Type': 'application/json',
+                },
+                timeout: 12000,
+                validateStatus: () => true,
+            }
+        );
+        if (resp.status === 200 || resp.status === 201) {
+            return true;
+        }
+        if (resp.status === 409 || resp.status === 412 || String(resp.data?.error?.status || '') === 'ALREADY_EXISTS') {
+            return true;
+        }
+        console.warn(`[Agent Unlock REST Create] status=${resp.status} for ${orderId}:`, resp.data?.error?.message || '');
+        return false;
+    } catch (err: any) {
+        console.warn(`[Agent Unlock REST Create] error for ${orderId}:`, err?.message || err);
+        return false;
     }
 }
 
@@ -3983,14 +4035,9 @@ app.post('/api/agent-access/prepare-order', async (req, res) => {
             updatedAtIso: nowIso,
         };
 
-        // 8. Record in localOrderLedger immediately so Admin Dashboard sync sees it right away
-        recordLocalOrder(orderId, {
-            ...(existingMatch?.data || {}),
-            ...orderDoc,
-            createdAtIso: prevCreatedAtIso,
-        });
+        const idToken = String(req.headers['authorization'] || '').slice(7).trim();
 
-        // 9. Persist durably in Firestore (preserving original createdAt when reusing)
+        // 8. Persist durably in Firestore (preserving original createdAt when reusing)
         let persistedToFirestore = false;
         try {
             const firestorePayload: Record<string, any> = {
@@ -3998,10 +4045,32 @@ app.post('/api/agent-access/prepare-order', async (req, res) => {
                 updatedAt: clientServerTimestamp(),
                 ...(!reused ? { createdAt: clientServerTimestamp() } : {}),
             };
-            persistedToFirestore = await setFirestoreDoc('orders', orderId, firestorePayload, reused);
+            if (!reused && idToken) {
+                persistedToFirestore = await createPendingOrderViaRest(orderId, { ...orderDoc, createdAtIso: prevCreatedAtIso }, idToken);
+            }
+            if (!persistedToFirestore) {
+                persistedToFirestore = await setFirestoreDoc('orders', orderId, firestorePayload, reused);
+            }
+            // If reusing an order that only existed in localOrderLedger (not yet in Firestore), create it now
+            if (!persistedToFirestore && reused && idToken) {
+                const existingSnap = await getFirestoreDoc('orders', orderId);
+                if (!existingSnap || !existingSnap.exists) {
+                    persistedToFirestore = await createPendingOrderViaRest(orderId, { ...orderDoc, createdAtIso: prevCreatedAtIso }, idToken);
+                } else {
+                    persistedToFirestore = true;
+                }
+            }
         } catch (err: any) {
             console.warn(`[Agent Unlock] Firestore persist notice for ${orderId}:`, err?.message || err);
         }
+
+        // 9. Record in localOrderLedger immediately so Admin Dashboard sync sees it right away
+        recordLocalOrder(orderId, {
+            ...(existingMatch?.data || {}),
+            ...orderDoc,
+            createdAtIso: prevCreatedAtIso,
+            persistedToFirestore,
+        });
 
         return res.json({
             success: true,
@@ -4080,8 +4149,10 @@ app.post('/api/agent-access/payment-status', async (req, res) => {
         }
 
         const nowIso = new Date().toISOString();
+        // Keep order status as 'pending' even if payment is cancelled/failed so Admin sees it
+        // in Pending Tracking and can manually unlock Agent Access at any time.
         const updates: Record<string, any> = {
-            status: requestedStatus,
+            status: 'pending',
             paymentStatus: requestedStatus,
             ...(reason ? { lastPaymentError: reason } : {}),
             updatedAtIso: nowIso,
@@ -4098,7 +4169,7 @@ app.post('/api/agent-access/payment-status', async (req, res) => {
         return res.json({
             success: true,
             orderId,
-            status: requestedStatus,
+            status: 'pending',
             paymentStatus: requestedStatus,
         });
     } catch (err: any) {

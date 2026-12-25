@@ -1924,7 +1924,19 @@ export default function AdminDashboard() {
     }
   };
 
-  const handleUnlockStore = async (userId: string, orderId?: string) => {
+  const handleUnlockStore = async (userId: string, orderId?: string, currentStatus?: string) => {
+    if (orderId && updatingOrderIds[orderId]) return;
+    const isReopen = String(currentStatus || "").toLowerCase() === "declined";
+    const confirmed = window.confirm(
+      isReopen
+        ? "Reopen this customer's Agent Store and mark the order delivered?"
+        : "Manually unlock Agent Access for this customer? This marks the order as delivered and activates their Agent Store even if payment is not complete."
+    );
+    if (!confirmed) return;
+
+    if (orderId) {
+      setUpdatingOrderIds((prev) => ({ ...prev, [orderId]: true }));
+    }
     try {
       if (orderId) {
         await persistOrderStatusViaBackend(orderId, "delivered", undefined, {
@@ -1933,9 +1945,17 @@ export default function AdminDashboard() {
       } else {
         await updateDoc(doc(db, "users", userId), { isAgent: true });
       }
-      toast.success("Agent store reopened successfully! 👑");
+      toast.success(
+        isReopen
+          ? "Agent store reopened successfully! 👑"
+          : "Agent Access unlocked manually! 👑"
+      );
     } catch (e: any) {
       toast.error(`Update failed: ${e.message}`);
+    } finally {
+      if (orderId) {
+        setUpdatingOrderIds((prev) => ({ ...prev, [orderId]: false }));
+      }
     }
   };
 
@@ -3309,6 +3329,41 @@ export default function AdminDashboard() {
                                           <div className="text-slate-700 dark:text-slate-200 font-semibold">
                                             Order Type: <span className="font-black">{order.orderType || "Agent Registration"}</span>
                                           </div>
+                                          {(() => {
+                                            const ps = String(order.paymentStatus || "").toLowerCase().trim();
+                                            const isPaid = ps === "success" || ps === "paid" || order.verifiedByBackend === true;
+                                            if (isPaid) {
+                                              return (
+                                                <div className="text-emerald-700 dark:text-emerald-400 font-black text-[9px] uppercase">
+                                                  Payment: Paid ✓
+                                                </div>
+                                              );
+                                            }
+                                            if (ps === "cancelled") {
+                                              return (
+                                                <div className="text-amber-700 dark:text-amber-400 font-black text-[9px] uppercase">
+                                                  Payment: Not Completed (Cancelled)
+                                                </div>
+                                              );
+                                            }
+                                            if (ps === "failed") {
+                                              return (
+                                                <div className="text-red-700 dark:text-red-400 font-black text-[9px] uppercase">
+                                                  Payment: Failed
+                                                </div>
+                                              );
+                                            }
+                                            return (
+                                              <div className="text-amber-700 dark:text-amber-400 font-black text-[9px] uppercase">
+                                                Payment: Unpaid / Pending
+                                              </div>
+                                            );
+                                          })()}
+                                          {order.lastPaymentError && (
+                                            <div className="text-[9px] text-slate-500 dark:text-slate-400 italic leading-tight">
+                                              {order.lastPaymentError}
+                                            </div>
+                                          )}
                                           <div className="flex items-center gap-1 text-slate-600 dark:text-slate-300 font-mono text-[9px]">
                                             <span className="truncate max-w-[190px]" title={order.id || order.reference}>
                                               Order ID: {order.id || order.reference}
@@ -3558,7 +3613,7 @@ export default function AdminDashboard() {
                                 ) : null
                               ) : (
                                 <>
-                                  {(order.status === "pending" || order.status === "pending_verification" || order.status === "paid" || order.status === "success" || order.status === "successful") && (
+                                  {(order.status === "pending" || order.status === "pending_verification" || order.status === "paid" || order.status === "success" || order.status === "successful" || ((order.bundle === "AGENT ACCESS UNLOCK" || order.serviceType === "agent_unlock") && (order.status === "cancelled" || order.status === "failed"))) && (
                                     <div className="flex flex-wrap items-center justify-end gap-1.5">
                                       <Button
                                         size="sm"
@@ -3690,12 +3745,13 @@ export default function AdminDashboard() {
                                     <Trash2 className="w-4 h-4" />
                                   </Button>
                                   {order.status === "delivered" &&
-                                    order.bundle === "AGENT ACCESS UNLOCK" &&
+                                    (order.bundle === "AGENT ACCESS UNLOCK" || order.serviceType === "agent_unlock") &&
                                     order.userId && (
                                       <Button
                                         size="sm"
                                         variant="destructive"
-                                        className="h-9 px-4 rounded-xl font-black uppercase text-[10px] shadow-sm flex items-center gap-2"
+                                        disabled={Boolean(updatingOrderIds[order.id])}
+                                        className="h-9 px-4 rounded-xl font-black uppercase text-[10px] shadow-sm flex items-center gap-2 cursor-pointer disabled:opacity-60"
                                         onClick={() =>
                                           handleRelockStore(
                                             order.userId || "",
@@ -3707,21 +3763,31 @@ export default function AdminDashboard() {
                                         Relock Store
                                       </Button>
                                     )}
-                                  {order.status === "declined" &&
-                                    order.bundle === "AGENT ACCESS UNLOCK" &&
+                                  {order.status !== "delivered" &&
+                                    (order.bundle === "AGENT ACCESS UNLOCK" || order.serviceType === "agent_unlock") &&
                                     order.userId && (
                                       <Button
                                         size="sm"
-                                        className="h-9 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-black uppercase text-[10px] shadow-sm flex items-center gap-2"
+                                        disabled={Boolean(updatingOrderIds[order.id])}
+                                        className={`h-9 px-4 rounded-xl text-white font-black uppercase text-[10px] shadow-sm flex items-center gap-2 cursor-pointer disabled:opacity-60 ${
+                                          order.status === "declined"
+                                            ? "bg-blue-600 hover:bg-blue-700"
+                                            : "bg-emerald-600 hover:bg-emerald-700"
+                                        }`}
                                         onClick={() =>
                                           handleUnlockStore(
                                             order.userId || "",
                                             order.id,
+                                            order.status,
                                           )
                                         }
                                       >
-                                        <LockOpen className="w-3 h-3" />
-                                        Reopen Store
+                                        {updatingOrderIds[order.id] ? (
+                                          <Loader2 className="w-3 h-3 animate-spin" />
+                                        ) : (
+                                          <LockOpen className="w-3 h-3" />
+                                        )}
+                                        {order.status === "declined" ? "Reopen Store" : "Unlock Access"}
                                       </Button>
                                     )}
                                 </>
@@ -6344,15 +6410,15 @@ export default function AdminDashboard() {
                     <span>Agent Orders</span>
                     {orders.filter(
                       (o) =>
-                        (o.status === "paid" || o.status === "processing") &&
-                        (o.agent_id || o.agentId || o.isAgentOrder || o.bundle === "AGENT ACCESS UNLOCK"),
+                        (o.status === "pending" || o.status === "pending_verification" || o.status === "paid" || o.status === "processing") &&
+                        (o.agent_id || o.agentId || o.isAgentOrder || o.bundle === "AGENT ACCESS UNLOCK" || o.serviceType === "agent_unlock"),
                     ).length > 0 && (
                       <span className="bg-blue-600 text-white text-[8px] px-1.5 py-0.5 rounded-full font-black">
                         {
                           orders.filter(
                             (o) =>
-                              (o.status === "paid" || o.status === "processing") &&
-                              (o.agent_id || o.agentId || o.isAgentOrder || o.bundle === "AGENT ACCESS UNLOCK"),
+                              (o.status === "pending" || o.status === "pending_verification" || o.status === "paid" || o.status === "processing") &&
+                              (o.agent_id || o.agentId || o.isAgentOrder || o.bundle === "AGENT ACCESS UNLOCK" || o.serviceType === "agent_unlock"),
                           ).length
                         }
                       </span>
@@ -6595,7 +6661,7 @@ export default function AdminDashboard() {
                         </TableRow>
                       </TableHeader>
                       <TableBody>
-                        {orders.filter((o) => o.agent_id || o.agentId)
+                        {orders.filter((o) => o.agent_id || o.agentId || o.bundle === "AGENT ACCESS UNLOCK" || o.serviceType === "agent_unlock")
                           .length === 0 ? (
                           <TableRow>
                             <TableCell
@@ -6607,7 +6673,7 @@ export default function AdminDashboard() {
                           </TableRow>
                         ) : (
                           orders
-                            .filter((o) => o.agent_id || o.agentId)
+                            .filter((o) => o.agent_id || o.agentId || o.bundle === "AGENT ACCESS UNLOCK" || o.serviceType === "agent_unlock")
                             .map((o) => (
                               <TableRow
                                 key={o.id}
@@ -6882,6 +6948,25 @@ export default function AdminDashboard() {
                                         Deliver 🚚
                                       </Button>
                                     )}
+                                    {o.status !== "delivered" &&
+                                      (o.bundle === "AGENT ACCESS UNLOCK" || o.serviceType === "agent_unlock") &&
+                                      o.userId && (
+                                        <Button
+                                          size="sm"
+                                          disabled={Boolean(updatingOrderIds[o.id])}
+                                          className="h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-black uppercase text-[9px] shadow-sm flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                                          onClick={() =>
+                                            handleUnlockStore(
+                                              o.userId || "",
+                                              o.id,
+                                              o.status,
+                                            )
+                                          }
+                                        >
+                                          {updatingOrderIds[o.id] ? <Loader2 className="w-3 h-3 animate-spin" /> : <LockOpen className="w-3 h-3" />}
+                                          {o.status === "declined" ? "Reopen Store" : "Unlock Access"}
+                                        </Button>
+                                      )}
                                     {o.status === "delivered" && (
                                       <div className="flex flex-col gap-1.5 items-end">
                                         <Badge className="bg-green-100 text-green-800 border-green-200 dark:bg-green-900/20 dark:text-green-400 dark:border-green-900/50 opacity-60 pointer-events-none text-[9px]">
