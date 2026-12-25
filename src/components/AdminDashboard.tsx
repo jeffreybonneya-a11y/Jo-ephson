@@ -1,12 +1,19 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, Suspense, lazy } from "react";
 import { db, auth } from "@/src/lib/firebase";
 import { getApiUrl } from "@/src/lib/api";
-import { seedFC } from "@/src/lib/seed";
+import {
+  subscribePublicSetting,
+  subscribePublicBundles,
+  isFirestoreQuotaCoolingDown,
+  logFirestoreNotice,
+  invalidatePublicCatalogCaches,
+} from "@/src/lib/publicStoreCache";
 import {
   collection,
   onSnapshot,
   query,
   orderBy,
+  limit,
   addDoc,
   updateDoc,
   doc,
@@ -109,13 +116,22 @@ import {
   Share2,
 } from "lucide-react";
 import { toast } from "sonner";
-import AdminBrandingManager from "./AdminBrandingManager";
-import AdminBookingCodesManager from "./AdminBookingCodesManager";
-import AdminDownloadsManager from "./AdminDownloadsManager";
-import AdminEFootballTab from "./AdminEFootballTab";
-import AdminServiceStatusManager from "./AdminServiceStatusManager";
-import AdminChristmasManager from "./AdminChristmasManager";
+const AdminBrandingManager = lazy(() => import("./AdminBrandingManager"));
+const AdminBookingCodesManager = lazy(() => import("./AdminBookingCodesManager"));
+const AdminDownloadsManager = lazy(() => import("./AdminDownloadsManager"));
+const AdminEFootballTab = lazy(() => import("./AdminEFootballTab"));
+const AdminServiceStatusManager = lazy(() => import("./AdminServiceStatusManager"));
+const AdminChristmasManager = lazy(() => import("./AdminChristmasManager"));
 import { CloudinaryImageUploader } from "@/src/components/CloudinaryImageUploader";
+
+function AdminTabFallback() {
+  return (
+    <div className="rounded-3xl border-2 bg-white dark:bg-slate-950 dark:border-slate-800 p-10 flex items-center justify-center gap-3 text-slate-500 font-bold text-sm">
+      <Loader2 className="w-5 h-5 animate-spin text-primary" />
+      Loading panel...
+    </div>
+  );
+}
 
 const parseDataAmountToMB = (amountStr: string): number => {
   if (!amountStr) return 0;
@@ -259,7 +275,11 @@ export default function AdminDashboard() {
   // Agents Hub
   const [agents, setAgents] = useState<any[]>([]);
   const [profitRequests, setProfitRequests] = useState<any[]>([]);
+  const [activeAdminTab, setActiveAdminTab] = useState<string>("tracking");
   const [orderSourceFilter, setOrderSourceFilter] = useState<'all' | 'direct' | 'agent' | 'freedata' | 'airtime'>('all');
+  const [orderSearchQuery, setOrderSearchQuery] = useState("");
+  const [orderPage, setOrderPage] = useState(1);
+  const [ordersPerPage, setOrdersPerPage] = useState(50);
   const [deleteSearchQuery, setDeleteSearchQuery] = useState("");
 
   // Customer Management States
@@ -385,165 +405,227 @@ export default function AdminDashboard() {
 
 
 
-  useEffect(() => {
-    seedFC();
+  const notifyAdminCacheInvalidation = React.useCallback((scope: 'all' | 'bundles' | 'settings' = 'all') => {
+    invalidatePublicCatalogCaches(scope);
+    const currentUser = auth.currentUser;
+    if (!currentUser) return;
+    currentUser
+      .getIdToken()
+      .then((token) =>
+        fetch(getApiUrl('/api/admin/cache/invalidate'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ scope }),
+        })
+      )
+      .catch(() => {});
+  }, []);
 
+  useEffect(() => {
     const handleReset = () => {
       setNotifierCount(0);
     };
     window.addEventListener('RESET_ADMIN_NOTIFIER', handleReset);
 
-    // 1. Fetch Announcement
-    const unsubAnnouncement = onSnapshot(
-      doc(db, "settings", "announcement"),
-      (snapshot) => {
-        if (snapshot.exists()) setAnnouncement(snapshot.data() as any);
+    // 1. Subscribe Announcement via shared cache + live admin listener
+    const unsubAnnouncement = subscribePublicSetting(
+      "announcement",
+      (data) => {
+        if (data) setAnnouncement(data as any);
       },
+      { live: true }
     );
 
-    // 2. Listen for Bundles
-    const unsubBundles = onSnapshot(collection(db, "bundles"), (snapshot) => {
-      const fetched = snapshot.docs.map(
-        (doc) => ({ id: doc.id, ...doc.data() }) as Bundle,
-      );
-      fetched.sort((a, b) => {
-        const networkOrder = { MTN: 1, Telecel: 2, AirtelTigo: 3 };
-        const orderA = networkOrder[a.network] || 99;
-        const orderB = networkOrder[b.network] || 99;
-        if (orderA !== orderB) return orderA - orderB;
+    // 2. Subscribe Bundles via shared cache + live admin listener
+    const unsubBundles = subscribePublicBundles(
+      (fetchedRaw) => {
+        const fetched = [...fetchedRaw] as Bundle[];
+        fetched.sort((a, b) => {
+          const networkOrder: Record<string, number> = { MTN: 1, Telecel: 2, AirtelTigo: 3 };
+          const orderA = networkOrder[a.network] || 99;
+          const orderB = networkOrder[b.network] || 99;
+          if (orderA !== orderB) return orderA - orderB;
 
-        const mbA = parseDataAmountToMB(a.dataAmount);
-        const mbB = parseDataAmountToMB(b.dataAmount);
-        if (mbA !== mbB) return mbA - mbB;
-        return Number(a.price) - Number(b.price);
-      });
-      setBundles(fetched);
-      setLoading(false);
-    });
+          const mbA = parseDataAmountToMB(a.dataAmount);
+          const mbB = parseDataAmountToMB(b.dataAmount);
+          if (mbA !== mbB) return mbA - mbB;
+          return Number(a.price) - Number(b.price);
+        });
+        setBundles(fetched);
+        setLoading(false);
+      },
+      { live: true }
+    );
 
-    // 3. Listen for Orders (Display all orders in real time)
-    const unsubOrders = onSnapshot(
-      collection(db, "orders"),
-      (snapshot) => {
-        const allOrders = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() as any }));
-        rawOrdersRef.current = allOrders;
-        hasLoadedOrdersSnapshotRef.current = true;
-        setRawAllOrders(allOrders);
-        const cleanOrders = deduplicateOrdersList(allOrders);
-        
-        const getOrderTime = (o: any) => {
-          if (!o) return Date.now();
-          if (o.createdAt?.seconds) return o.createdAt.seconds * 1000;
-          if (typeof o.createdAt?.toMillis === 'function') return o.createdAt.toMillis();
-          if (o.createdAt instanceof Date) return o.createdAt.getTime();
-          if (typeof o.createdAt === 'number') return o.createdAt;
-          if (typeof o.createdAt === 'string') {
-            const parsed = Date.parse(o.createdAt);
-            if (!isNaN(parsed) && parsed > 0) return parsed;
+    const quotaBlocked = isFirestoreQuotaCoolingDown();
+    const noop = () => {};
+
+    // 3. Listen for Orders (bounded to 500 most recent orders to keep reads & memory lean)
+    const unsubOrders = quotaBlocked
+      ? noop
+      : onSnapshot(
+          query(collection(db, "orders"), orderBy("createdAt", "desc"), limit(500)),
+          (snapshot) => {
+            const allOrders = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() as any }));
+            rawOrdersRef.current = allOrders;
+            hasLoadedOrdersSnapshotRef.current = true;
+            setRawAllOrders(allOrders);
+            const cleanOrders = deduplicateOrdersList(allOrders);
+
+            const getOrderTime = (o: any) => {
+              if (!o) return Date.now();
+              if (o.createdAt?.seconds) return o.createdAt.seconds * 1000;
+              if (typeof o.createdAt?.toMillis === 'function') return o.createdAt.toMillis();
+              if (o.createdAt instanceof Date) return o.createdAt.getTime();
+              if (typeof o.createdAt === 'number') return o.createdAt;
+              if (typeof o.createdAt === 'string') {
+                const parsed = Date.parse(o.createdAt);
+                if (!isNaN(parsed) && parsed > 0) return parsed;
+              }
+              return Date.now();
+            };
+
+            cleanOrders.sort((a, b) => getOrderTime(b) - getOrderTime(a));
+
+            const resetTimeStr = localStorage.getItem('admin_notifier_reset_time');
+            const resetTime = resetTimeStr ? parseInt(resetTimeStr, 10) : 0;
+            const unreadNewOrders = cleanOrders.filter((o) => {
+              const orderTime = getOrderTime(o);
+              return orderTime > resetTime;
+            }).length;
+
+            setNotifierCount(unreadNewOrders);
+            setOrders(cleanOrders);
+
+            if (!didInitialPaymentSyncRef.current) {
+              didInitialPaymentSyncRef.current = true;
+              syncPendingPaymentsRef.current?.(true).catch(() => {});
+            }
+          },
+          (err: any) => {
+            logFirestoreNotice("[Admin Orders]", err);
           }
-          return Date.now();
-        };
-
-        cleanOrders.sort((a, b) => getOrderTime(b) - getOrderTime(a));
-        
-        const resetTimeStr = localStorage.getItem('admin_notifier_reset_time');
-        const resetTime = resetTimeStr ? parseInt(resetTimeStr, 10) : 0;
-        const unreadNewOrders = cleanOrders.filter((o) => {
-          const orderTime = getOrderTime(o);
-          return orderTime > resetTime;
-        }).length;
-        
-        setNotifierCount(unreadNewOrders);
-        setOrders(cleanOrders);
-
-        if (!didInitialPaymentSyncRef.current) {
-          didInitialPaymentSyncRef.current = true;
-          syncPendingPaymentsRef.current?.(true).catch(() => {});
-        }
-      },
-      (err) => {
-        console.error("Orders listener error:", err);
-      }
-    );
+        );
 
     const handleResetNotifierEvent = () => {
       setNotifierCount(0);
     };
     window.addEventListener('RESET_ADMIN_NOTIFIER', handleResetNotifierEvent);
 
-    // 4. Listen for Messages
-    const unsubMessages = onSnapshot(
-      query(collection(db, "messages"), orderBy("createdAt", "desc")),
-      (snapshot) => {
-        setMessages(
-          snapshot.docs.map(
-            (doc) => ({ id: doc.id, ...doc.data() }) as Message,
-          ),
-        );
-      },
-    );
-
-    // 5. Fetch Users
-    const unsubUsers = onSnapshot(collection(db, "users"), (snapshot) => {
-      setUsers(
-        snapshot.docs.map(
-          (doc) => ({ id: doc.id, ...doc.data() }) as any as UserProfile,
-        ),
-      );
-    });
-
-    // 6. Listen for Complaints
-    const unsubComplaints = onSnapshot(
-      query(collection(db, "complaints"), orderBy("createdAt", "desc")),
-      (snapshot) => {
-        setComplaints(
-          snapshot.docs.map(
-            (doc) => ({ id: doc.id, ...doc.data() }) as Complaint,
-          ),
-        );
-      },
-    );
-
-    // 7. Listen for Agents & keep sanitized public /agent_stores catalog in sync
-    const syncedAgentStoreIds = new Set<string>();
-    const unsubAgents = onSnapshot(collection(db, "agents"), (snapshot) => {
-      const list = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
-      setAgents(list);
-      list.forEach((ag: any) => {
-        if (!ag?.id || !ag?.agent_slug || !ag?.agent_name || syncedAgentStoreIds.has(ag.id)) return;
-        syncedAgentStoreIds.add(ag.id);
-        setDoc(
-          doc(db, "agent_stores", ag.id),
-          {
-            id: ag.id,
-            agent_name: String(ag.agent_name).trim(),
-            agent_slug: String(ag.agent_slug).trim(),
-            prices: ag.prices || {},
-            updated_at: serverTimestamp(),
+    // 4. Listen for Messages (bounded)
+    const unsubMessages = quotaBlocked
+      ? noop
+      : onSnapshot(
+          query(collection(db, "messages"), orderBy("createdAt", "desc"), limit(100)),
+          (snapshot) => {
+            setMessages(
+              snapshot.docs.map(
+                (doc) => ({ id: doc.id, ...doc.data() }) as Message,
+              ),
+            );
           },
-          { merge: true }
-        ).catch(() => {});
-      });
-    });
+          (err: any) => {
+            logFirestoreNotice("[Admin Messages]", err);
+          }
+        );
 
-    // 8. Listen for Profit Requests
-    const unsubProfitRequests = onSnapshot(
-      collection(db, "profit_requests"),
-      (snapshot) => {
-        const list = snapshot.docs.map((doc) => ({
-          id: doc.id,
-          ...doc.data(),
-        }));
-        setProfitRequests(list);
-      },
-    );
+    // 5. Fetch Users (bounded)
+    const unsubUsers = quotaBlocked
+      ? noop
+      : onSnapshot(
+          query(collection(db, "users"), limit(300)),
+          (snapshot) => {
+            setUsers(
+              snapshot.docs.map(
+                (doc) => ({ id: doc.id, ...doc.data() }) as any as UserProfile,
+              ),
+            );
+          },
+          (err: any) => {
+            logFirestoreNotice("[Admin Users]", err);
+          }
+        );
 
-    // 9. Listen for Results Checker Settings
-    const unsubResultsChecker = onSnapshot(
-      doc(db, "settings", "results_checker"),
-      (snapshot) => {
-        if (snapshot.exists()) {
-          const data = snapshot.data();
+    // 6. Listen for Complaints (bounded)
+    const unsubComplaints = quotaBlocked
+      ? noop
+      : onSnapshot(
+          query(collection(db, "complaints"), orderBy("createdAt", "desc"), limit(200)),
+          (snapshot) => {
+            setComplaints(
+              snapshot.docs.map(
+                (doc) => ({ id: doc.id, ...doc.data() }) as Complaint,
+              ),
+            );
+          },
+          (err: any) => {
+            logFirestoreNotice("[Admin Complaints]", err);
+          }
+        );
+
+    // 7. Listen for Agents & keep sanitized public /agent_stores catalog in sync (once per session)
+    const syncedAgentStoreIds = new Set<string>();
+    let didSessionAgentSync = false;
+    try {
+      didSessionAgentSync = sessionStorage.getItem('dgn_agent_stores_synced_v1') === '1';
+    } catch {}
+    const unsubAgents = quotaBlocked
+      ? noop
+      : onSnapshot(
+          query(collection(db, "agents"), limit(200)),
+          (snapshot) => {
+            const list = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+            setAgents(list);
+            if (!didSessionAgentSync) {
+              didSessionAgentSync = true;
+              try { sessionStorage.setItem('dgn_agent_stores_synced_v1', '1'); } catch {}
+              list.forEach((ag: any) => {
+                if (!ag?.id || !ag?.agent_slug || !ag?.agent_name || syncedAgentStoreIds.has(ag.id)) return;
+                syncedAgentStoreIds.add(ag.id);
+                setDoc(
+                  doc(db, "agent_stores", ag.id),
+                  {
+                    id: ag.id,
+                    agent_name: String(ag.agent_name).trim(),
+                    agent_slug: String(ag.agent_slug).trim(),
+                    prices: ag.prices || {},
+                    updated_at: serverTimestamp(),
+                  },
+                  { merge: true }
+                ).catch(() => {});
+              });
+            }
+          },
+          (err: any) => {
+            logFirestoreNotice("[Admin Agents]", err);
+          }
+        );
+
+    // 8. Listen for Profit Requests (bounded)
+    const unsubProfitRequests = quotaBlocked
+      ? noop
+      : onSnapshot(
+          query(collection(db, "profit_requests"), limit(200)),
+          (snapshot) => {
+            const list = snapshot.docs.map((doc) => ({
+              id: doc.id,
+              ...doc.data(),
+            }));
+            setProfitRequests(list);
+          },
+          (err: any) => {
+            logFirestoreNotice("[Admin Profit Requests]", err);
+          }
+        );
+
+    // 9. Listen for Results Checker Settings (shared cache)
+    const unsubResultsChecker = subscribePublicSetting(
+      "results_checker",
+      (data) => {
+        if (data) {
           if (typeof data.pricePerChecker === "number") {
             setPricePerChecker(data.pricePerChecker);
           }
@@ -560,15 +642,15 @@ export default function AdminDashboard() {
             setRcOutOfStock(false);
           }
         }
-      }
+      },
+      { live: true }
     );
 
-    // 10. Listen for Get Free Data Service Settings
-    const unsubFreeData = onSnapshot(
-      doc(db, "settings", "free_data"),
-      (snapshot) => {
-        if (snapshot.exists()) {
-          const data = snapshot.data();
+    // 10. Listen for Get Free Data Service Settings (shared cache)
+    const unsubFreeData = subscribePublicSetting(
+      "free_data",
+      (data) => {
+        if (data) {
           setIsFreeDataDisabled(!!data.disabled);
           if (data.price !== undefined && data.price !== null) {
             setFreeDataPrice(Number(data.price));
@@ -579,15 +661,15 @@ export default function AdminDashboard() {
           setIsFreeDataDisabled(false);
           setFreeDataPrice(1);
         }
-      }
+      },
+      { live: true }
     );
 
-    // 10b. Listen for Referral Promo Settings
-    const unsubReferralPromo = onSnapshot(
-      doc(db, "settings", "referral_promo"),
-      (snapshot) => {
-        if (snapshot.exists()) {
-          const data = snapshot.data();
+    // 10b. Listen for Referral Promo Settings (shared cache)
+    const unsubReferralPromo = subscribePublicSetting(
+      "referral_promo",
+      (data) => {
+        if (data) {
           setIsReferralPromoDisabled(Boolean(data.disabled));
           if (data.rewardDescription) {
             setReferralRewardText(data.rewardDescription);
@@ -598,45 +680,30 @@ export default function AdminDashboard() {
         } else {
           setIsReferralPromoDisabled(false);
         }
-      }
-    );
-
-    // Listen for all referral records
-    const unsubAllReferrals = onSnapshot(
-      collection(db, "referrals"),
-      (snapshot) => {
-        const list = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
-        setAllReferralsList(list);
       },
-      (err) => {
-        console.warn("Notice: referrals collection query:", err);
-      }
+      { live: true }
     );
 
-    // 11. Listen for General Agent Store Wholesale / Creation Price Setting
-    const unsubAgentStoreSetting = onSnapshot(
-      doc(db, "settings", "agent_store"),
-      (snapshot) => {
-        if (snapshot.exists()) {
-          const data = snapshot.data();
-          if (typeof data.price === "number") {
-            setAgentStorePrice(data.price);
-          }
+    // 11. Listen for General Agent Store Wholesale / Creation Price Setting (shared cache)
+    const unsubAgentStoreSetting = subscribePublicSetting(
+      "agent_store",
+      (data) => {
+        if (data && typeof data.price === "number") {
+          setAgentStorePrice(data.price);
         }
-      }
+      },
+      { live: true }
     );
 
-    // 12. Listen for Configurable Hidden Charges / Gateway Fees Setting
-    const unsubHiddenChargesSetting = onSnapshot(
-      doc(db, "settings", "hidden_charges"),
-      (snapshot) => {
-        if (snapshot.exists()) {
-          const data = snapshot.data();
+    // 12. Listen for Configurable Hidden Charges / Gateway Fees Setting (shared cache)
+    const unsubHiddenChargesSetting = subscribePublicSetting(
+      "hidden_charges",
+      (data) => {
+        if (data) {
           if (typeof data.agentStoreCharge === "number") {
             setHiddenAgentStoreCharge(data.agentStoreCharge);
           }
 
-          // Retail (Main Store) Charges
           if (typeof data.retailMTNCharge === "number") setHiddenRetailMTNCharge(data.retailMTNCharge);
           else if (typeof data.mtnCharge === "number") setHiddenRetailMTNCharge(data.mtnCharge);
           else if (typeof data.mainStoreMTNCharge === "number") setHiddenRetailMTNCharge(data.mainStoreMTNCharge);
@@ -655,23 +722,21 @@ export default function AdminDashboard() {
           if (typeof data.retailResultsCheckerCharge === "number") setHiddenRetailResultsCheckerCharge(data.retailResultsCheckerCharge);
           else if (typeof data.resultsCheckerCharge === "number") setHiddenRetailResultsCheckerCharge(data.resultsCheckerCharge);
 
-          // Wholesale (Agent Store) Charges
           if (typeof data.wholesaleMTNCharge === "number") setHiddenWholesaleMTNCharge(data.wholesaleMTNCharge);
           if (typeof data.wholesaleTelecelCharge === "number") setHiddenWholesaleTelecelCharge(data.wholesaleTelecelCharge);
           if (typeof data.wholesaleAirtelTigoCharge === "number") setHiddenWholesaleAirtelTigoCharge(data.wholesaleAirtelTigoCharge);
           if (typeof data.wholesaleGameCharge === "number") setHiddenWholesaleGameCharge(data.wholesaleGameCharge);
           if (typeof data.wholesaleResultsCheckerCharge === "number") setHiddenWholesaleResultsCheckerCharge(data.wholesaleResultsCheckerCharge);
         }
-      }
+      },
+      { live: true }
     );
 
-    // 13. Listen for Fast Delivery Settings (Customer vs Agent separated)
-    const unsubFastDelivery = onSnapshot(
-      doc(db, "settings", "fast_delivery"),
-      (snapshot) => {
-        if (snapshot.exists()) {
-          const data = snapshot.data();
-          // Customer Fast Delivery
+    // 13. Listen for Fast Delivery Settings (shared cache)
+    const unsubFastDelivery = subscribePublicSetting(
+      "fast_delivery",
+      (data) => {
+        if (data) {
           const cEnabled = data.customerEnabled !== undefined ? Boolean(data.customerEnabled) : true;
           let cFee = 1.50;
           if (data.customerFee != null) {
@@ -685,7 +750,6 @@ export default function AdminDashboard() {
           setCustomerFastDeliveryFee(cFee);
           setCustomerFastDeliveryFeeInput(cFee);
 
-          // Agent Fast Delivery
           const aEnabled = data.agentEnabled !== undefined ? Boolean(data.agentEnabled) : true;
           let aFee = 1.00;
           if (data.agentFee != null) {
@@ -703,15 +767,15 @@ export default function AdminDashboard() {
           setAgentFastDeliveryFee(1.00);
           setAgentFastDeliveryFeeInput(1.00);
         }
-      }
+      },
+      { live: true }
     );
 
-    // 14. Listen for Airtime Settings
-    const unsubAirtime = onSnapshot(
-      doc(db, "settings", "airtime"),
-      (snapshot) => {
-        if (snapshot.exists()) {
-          const data = snapshot.data();
+    // 14. Listen for Airtime Settings (shared cache)
+    const unsubAirtime = subscribePublicSetting(
+      "airtime",
+      (data) => {
+        if (data) {
           const enabled = data.enabled !== undefined ? Boolean(data.enabled) : true;
           let fee = 1.00;
           if (data.serviceCharge != null) {
@@ -726,7 +790,8 @@ export default function AdminDashboard() {
           setAirtimeServiceFee(1.00);
           setAirtimeServiceFeeInput(1.00);
         }
-      }
+      },
+      { live: true }
     );
 
     return () => {
@@ -742,13 +807,28 @@ export default function AdminDashboard() {
       unsubResultsChecker();
       unsubFreeData();
       unsubReferralPromo();
-      unsubAllReferrals();
       unsubAgentStoreSetting();
       unsubHiddenChargesSetting();
       unsubFastDelivery();
       unsubAirtime();
     };
   }, []);
+
+  // Load referrals only when the Free Data Settings tab is opened
+  useEffect(() => {
+    if (activeAdminTab !== "disable_free_data" || isFirestoreQuotaCoolingDown()) return;
+    const unsubAllReferrals = onSnapshot(
+      query(collection(db, "referrals"), limit(200)),
+      (snapshot) => {
+        const list = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+        setAllReferralsList(list);
+      },
+      (err) => {
+        logFirestoreNotice("[Admin Referrals]", err);
+      }
+    );
+    return () => unsubAllReferrals();
+  }, [activeAdminTab]);
 
   const ordersRef = React.useRef<any[]>([]);
   ordersRef.current = orders;
@@ -951,8 +1031,17 @@ export default function AdminDashboard() {
 
   useEffect(() => {
     const interval = setInterval(() => {
+      const hasAnyPending = (ordersRef.current || []).some((o) => {
+        const s = String(o.status || "").toLowerCase().trim();
+        const ps = String(o.paymentStatus || "").toLowerCase().trim();
+        return s !== "delivered" && s !== "completed" && s !== "declined" && s !== "cancelled" && s !== "failed" && s !== "paid" && s !== "success" && s !== "successful" && ps !== "success" && ps !== "paid";
+      });
+      // Throttle background sync to 30s when there are zero pending orders
+      if (!hasAnyPending && Date.now() - lastPaymentSyncAtRef.current < 30000) {
+        return;
+      }
       syncPendingPaymentsWithBackend(false);
-    }, 8000);
+    }, 10000);
     return () => clearInterval(interval);
   }, [syncPendingPaymentsWithBackend]);
 
@@ -999,6 +1088,7 @@ export default function AdminDashboard() {
         },
         { merge: true }
       );
+      notifyAdminCacheInvalidation('settings');
       toast.success("Airtime settings saved successfully! 📞👑");
     } catch (err: any) {
       toast.error("Failed to save Airtime settings.");
@@ -1024,6 +1114,7 @@ export default function AdminDashboard() {
         },
         { merge: true }
       );
+      notifyAdminCacheInvalidation('settings');
       toast.success("Customer Fast Delivery settings saved successfully! ⚡");
     } catch (err: any) {
       toast.error("Failed to save Customer Fast Delivery settings.");
@@ -1048,6 +1139,7 @@ export default function AdminDashboard() {
         },
         { merge: true }
       );
+      notifyAdminCacheInvalidation('settings');
       toast.success("Agent Fast Delivery settings saved successfully! ⚡👨‍💼");
     } catch (err: any) {
       toast.error("Failed to save Agent Fast Delivery settings.");
@@ -1062,9 +1154,10 @@ export default function AdminDashboard() {
       await setDoc(doc(db, "settings", "free_data"), { disabled, price: Number(price) }, { merge: true });
       setIsFreeDataDisabled(disabled);
       setFreeDataPrice(Number(price));
+      notifyAdminCacheInvalidation('settings');
       toast.success("Free Data settings updated successfully! 🎁");
     } catch (err) {
-      console.error(err);
+      logFirestoreNotice("[Admin Save Free Data]", err);
       toast.error("Failed to update Free Data setting.");
     } finally {
       setIsUpdatingPrice(false);
@@ -1087,9 +1180,10 @@ export default function AdminDashboard() {
       setIsReferralPromoDisabled(disabled);
       if (rewardText !== undefined) setReferralRewardText(rewardText);
       if (tiersText !== undefined) setReferralRewardTiers(tiersText);
+      notifyAdminCacheInvalidation('settings');
       toast.success("Referral & Share Promo settings updated! 👑");
     } catch (err) {
-      console.error("Failed to update referral promo settings:", err);
+      logFirestoreNotice("[Admin Save Referral Promo]", err);
       toast.error("Failed to update Referral Promo settings.");
     } finally {
       setIsUpdatingReferralPromo(false);
@@ -1097,9 +1191,15 @@ export default function AdminDashboard() {
   };
 
   useEffect(() => {
+    const CORE_SEED_KEY = "dgn_core_bundles_seeded_v1";
+    try {
+      if (localStorage.getItem(CORE_SEED_KEY) === "1") return;
+    } catch {}
+    if (isFirestoreQuotaCoolingDown()) return;
+
     const seed = async () => {
       // MTN
-      const q = query(collection(db, "bundles"), where("network", "==", "MTN"));
+      const q = query(collection(db, "bundles"), where("network", "==", "MTN"), limit(50));
       const snaps = await getDocs(q);
       const existing = snaps.docs.map((d) =>
         String(d.data().dataAmount).toLowerCase().replace(/\s/g, ""),
@@ -1169,6 +1269,7 @@ export default function AdminDashboard() {
       const qAirtel = query(
         collection(db, "bundles"),
         where("network", "==", "AirtelTigo"),
+        limit(50),
       );
       const snapsAirtel = await getDocs(qAirtel);
       const existingAirtel = snapsAirtel.docs.map((d) =>
@@ -1246,8 +1347,9 @@ export default function AdminDashboard() {
         }
       }
 
+      try { localStorage.setItem("dgn_core_bundles_seeded_v1", "1"); } catch {}
     };
-    seed().catch(console.error);
+    seed().catch((err) => logFirestoreNotice("[Admin Core Seed]", err));
   }, []);
 
   const handleSaveBundle = async (e: React.FormEvent) => {
@@ -1291,6 +1393,7 @@ export default function AdminDashboard() {
 
       if (editingBundle) {
         await updateDoc(doc(db, "bundles", editingBundle.id), data);
+        notifyAdminCacheInvalidation('bundles');
         toast.success("Product updated successfully!");
       } else {
         // Prevent duplicate active bundle creation
@@ -1317,6 +1420,7 @@ export default function AdminDashboard() {
           ...data,
           createdAt: serverTimestamp(),
         });
+        notifyAdminCacheInvalidation('bundles');
         toast.success("Product created successfully!");
       }
       setEditingBundle(null);
@@ -1387,6 +1491,7 @@ export default function AdminDashboard() {
       }
 
       await updateDoc(doc(db, "bundles", bundleId), updateData);
+      notifyAdminCacheInvalidation('bundles');
       toast.success("Package pricing and hidden fees saved successfully! 🏷️");
     } catch (err: any) {
       toast.error(`Failed to update package pricing: ${err.message}`);
@@ -1401,6 +1506,7 @@ export default function AdminDashboard() {
         wholesaleHiddenFee: null,
         updatedAt: serverTimestamp(),
       });
+      notifyAdminCacheInvalidation('bundles');
       setWholesaleInputs((prev) => {
         const next = { ...prev };
         delete next[bundleId];
@@ -1470,6 +1576,7 @@ export default function AdminDashboard() {
         { merge: true },
       );
 
+      notifyAdminCacheInvalidation('all');
       toast.success(`Updated pricing for ${count} package(s) and Agent Store price! 🏷️`);
     } catch (err: any) {
       toast.error(`Error saving wholesale prices: ${err.message}`);
@@ -1489,6 +1596,7 @@ export default function AdminDashboard() {
         },
         { merge: true },
       );
+      notifyAdminCacheInvalidation('settings');
       toast.success(`General Agent Store price updated to GHS ${Number(agentStorePrice).toFixed(2)}! 👑`);
     } catch (err: any) {
       toast.error(`Failed to update Agent Store price: ${err.message}`);
@@ -1503,14 +1611,12 @@ export default function AdminDashboard() {
       await setDoc(
         doc(db, "settings", "hidden_charges"),
         {
-          // Retail (Main Store / Non-Agent)
           retailMTNCharge: Number(hiddenRetailMTNCharge) || 0,
           retailTelecelCharge: Number(hiddenRetailTelecelCharge) || 0,
           retailAirtelTigoCharge: Number(hiddenRetailAirtelTigoCharge) || 0,
           retailGameCharge: Number(hiddenRetailGameCharge) || 0,
           retailResultsCheckerCharge: Number(hiddenRetailResultsCheckerCharge) || 0,
 
-          // Wholesale (Agent Store / Agents)
           wholesaleMTNCharge: Number(hiddenWholesaleMTNCharge) || 0,
           wholesaleTelecelCharge: Number(hiddenWholesaleTelecelCharge) || 0,
           wholesaleAirtelTigoCharge: Number(hiddenWholesaleAirtelTigoCharge) || 0,
@@ -1518,7 +1624,6 @@ export default function AdminDashboard() {
           wholesaleResultsCheckerCharge: Number(hiddenWholesaleResultsCheckerCharge) || 0,
           agentStoreCharge: Number(hiddenAgentStoreCharge) || 0,
 
-          // Fallbacks for older readers
           mtnCharge: Number(hiddenRetailMTNCharge) || 0,
           mainStoreMTNCharge: Number(hiddenRetailMTNCharge) || 0,
           telecelCharge: Number(hiddenRetailTelecelCharge) || 0,
@@ -1532,6 +1637,7 @@ export default function AdminDashboard() {
         },
         { merge: true },
       );
+      notifyAdminCacheInvalidation('settings');
       toast.success("Retail and Wholesale checkout charges saved independently! 💳✨");
     } catch (err: any) {
       toast.error(`Failed to save checkout charges: ${err.message}`);
@@ -1585,6 +1691,7 @@ export default function AdminDashboard() {
         },
         { merge: true },
       );
+      notifyAdminCacheInvalidation('settings');
       toast.success("All hidden charges set to 0.00 GHS (Zero Extra Charges)! 🛡️");
     } catch (err: any) {
       toast.error(`Failed to zero charges: ${err.message}`);
@@ -1602,6 +1709,7 @@ export default function AdminDashboard() {
         },
         { merge: true },
       );
+      notifyAdminCacheInvalidation('settings');
       toast.success("Results Checker wholesale price updated! 🎓");
     } catch (err: any) {
       toast.error(`Failed to update Results Checker wholesale price: ${err.message}`);
@@ -2252,6 +2360,7 @@ export default function AdminDashboard() {
     e.preventDefault();
     try {
       await updateDoc(doc(db, "settings", "announcement"), announcement);
+      notifyAdminCacheInvalidation('settings');
       toast.success("Announcement updated! 👑");
     } catch (error: any) {
       toast.error(`Failed: ${error.message}`);
@@ -2274,6 +2383,7 @@ export default function AdminDashboard() {
         updatedBy: auth.currentUser?.email || "admin",
       }, { merge: true });
       setRcOutOfStock(newOutOfStockState);
+      notifyAdminCacheInvalidation('settings');
       toast.success(newOutOfStockState ? "Results Checker marked as OUT OF STOCK 🚫" : "Results Checker marked as IN STOCK ✅");
     } catch (error: any) {
       toast.error(`Failed to update stock status: ${error.message}`);
@@ -2292,6 +2402,7 @@ export default function AdminDashboard() {
         isOutOfStock: rcOutOfStock,
         outOfStock: rcOutOfStock,
       }, { merge: true });
+      notifyAdminCacheInvalidation('settings');
       toast.success("Results Checker settings updated ✅");
     } catch (error: any) {
       toast.error(`Failed to update price: ${error.message}`);
@@ -2482,11 +2593,139 @@ export default function AdminDashboard() {
     return Array.from(userMap.values());
   }, [users, rawAllOrders, orders, agents, complaints, messages, profitRequests]);
 
+  // Precomputed O(N) stats for orders and customers
+  const dashboardStats = React.useMemo(() => {
+    let directCount = 0;
+    let agentCount = 0;
+    let freeDataCount = 0;
+    let airtimeCount = 0;
+    let completedCount = 0;
+    let directPendingBadge = 0;
+    let agentPendingBadge = 0;
+
+    const pendingSet = new Set(["paid", "processing", "success", "pending", "accepted", "pending_verification"]);
+    const paidSet = new Set(["paid", "completed", "success", "delivered"]);
+
+    const countByUid = new Map<string, { count: number; totalSpent: number }>();
+    const countByEmail = new Map<string, { count: number; totalSpent: number }>();
+
+    for (const o of orders) {
+      const s = String(o.status || "").toLowerCase();
+      const isAirtime = !!(o.serviceType === 'airtime' || o.category === 'Airtime' || (o.bundle && String(o.bundle).toLowerCase().includes('airtime')));
+      const isAgentSide = !!(o.agent_id || o.agentId || o.isAgentOrder || o.bundle === "AGENT ACCESS UNLOCK" || o.serviceType === "agent_unlock");
+      const isFreeData = !!(o.isFreeDataWin || o.serviceType === "Free Data Win" || o.network === "Free Data");
+
+      if (isAirtime) airtimeCount++;
+      if (isAgentSide) agentCount++;
+      else if (isFreeData) freeDataCount++;
+      else if (!isAirtime) directCount++;
+
+      if (paidSet.has(s)) completedCount++;
+      if (pendingSet.has(s)) {
+        if (isAgentSide) agentPendingBadge++;
+        else directPendingBadge++;
+      }
+
+      const amt = paidSet.has(s) ? (Number(o.amount) || Number(o.amountSent) || 0) : 0;
+      const oUid = String(o.userId || "").trim();
+      const oEmail = String(o.email || "").trim().toLowerCase();
+
+      if (oUid) {
+        const cur = countByUid.get(oUid) || { count: 0, totalSpent: 0 };
+        cur.count += 1;
+        cur.totalSpent += amt;
+        countByUid.set(oUid, cur);
+      }
+      if (oEmail) {
+        const cur = countByEmail.get(oEmail) || { count: 0, totalSpent: 0 };
+        cur.count += 1;
+        cur.totalSpent += amt;
+        countByEmail.set(oEmail, cur);
+      }
+    }
+
+    let googleCustomers = 0;
+    let totalAgentsCount = 0;
+    let totalWallet = 0;
+    for (const u of users) {
+      // unused loop replaced below by allCustomers
+    }
+    void totalAgentsCount;
+
+    for (const u of allCustomers) {
+      if (u.authProvider === 'Google' || (u.email && u.email.toLowerCase().includes('@gmail.com'))) {
+        googleCustomers++;
+      }
+      if (u.isAgent) totalAgentsCount++;
+      totalWallet += (u.walletBalance || 0);
+    }
+
+    return {
+      directCount,
+      agentCount,
+      freeDataCount,
+      airtimeCount,
+      completedCount,
+      directPendingBadge,
+      agentPendingBadge,
+      googleCustomers,
+      totalAgentsCount,
+      totalWallet,
+      countByUid,
+      countByEmail,
+    };
+  }, [orders, allCustomers, users]);
+
   const totalRegistered = allCustomers.length;
-  const totalGoogleCustomers = allCustomers.filter((u) => u.authProvider === 'Google' || (u.email && u.email.toLowerCase().includes('@gmail.com'))).length;
-  const totalAgents = allCustomers.filter((u) => u.isAgent).length;
-  const totalWalletBalances = allCustomers.reduce((sum, u) => sum + (u.walletBalance || 0), 0);
-  const totalCompletedOrders = orders.filter((o) => o.status === "completed" || o.status === "delivered" || o.status === "paid" || o.status === "success").length;
+  const totalGoogleCustomers = dashboardStats.googleCustomers;
+  const totalAgents = dashboardStats.totalAgentsCount;
+  const totalWalletBalances = dashboardStats.totalWallet;
+  const totalCompletedOrders = dashboardStats.completedCount;
+
+  const getCustomerStats = React.useCallback(
+    (u: any) => {
+      const uid1 = String(u.id || "").trim();
+      const uid2 = String(u.uid || "").trim();
+      const email = String(u.email || "").trim().toLowerCase();
+      return (
+        (uid1 && dashboardStats.countByUid.get(uid1)) ||
+        (uid2 && dashboardStats.countByUid.get(uid2)) ||
+        (email && dashboardStats.countByEmail.get(email)) ||
+        { count: 0, totalSpent: 0 }
+      );
+    },
+    [dashboardStats]
+  );
+
+  const filteredTrackingOrders = React.useMemo(() => {
+    const q = orderSearchQuery.toLowerCase().trim();
+    return orders.filter((o) => {
+      if (orderSourceFilter === 'airtime' && !(o.serviceType === 'airtime' || o.category === 'Airtime' || (o.bundle && String(o.bundle).toLowerCase().includes('airtime')))) {
+        return false;
+      }
+      if (orderSourceFilter === 'direct' && (o.agent_id || o.agentId || o.isAgentOrder || o.bundle === "AGENT ACCESS UNLOCK" || o.serviceType === "agent_unlock" || o.isFreeDataWin || o.serviceType === "Free Data Win" || o.network === "Free Data" || o.serviceType === "airtime")) {
+        return false;
+      }
+      if (orderSourceFilter === 'agent' && !(o.agent_id || o.agentId || o.isAgentOrder || o.bundle === "AGENT ACCESS UNLOCK" || o.serviceType === "agent_unlock")) {
+        return false;
+      }
+      if (orderSourceFilter === 'freedata' && !(o.isFreeDataWin || o.serviceType === "Free Data Win" || o.network === "Free Data")) {
+        return false;
+      }
+      if (q) {
+        const hay = `${o.id || ''} ${o.reference || ''} ${o.customerName || ''} ${o.email || ''} ${o.phone || ''} ${o.bundle || ''} ${o.network || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [orders, orderSourceFilter, orderSearchQuery]);
+
+  const totalOrderPages = Math.max(1, Math.ceil(filteredTrackingOrders.length / ordersPerPage));
+  const safeOrderPage = Math.min(orderPage, totalOrderPages);
+  const paginatedTrackingOrders = React.useMemo(() => {
+    const start = (safeOrderPage - 1) * ordersPerPage;
+    return filteredTrackingOrders.slice(start, start + ordersPerPage);
+  }, [filteredTrackingOrders, safeOrderPage, ordersPerPage]);
 
   const filteredUsers = React.useMemo(() => {
     const list = allCustomers.filter((u) => {
@@ -2504,12 +2743,10 @@ export default function AdminDashboard() {
 
       if (!matchesSearch) return false;
 
-      // Role filter
       if (customerRoleFilter === "admin" && u.role !== "admin") return false;
       if (customerRoleFilter === "agent" && !u.isAgent) return false;
       if (customerRoleFilter === "user" && (u.role === "admin" || u.isAgent)) return false;
 
-      // Provider filter
       const userEmailLower = (u.email || u.gmail || "").toLowerCase();
       if (customerProviderFilter === "google" && u.authProvider !== "Google" && !userEmailLower.includes("@gmail.com")) return false;
       if (customerProviderFilter === "password" && u.authProvider !== "Email/Password") return false;
@@ -2519,7 +2756,6 @@ export default function AdminDashboard() {
       return true;
     });
 
-    // Sorting
     list.sort((a, b) => {
       if (customerSortBy === "newest") {
         return getCustomerTimestampMillis(b.createdAt) - getCustomerTimestampMillis(a.createdAt);
@@ -2536,9 +2772,7 @@ export default function AdminDashboard() {
         return (b.walletBalance || 0) - (a.walletBalance || 0);
       }
       if (customerSortBy === "orders") {
-        const aOrders = orders.filter((o) => o.userId === a.id || (o.email && o.email.toLowerCase() === (a.email || '').toLowerCase())).length;
-        const bOrders = orders.filter((o) => o.userId === b.id || (o.email && o.email.toLowerCase() === (b.email || '').toLowerCase())).length;
-        return bOrders - aOrders;
+        return getCustomerStats(b).count - getCustomerStats(a).count;
       }
       if (customerSortBy === "name") {
         return (a.fullName || a.email || "").localeCompare(b.fullName || b.email || "");
@@ -2547,7 +2781,7 @@ export default function AdminDashboard() {
     });
 
     return list;
-  }, [allCustomers, customerSearchQuery, customerRoleFilter, customerProviderFilter, customerSortBy, orders]);
+  }, [allCustomers, customerSearchQuery, customerRoleFilter, customerProviderFilter, customerSortBy, getCustomerStats]);
 
   const totalCustomerPages = Math.max(1, Math.ceil(filteredUsers.length / customersPerPage));
   const safeCustomerPage = Math.min(customerPage, totalCustomerPages);
@@ -2631,7 +2865,7 @@ export default function AdminDashboard() {
         </div>
       </div>
 
-      <Tabs defaultValue="tracking" className="space-y-6">
+      <Tabs value={activeAdminTab} onValueChange={setActiveAdminTab} className="space-y-6">
         <div className="overflow-x-auto pb-2 -mx-4 px-4 scrollbar-hide">
           <TabsList className="inline-flex h-auto gap-2 p-1 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 min-w-max">
             <TabsTrigger
@@ -2639,16 +2873,9 @@ export default function AdminDashboard() {
               className="h-9 px-4 rounded-lg font-black text-[10px] uppercase tracking-widest data-[state=active]:bg-white dark:data-[state=active]:bg-slate-800 data-[state=active]:text-primary data-[state=active]:shadow-sm transition-all focus-visible:ring-0 relative"
             >
               TRACKING 👑
-              {orders.filter(
-                (o) => (o.status === "paid" || o.status === "processing" || o.status === "success" || o.status === "pending" || o.status === "accepted" || o.status === "pending_verification") && !o.agent_id && !o.agentId && !o.isAgentOrder && o.bundle !== "AGENT ACCESS UNLOCK",
-              ).length > 0 && (
+              {dashboardStats.directPendingBadge > 0 && (
                 <span className="absolute -top-1.5 -right-1 bg-red-600 text-white text-[8px] w-4.5 h-4.5 flex items-center justify-center rounded-full font-black shadow-lg">
-                  {
-                    orders.filter(
-                      (o) =>
-                        (o.status === "paid" || o.status === "processing" || o.status === "success" || o.status === "pending" || o.status === "accepted" || o.status === "pending_verification") && !o.agent_id && !o.agentId && !o.isAgentOrder && o.bundle !== "AGENT ACCESS UNLOCK",
-                    ).length
-                  }
+                  {dashboardStats.directPendingBadge}
                 </span>
               )}
             </TabsTrigger>
@@ -2714,17 +2941,9 @@ export default function AdminDashboard() {
               className="h-9 px-4 rounded-lg font-black text-[10px] uppercase tracking-widest data-[state=active]:bg-white dark:data-[state=active]:bg-slate-800 data-[state=active]:text-primary data-[state=active]:shadow-sm transition-all focus-visible:ring-0 relative"
             >
               AGENTS HUB 👑
-              {profitRequests.filter((r) => r.status === "pending").length +
-                orders.filter(
-                  (o) => (o.status === "paid" || o.status === "processing" || o.status === "success" || o.status === "pending" || o.status === "accepted" || o.status === "pending_verification") && (o.agent_id || o.agentId || o.isAgentOrder || o.bundle === "AGENT ACCESS UNLOCK"),
-                ).length >
-                0 && (
+              {profitRequests.filter((r) => r.status === "pending").length + dashboardStats.agentPendingBadge > 0 && (
                 <span className="absolute -top-1.5 -right-1 bg-primary text-secondary text-[8px] w-4.5 h-4.5 flex items-center justify-center rounded-full font-black shadow-lg">
-                  {profitRequests.filter((r) => r.status === "pending").length +
-                    orders.filter(
-                      (o) =>
-                        (o.status === "paid" || o.status === "processing" || o.status === "success" || o.status === "pending" || o.status === "accepted" || o.status === "pending_verification") && (o.agent_id || o.agentId || o.isAgentOrder || o.bundle === "AGENT ACCESS UNLOCK"),
-                    ).length}
+                  {profitRequests.filter((r) => r.status === "pending").length + dashboardStats.agentPendingBadge}
                 </span>
               )}
             </TabsTrigger>
@@ -2785,12 +3004,24 @@ export default function AdminDashboard() {
                   Orders Activity👑
                 </CardTitle>
                 
-                {/* Unified Filter Pills & Duplicate Cleanup */}
+                {/* Unified Filter Pills & Search */}
                 <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative w-full sm:w-56">
+                    <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400" />
+                    <Input
+                      placeholder="Search ID, phone, email..."
+                      value={orderSearchQuery}
+                      onChange={(e) => {
+                        setOrderSearchQuery(e.target.value);
+                        setOrderPage(1);
+                      }}
+                      className="pl-8 h-8 rounded-xl text-xs bg-white dark:bg-slate-950"
+                    />
+                  </div>
                   <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-900 p-1 rounded-xl border dark:border-slate-800">
                     <button
                       type="button"
-                      onClick={() => setOrderSourceFilter('all')}
+                      onClick={() => { setOrderSourceFilter('all'); setOrderPage(1); }}
                       className={`px-3 py-1.5 rounded-lg font-black text-[9px] uppercase tracking-wider transition-all cursor-pointer ${
                         orderSourceFilter === 'all'
                           ? 'bg-primary text-secondary shadow-sm'
@@ -2801,47 +3032,47 @@ export default function AdminDashboard() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setOrderSourceFilter('direct')}
+                      onClick={() => { setOrderSourceFilter('direct'); setOrderPage(1); }}
                       className={`px-3 py-1.5 rounded-lg font-black text-[9px] uppercase tracking-wider transition-all cursor-pointer ${
                         orderSourceFilter === 'direct'
                           ? 'bg-primary text-secondary shadow-sm'
                           : 'text-slate-500 hover:text-slate-900 dark:hover:text-white'
                       }`}
                     >
-                      Direct Shop ({orders.filter(o => !o.agent_id && !o.agentId && !o.isAgentOrder && o.bundle !== "AGENT ACCESS UNLOCK" && o.serviceType !== "agent_unlock" && !o.isFreeDataWin && o.serviceType !== "Free Data Win" && o.network !== "Free Data").length})
+                      Direct Shop ({dashboardStats.directCount})
                     </button>
                     <button
                       type="button"
-                      onClick={() => setOrderSourceFilter('agent')}
+                      onClick={() => { setOrderSourceFilter('agent'); setOrderPage(1); }}
                       className={`px-3 py-1.5 rounded-lg font-black text-[9px] uppercase tracking-wider transition-all cursor-pointer ${
                         orderSourceFilter === 'agent'
                           ? 'bg-primary text-secondary shadow-sm'
                           : 'text-slate-500 hover:text-slate-900 dark:hover:text-white'
                       }`}
                     >
-                      Agent Stores ({orders.filter(o => o.agent_id || o.agentId || o.isAgentOrder || o.bundle === "AGENT ACCESS UNLOCK" || o.serviceType === "agent_unlock").length})
+                      Agent Stores ({dashboardStats.agentCount})
                     </button>
                     <button
                       type="button"
-                      onClick={() => setOrderSourceFilter('freedata')}
+                      onClick={() => { setOrderSourceFilter('freedata'); setOrderPage(1); }}
                       className={`px-3 py-1.5 rounded-lg font-black text-[9px] uppercase tracking-wider transition-all cursor-pointer ${
                         orderSourceFilter === 'freedata'
                           ? 'bg-amber-500 text-slate-950 shadow-sm'
                           : 'text-slate-500 hover:text-slate-900 dark:hover:text-white'
                       }`}
                     >
-                      Free Data Wins ({orders.filter(o => o.isFreeDataWin || o.serviceType === "Free Data Win" || o.network === "Free Data").length})
+                      Free Data Wins ({dashboardStats.freeDataCount})
                     </button>
                     <button
                       type="button"
-                      onClick={() => setOrderSourceFilter('airtime')}
+                      onClick={() => { setOrderSourceFilter('airtime'); setOrderPage(1); }}
                       className={`px-3 py-1.5 rounded-lg font-black text-[9px] uppercase tracking-wider transition-all cursor-pointer ${
                         orderSourceFilter === 'airtime'
                           ? 'bg-amber-400 text-slate-950 shadow-sm'
                           : 'text-slate-500 hover:text-slate-900 dark:hover:text-white'
                       }`}
                     >
-                      Airtime ({orders.filter(o => o.serviceType === 'airtime' || o.category === 'Airtime' || (o.bundle && o.bundle.toLowerCase().includes('airtime'))).length})
+                      Airtime ({dashboardStats.airtimeCount})
                     </button>
                   </div>
 
@@ -2897,14 +3128,7 @@ export default function AdminDashboard() {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {orders.filter((o) => {
-                    if (orderSourceFilter === 'all') return true;
-                    if (orderSourceFilter === 'airtime') return !!(o.serviceType === 'airtime' || o.category === 'Airtime' || (o.bundle && o.bundle.toLowerCase().includes('airtime')));
-                    if (orderSourceFilter === 'direct') return !o.agent_id && !o.agentId && !o.isAgentOrder && o.bundle !== "AGENT ACCESS UNLOCK" && o.serviceType !== "agent_unlock" && !o.isFreeDataWin && o.serviceType !== "Free Data Win" && o.network !== "Free Data" && o.serviceType !== "airtime";
-                    if (orderSourceFilter === 'agent') return !!(o.agent_id || o.agentId || o.isAgentOrder || o.bundle === "AGENT ACCESS UNLOCK" || o.serviceType === "agent_unlock");
-                    if (orderSourceFilter === 'freedata') return !!(o.isFreeDataWin || o.serviceType === "Free Data Win" || o.network === "Free Data");
-                    return true;
-                  }).length === 0 ? (
+                  {filteredTrackingOrders.length === 0 ? (
                     <TableRow>
                       <TableCell
                         colSpan={5}
@@ -2914,16 +3138,7 @@ export default function AdminDashboard() {
                       </TableCell>
                     </TableRow>
                   ) : (
-                    orders
-                      .filter((o) => {
-                        if (orderSourceFilter === 'all') return true;
-                        if (orderSourceFilter === 'airtime') return !!(o.serviceType === 'airtime' || o.category === 'Airtime' || (o.bundle && o.bundle.toLowerCase().includes('airtime')));
-                        if (orderSourceFilter === 'direct') return !o.agent_id && !o.agentId && !o.isAgentOrder && o.bundle !== "AGENT ACCESS UNLOCK" && o.serviceType !== "agent_unlock" && !o.isFreeDataWin && o.serviceType !== "Free Data Win" && o.network !== "Free Data" && o.serviceType !== "airtime";
-                        if (orderSourceFilter === 'agent') return !!(o.agent_id || o.agentId || o.isAgentOrder || o.bundle === "AGENT ACCESS UNLOCK" || o.serviceType === "agent_unlock");
-                        if (orderSourceFilter === 'freedata') return !!(o.isFreeDataWin || o.serviceType === "Free Data Win" || o.network === "Free Data");
-                        return true;
-                      })
-                      .map((order) => (
+                    paginatedTrackingOrders.map((order) => (
                         <TableRow
                           key={order.id}
                           className="hover:bg-primary/5 transition-colors group dark:border-slate-800"
@@ -3518,6 +3733,51 @@ export default function AdminDashboard() {
                   )}
                 </TableBody>
               </Table>
+              {filteredTrackingOrders.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-t dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 text-xs">
+                  <div className="text-slate-500 font-bold">
+                    Showing {Math.min((safeOrderPage - 1) * ordersPerPage + 1, filteredTrackingOrders.length)}–
+                    {Math.min(safeOrderPage * ordersPerPage, filteredTrackingOrders.length)} of {filteredTrackingOrders.length} orders
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <select
+                      aria-label="Orders per page"
+                      value={ordersPerPage}
+                      onChange={(e) => {
+                        setOrdersPerPage(Number(e.target.value));
+                        setOrderPage(1);
+                      }}
+                      className="h-8 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 text-xs font-bold"
+                    >
+                      <option value={25}>25 / page</option>
+                      <option value={50}>50 / page</option>
+                      <option value={100}>100 / page</option>
+                      <option value={250}>250 / page</option>
+                    </select>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={safeOrderPage <= 1}
+                      onClick={() => setOrderPage((p) => Math.max(1, p - 1))}
+                      className="h-8 px-2.5 rounded-lg"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </Button>
+                    <span className="font-black px-1">
+                      {safeOrderPage} / {totalOrderPages}
+                    </span>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={safeOrderPage >= totalOrderPages}
+                      onClick={() => setOrderPage((p) => Math.min(totalOrderPages, p + 1))}
+                      className="h-8 px-2.5 rounded-lg"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </Button>
+                  </div>
+                </div>
+              )}
             </CardContent>
           </Card>
         </TabsContent>
@@ -5704,13 +5964,9 @@ export default function AdminDashboard() {
                     </TableRow>
                   ) : (
                     paginatedCustomers.map((u) => {
-                      const userOrders = orders.filter(
-                        (o) => o.userId === u.id || o.userId === u.uid || (o.email && o.email.toLowerCase() === (u.email || '').toLowerCase())
-                      );
-                      const ordersCount = userOrders.length;
-                      const totalSpent = userOrders
-                        .filter((o) => o.status === "paid" || o.status === "completed" || o.status === "success" || o.status === "delivered")
-                        .reduce((sum, o) => sum + (Number(o.amount) || Number(o.amountSent) || 0), 0);
+                      const stats = getCustomerStats(u);
+                      const ordersCount = stats.count;
+                      const totalSpent = stats.totalSpent;
 
                       const isEditingBalance = editingBalanceUserId === (u.id || u.uid);
                       const displayEmail = (u.gmail || u.email || "").trim();
@@ -7104,7 +7360,11 @@ export default function AdminDashboard() {
         </TabsContent>
 
         <TabsContent value="branding" className="mt-0 outline-none">
-          <AdminBrandingManager />
+          {activeAdminTab === "branding" && (
+            <Suspense fallback={<AdminTabFallback />}>
+              <AdminBrandingManager />
+            </Suspense>
+          )}
         </TabsContent>
 
         <TabsContent value="free_data_toggle" className="mt-0 outline-none">
@@ -7162,23 +7422,43 @@ export default function AdminDashboard() {
         </TabsContent>
 
         <TabsContent value="booking_codes" className="mt-0 outline-none">
-          <AdminBookingCodesManager />
+          {activeAdminTab === "booking_codes" && (
+            <Suspense fallback={<AdminTabFallback />}>
+              <AdminBookingCodesManager />
+            </Suspense>
+          )}
         </TabsContent>
 
         <TabsContent value="downloads" className="mt-0 outline-none">
-          <AdminDownloadsManager />
+          {activeAdminTab === "downloads" && (
+            <Suspense fallback={<AdminTabFallback />}>
+              <AdminDownloadsManager />
+            </Suspense>
+          )}
         </TabsContent>
 
         <TabsContent value="efootball" className="mt-0 outline-none">
-          <AdminEFootballTab />
+          {activeAdminTab === "efootball" && (
+            <Suspense fallback={<AdminTabFallback />}>
+              <AdminEFootballTab />
+            </Suspense>
+          )}
         </TabsContent>
 
         <TabsContent value="service_status" className="mt-0 outline-none">
-          <AdminServiceStatusManager />
+          {activeAdminTab === "service_status" && (
+            <Suspense fallback={<AdminTabFallback />}>
+              <AdminServiceStatusManager />
+            </Suspense>
+          )}
         </TabsContent>
 
         <TabsContent value="christmas" className="mt-0 outline-none">
-          <AdminChristmasManager />
+          {activeAdminTab === "christmas" && (
+            <Suspense fallback={<AdminTabFallback />}>
+              <AdminChristmasManager />
+            </Suspense>
+          )}
         </TabsContent>
       </Tabs>
     </div>

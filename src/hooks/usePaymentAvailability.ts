@@ -2,6 +2,7 @@ import { useEffect, useState, useCallback, useMemo } from 'react';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { auth, db } from '@/src/lib/firebase';
 import { getApiUrl } from '@/src/lib/api';
+import { isFirestoreQuotaCoolingDown, logFirestoreNotice } from '@/src/lib/publicStoreCache';
 import type { PaymentGatewayChoice } from '@/src/lib/moolre';
 import {
   CHECKING_PAYMENT_AVAILABILITY_MESSAGE,
@@ -70,7 +71,7 @@ async function fetchPaymentMethodsFromApi(): Promise<PaymentGatewayAvailability 
 }
 
 function attachRealtimeListener() {
-  if (typeof window === 'undefined' || snapshotUnsubscribe) return;
+  if (typeof window === 'undefined' || snapshotUnsubscribe || isFirestoreQuotaCoolingDown()) return;
   try {
     snapshotUnsubscribe = onSnapshot(
       doc(db, 'settings', 'payment_methods'),
@@ -88,7 +89,7 @@ function attachRealtimeListener() {
         notifyListeners();
       },
       (err) => {
-        console.warn('[Payment Methods] Real-time listener notice:', err?.message || err);
+        logFirestoreNotice('[Payment Methods]', err);
         hasRealtimeSnapshot = false;
         if (snapshotUnsubscribe) {
           snapshotUnsubscribe();

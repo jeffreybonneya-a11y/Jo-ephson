@@ -1,15 +1,24 @@
 import { db } from '@/src/lib/firebase';
-import { collection, getDocs, query, where, addDoc } from 'firebase/firestore';
+import { collection, getDocs, query, where, addDoc, limit } from 'firebase/firestore';
+import { isFirestoreQuotaCoolingDown, logFirestoreNotice } from './publicStoreCache';
 
 let isSeeding = false;
+const FC_SEEDED_KEY = 'dgn_fc_seeded_v1';
 
 export async function seedFC() {
-  if (isSeeding) return;
+  if (isSeeding || isFirestoreQuotaCoolingDown()) return;
+  if (typeof window !== 'undefined') {
+    try {
+      if (localStorage.getItem(FC_SEEDED_KEY) === '1') return;
+    } catch {
+      // Ignore storage access errors
+    }
+  }
   isSeeding = true;
   try {
-    const q = query(collection(db, 'bundles'), where('category', '==', 'FC Mobile Points'));
+    const q = query(collection(db, 'bundles'), where('category', '==', 'FC Mobile Points'), limit(1));
     const snapshot = await getDocs(q);
-    
+
     if (snapshot.empty) {
       const bundles = [
         { network: 'FC Mobile Points', category: 'FC Mobile Points', dataAmount: '40 FC Points', price: 7.00, active: true },
@@ -38,10 +47,17 @@ export async function seedFC() {
         });
       }
     }
+
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.setItem(FC_SEEDED_KEY, '1');
+      } catch {
+        // Ignore storage access errors
+      }
+    }
   } catch (err) {
-    console.warn('[Seed] Seed notice:', err);
+    logFirestoreNotice('seedFC', err);
   } finally {
     isSeeding = false;
   }
 }
-

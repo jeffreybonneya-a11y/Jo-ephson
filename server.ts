@@ -1,4 +1,5 @@
 import express from 'express';
+import compression from 'compression';
 import axios from 'axios';
 import crypto from 'crypto';
 import cors from 'cors';
@@ -22,6 +23,11 @@ import { normalizeGhanaPhone, getGhanaPhoneVariants, phonesMatch } from './src/l
 import { isFcDetailsProduct } from './src/lib/orderDisplay';
 import { deriveBundleNetwork, formatBundleOrderTitle, hasConflictingBundleNetwork } from './src/lib/bundleNetwork';
 import { getPcGameCatalogItem, isPcGameIdentifier } from './src/lib/pcGamesCatalog';
+import {
+  BASELINE_AIRTELTIGO_BUNDLES,
+  BASELINE_MTN_BUNDLES,
+  BASELINE_TELECEL_BUNDLES,
+} from './src/lib/seoPriceTables';
 import {
     DEFAULT_PAYMENT_GATEWAY_AVAILABILITY,
     PAYMENTS_UNAVAILABLE_MESSAGE,
@@ -116,6 +122,72 @@ try {
     console.warn("[Firebase Admin] Init notice:", e);
 }
 
+// In-memory TTL cache + in-flight request coalescing + quota cooldown guard
+interface ServerCacheEntry<T> {
+    value: T;
+    expiresAt: number;
+}
+const serverReadCache = new Map<string, ServerCacheEntry<any>>();
+const serverInFlightReads = new Map<string, Promise<any>>();
+let serverQuotaCooldownUntil = 0;
+
+function isServerFirestoreQuotaError(err: any): boolean {
+    const code = String(err?.code || err?.status || '').toLowerCase();
+    const msg = String(err?.message || err || '').toLowerCase();
+    return code.includes('resource-exhausted') || msg.includes('quota') || msg.includes('free daily');
+}
+
+async function getCachedOrFetch<T>(key: string, ttlMs: number, fetcher: () => Promise<T>, fallbackOnQuota?: () => T): Promise<T> {
+    const now = Date.now();
+    const cached = serverReadCache.get(key);
+    if (cached && cached.expiresAt > now) {
+        return cached.value as T;
+    }
+
+    if (now < serverQuotaCooldownUntil) {
+        if (cached) return cached.value as T;
+        if (fallbackOnQuota) return fallbackOnQuota();
+    }
+
+    const existingPromise = serverInFlightReads.get(key);
+    if (existingPromise) {
+        return existingPromise as Promise<T>;
+    }
+
+    const promise = (async () => {
+        try {
+            const value = await fetcher();
+            serverReadCache.set(key, { value, expiresAt: Date.now() + ttlMs });
+            return value;
+        } catch (err: any) {
+            if (isServerFirestoreQuotaError(err)) {
+                serverQuotaCooldownUntil = Date.now() + 90_000;
+                if (cached) return cached.value as T;
+                if (fallbackOnQuota) return fallbackOnQuota();
+            }
+            if (cached) return cached.value as T;
+            throw err;
+        }
+    })().finally(() => {
+        serverInFlightReads.delete(key);
+    });
+
+    serverInFlightReads.set(key, promise);
+    return promise;
+}
+
+function invalidateServerReadCache(prefix?: string) {
+    if (!prefix) {
+        serverReadCache.clear();
+        return;
+    }
+    for (const k of serverReadCache.keys()) {
+        if (k === prefix || k.startsWith(`${prefix}:`) || k.startsWith(prefix)) {
+            serverReadCache.delete(k);
+        }
+    }
+}
+
 // Test/runtime extensible Firestore adapter (defaults to live Firebase Client SDK)
 const serverFirestoreOps = {
     getDoc: async (collectionName: string, docId: string): Promise<{ exists: boolean; data: () => any; id: string; ref?: any } | null> => {
@@ -129,6 +201,9 @@ const serverFirestoreOps = {
                 ref: dRef
             };
         } catch (err: any) {
+            if (isServerFirestoreQuotaError(err)) {
+                serverQuotaCooldownUntil = Date.now() + 90_000;
+            }
             console.warn(`[Server Firestore] getDoc notice (${collectionName}/${docId}):`, err.message || err);
             return null;
         }
@@ -600,6 +675,7 @@ const ALLOWED_ORIGINS = [
 ];
 
 const app = express();
+app.use(compression({ threshold: 1024 }));
 
 // Early Express middleware: Permanent 301 WWW to Non-WWW redirect for kingjdeals.site
 app.use((req, res, next) => {
@@ -1614,35 +1690,50 @@ app.get('/api/orders/my-history', async (req, res) => {
             normalizeGhanaPhone(userData?.phone);
 
         const rawDocs: Array<{ id: string; data: any }> = [];
+        const queryTasks: Array<Promise<void>> = [];
 
-        // 1. Query by authenticated uid across orders & efootballOrders
+        // 1. Query by authenticated uid across orders & efootballOrders (parallelized)
         for (const col of ['orders', 'efootballOrders']) {
-            const byUid = await serverFirestoreOps.queryAllByField(col, 'userId', uid, 200);
-            byUid.forEach((d) => rawDocs.push({ id: d.id, data: d.data() }));
+            queryTasks.push(
+                serverFirestoreOps.queryAllByField(col, 'userId', uid, 200).then((byUid) => {
+                    byUid.forEach((d) => rawDocs.push({ id: d.id, data: d.data() }));
+                })
+            );
             if (col === 'efootballOrders') {
-                const byCustId = await serverFirestoreOps.queryAllByField(col, 'customerId', uid, 200);
-                byCustId.forEach((d) => rawDocs.push({ id: d.id, data: d.data() }));
+                queryTasks.push(
+                    serverFirestoreOps.queryAllByField(col, 'customerId', uid, 200).then((byCustId) => {
+                        byCustId.forEach((d) => rawDocs.push({ id: d.id, data: d.data() }));
+                    })
+                );
             }
         }
 
-        // 2. Query by verified email across email / customerEmail / userEmail (covering guest orders placed with same email)
+        // 2. Query by verified email across email / customerEmail / userEmail (parallelized)
         if (verifiedEmailLower) {
             const emailVariants = Array.from(new Set([rawEmail.trim(), verifiedEmailLower].filter(Boolean)));
             for (const col of ['orders', 'efootballOrders']) {
                 for (const emailVal of emailVariants) {
                     for (const field of ['email', 'customerEmail', 'userEmail']) {
-                        const matched = await serverFirestoreOps.queryAllByField(col, field, emailVal, 150);
-                        matched.forEach((d) => rawDocs.push({ id: d.id, data: d.data() }));
+                        queryTasks.push(
+                            serverFirestoreOps.queryAllByField(col, field, emailVal, 150).then((matched) => {
+                                matched.forEach((d) => rawDocs.push({ id: d.id, data: d.data() }));
+                            })
+                        );
                     }
                 }
             }
         }
 
-        // 3. Query by verified phone linked to this user's own account (syncs pre-login guest orders for same phone)
+        // 3. Query by verified phone linked to this user's own account
         if (verifiedAccountPhone) {
-            const phoneMatched = await queryOrdersByPhoneVariants(verifiedAccountPhone);
-            rawDocs.push(...phoneMatched);
+            queryTasks.push(
+                queryOrdersByPhoneVariants(verifiedAccountPhone).then((phoneMatched) => {
+                    rawDocs.push(...phoneMatched);
+                })
+            );
         }
+
+        await Promise.all(queryTasks);
 
         for (const entry of localOrderLedger.values()) {
             rawDocs.push({ id: entry.id, data: entry.orderData });
@@ -2076,60 +2167,75 @@ app.get('/api/agent-store/:slug', async (req, res) => {
 
         const normalizedSlug = rawSlug.toLowerCase();
         const slugCandidates = Array.from(new Set([normalizedSlug, rawSlug].filter(Boolean)));
-        let foundAgent: { id: string; agent_name: string; agent_slug: string; prices: Record<string, any> } | null = null;
-        let querySucceeded = false;
+        const cacheKey = `agent_store:${normalizedSlug}`;
 
-        // 1. If Firebase Admin Service Account is configured (e.g., production), query /agents directly
-        if (admin.apps.length > 0 && process.env.FIREBASE_SERVICE_ACCOUNT) {
-            try {
-                const { getFirestore: getAdminFirestore } = await import('firebase-admin/firestore');
-                const adminDb = fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
-                    ? getAdminFirestore(admin.app(), fbClientConfig.firestoreDatabaseId)
-                    : getAdminFirestore(admin.app());
-                for (const candidate of slugCandidates) {
-                    const adminSnap = await adminDb.collection('agents').where('agent_slug', '==', candidate).limit(1).get();
-                    if (!adminSnap.empty) {
-                        const docSnap = adminSnap.docs[0];
-                        const docData = docSnap.data() || {};
-                        foundAgent = {
-                            id: docSnap.id,
-                            agent_name: String(docData.agent_name || 'Agent'),
-                            agent_slug: String(docData.agent_slug || candidate),
-                            prices: docData.prices || {},
-                        };
-                        break;
-                    }
-                }
-                querySucceeded = true;
-            } catch (adminErr: any) {
-                console.warn('[Agent Store] Admin SDK fallback notice:', adminErr?.message || adminErr);
-            }
-        }
+        const cachedPublic = await getCachedOrFetch(cacheKey, 30_000, async () => {
+            let found: { id: string; agent_name: string; agent_slug: string; prices: Record<string, any> } | null = null;
+            let succeeded = false;
 
-        // 2. Query sanitized public /agent_stores collection via serverClientDb
-        if (!foundAgent) {
-            try {
-                const storeCol = clientCollection(serverClientDb, 'agent_stores');
-                for (const candidate of slugCandidates) {
-                    const q = clientQuery(storeCol, clientWhere('agent_slug', '==', candidate), clientLimit(1));
-                    const snap = await clientGetDocs(q);
-                    if (!snap.empty) {
-                        const docSnap = snap.docs[0];
-                        const docData = docSnap.data() || {};
-                        foundAgent = {
-                            id: docData.id || docSnap.id,
-                            agent_name: String(docData.agent_name || 'Agent'),
-                            agent_slug: String(docData.agent_slug || candidate),
-                            prices: docData.prices || {},
-                        };
-                        break;
+            // 1. If Firebase Admin Service Account is configured (e.g., production), query /agents directly in parallel
+            if (admin.apps.length > 0 && process.env.FIREBASE_SERVICE_ACCOUNT) {
+                try {
+                    const { getFirestore: getAdminFirestore } = await import('firebase-admin/firestore');
+                    const adminDb = fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
+                        ? getAdminFirestore(admin.app(), fbClientConfig.firestoreDatabaseId)
+                        : getAdminFirestore(admin.app());
+                    const snaps = await Promise.all(
+                        slugCandidates.map((c) => adminDb.collection('agents').where('agent_slug', '==', c).limit(1).get())
+                    );
+                    for (let i = 0; i < snaps.length; i++) {
+                        if (!snaps[i].empty) {
+                            const docSnap = snaps[i].docs[0];
+                            const docData = docSnap.data() || {};
+                            found = {
+                                id: docSnap.id,
+                                agent_name: String(docData.agent_name || 'Agent'),
+                                agent_slug: String(docData.agent_slug || slugCandidates[i]),
+                                prices: docData.prices || {},
+                            };
+                            break;
+                        }
                     }
+                    succeeded = true;
+                } catch (adminErr: any) {
+                    console.warn('[Agent Store] Admin SDK fallback notice:', adminErr?.message || adminErr);
                 }
-                querySucceeded = true;
-            } catch (storeErr: any) {
-                console.warn('[Agent Store] public agent_stores query notice:', storeErr?.message || storeErr);
             }
-        }
+
+            // 2. Query sanitized public /agent_stores collection in parallel
+            if (!found) {
+                try {
+                    const storeCol = clientCollection(serverClientDb, 'agent_stores');
+                    const snaps = await Promise.all(
+                        slugCandidates.map((c) =>
+                            clientGetDocs(clientQuery(storeCol, clientWhere('agent_slug', '==', c), clientLimit(1)))
+                        )
+                    );
+                    for (let i = 0; i < snaps.length; i++) {
+                        if (!snaps[i].empty) {
+                            const docSnap = snaps[i].docs[0];
+                            const docData = docSnap.data() || {};
+                            found = {
+                                id: docData.id || docSnap.id,
+                                agent_name: String(docData.agent_name || 'Agent'),
+                                agent_slug: String(docData.agent_slug || slugCandidates[i]),
+                                prices: docData.prices || {},
+                            };
+                            break;
+                        }
+                    }
+                    succeeded = true;
+                } catch (storeErr: any) {
+                    if (isServerFirestoreQuotaError(storeErr)) serverQuotaCooldownUntil = Date.now() + 90_000;
+                    console.warn('[Agent Store] public agent_stores query notice:', storeErr?.message || storeErr);
+                }
+            }
+
+            return { found, succeeded };
+        });
+
+        let foundAgent = cachedPublic.found;
+        let querySucceeded = cachedPublic.succeeded;
 
         // 3. Authenticated caller fallback (handles existing agents visiting before /agent_stores backfill)
         if (!foundAgent) {
@@ -2141,13 +2247,16 @@ app.get('/api/agent-store/:slug', async (req, res) => {
                     foundAgent = await lookupAgentStoreWithUserToken(idToken, slugCandidates, authUser);
                     if (foundAgent) {
                         querySucceeded = true;
+                        serverReadCache.set(cacheKey, {
+                            value: { found: foundAgent, succeeded: true },
+                            expiresAt: Date.now() + 30_000,
+                        });
                     }
                 }
             }
         }
 
         if (foundAgent) {
-            // Strict data sanitization: strictly NO momo_number, momo_name, or profit_balance returned
             return res.json({
                 success: true,
                 agent: {
@@ -2330,39 +2439,149 @@ app.use(
     })
 );
 
-// GET /api/service-status
-app.get('/api/service-status', async (req, res) => {
-    try {
-        const docs = await serverFirestoreOps.listCollection('service_status', 50);
-        const statusMap: Record<string, any> = {};
-        for (const s of ALL_SERVICES_DEF) {
-            statusMap[s.id] = {
-                serviceId: s.id,
-                serviceName: s.name,
-                status: 'in_stock',
-                updatedAt: null
+async function fetchServiceStatusMapUncached(): Promise<Record<string, any>> {
+    const docs = await serverFirestoreOps.listCollection('service_status', 50);
+    const statusMap: Record<string, any> = {};
+    for (const s of ALL_SERVICES_DEF) {
+        statusMap[s.id] = {
+            serviceId: s.id,
+            serviceName: s.name,
+            status: 'in_stock',
+            updatedAt: null
+        };
+    }
+    for (const d of docs) {
+        const data = d.data();
+        const sid = data.serviceId || d.id;
+        if (statusMap[sid]) {
+            statusMap[sid] = {
+                serviceId: sid,
+                serviceName: data.serviceName || statusMap[sid].serviceName,
+                status: data.status === 'out_of_stock' ? 'out_of_stock' : 'in_stock',
+                updatedAt: data.updatedAt || null
             };
         }
-        for (const d of docs) {
-            const data = d.data();
-            const sid = data.serviceId || d.id;
-            if (statusMap[sid]) {
-                statusMap[sid] = {
-                    serviceId: sid,
-                    serviceName: data.serviceName || statusMap[sid].serviceName,
-                    status: data.status === 'out_of_stock' ? 'out_of_stock' : 'in_stock',
-                    updatedAt: data.updatedAt || null
-                };
-            }
-        }
+    }
+    return statusMap;
+}
+
+// GET /api/service-status
+app.get('/api/service-status', async (_req, res) => {
+    try {
+        const statusMap = await getCachedOrFetch('service_status', 45_000, fetchServiceStatusMapUncached);
         return res.json({ success: true, statuses: statusMap });
     } catch (err: any) {
-        console.error('[Service Status Get Error]:', err.message || err);
+        console.warn('[Service Status Get Notice]:', err.message || err);
         const fallback: Record<string, any> = {};
         for (const s of ALL_SERVICES_DEF) {
             fallback[s.id] = { serviceId: s.id, serviceName: s.name, status: 'in_stock' };
         }
         return res.json({ success: true, statuses: fallback });
+    }
+});
+
+// Unified non-PII public bootstrap endpoint (server-cached + parallelized)
+const PUBLIC_BOOTSTRAP_SETTING_DOCS = [
+    'announcement',
+    'results_checker',
+    'free_data',
+    'referral_promo',
+    'agent_store',
+    'hidden_charges',
+    'fast_delivery',
+    'airtime',
+    'branding',
+    'efootball_cover',
+] as const;
+
+const SERVER_BASELINE_FALLBACK_BUNDLES = [
+    ...BASELINE_MTN_BUNDLES,
+    ...BASELINE_TELECEL_BUNDLES,
+    ...BASELINE_AIRTELTIGO_BUNDLES,
+].map((b) => ({
+    id: b.id,
+    name: `${b.network} ${b.dataAmount}`,
+    network: b.network,
+    category: b.network,
+    dataAmount: b.dataAmount,
+    price: b.price,
+    active: b.active,
+}));
+
+app.get('/api/public/bootstrap', async (_req, res) => {
+    res.setHeader('Cache-Control', 'public, max-age=15, stale-while-revalidate=45');
+    try {
+        const payload = await getCachedOrFetch(
+            'public:bootstrap',
+            60_000,
+            async () => {
+                const [bundlesResult, serviceStatusResult, ...settingSnaps] = await Promise.all([
+                    getLiveBundlesForSeo(),
+                    getCachedOrFetch('service_status', 45_000, fetchServiceStatusMapUncached),
+                    ...PUBLIC_BOOTSTRAP_SETTING_DOCS.map((id) => serverFirestoreOps.getDoc('settings', id)),
+                ]);
+
+                const settings: Record<string, any> = {};
+                PUBLIC_BOOTSTRAP_SETTING_DOCS.forEach((id, idx) => {
+                    const snap = settingSnaps[idx];
+                    if (snap) {
+                        settings[id] = snap.exists ? snap.data() : null;
+                    }
+                });
+
+                return {
+                    bundles: Array.isArray(bundlesResult) && bundlesResult.length > 0 ? bundlesResult : SERVER_BASELINE_FALLBACK_BUNDLES,
+                    serviceStatus: serviceStatusResult,
+                    settings,
+                };
+            },
+            () => ({
+                bundles: SERVER_BASELINE_FALLBACK_BUNDLES,
+                serviceStatus: ALL_SERVICES_DEF.reduce((acc: Record<string, any>, s) => {
+                    acc[s.id] = { serviceId: s.id, serviceName: s.name, status: 'in_stock' };
+                    return acc;
+                }, {}),
+                settings: {},
+            })
+        );
+        return res.json({ success: true, ...payload });
+    } catch (err: any) {
+        console.warn('[Public Bootstrap Notice]:', err?.message || err);
+        return res.json({
+            success: true,
+            bundles: SERVER_BASELINE_FALLBACK_BUNDLES,
+            settings: {},
+            fallback: true,
+        });
+    }
+});
+
+// Admin cache invalidation endpoint after catalog/settings updates
+app.post('/api/admin/cache/invalidate', async (req, res) => {
+    try {
+        const authUser = await verifyRequestUser(req);
+        if (!authUser) {
+            return res.status(401).json({ success: false, error: 'Authentication required' });
+        }
+        if (!ADMIN_EMAILS_LIST.includes(authUser.email.toLowerCase().trim())) {
+            return res.status(403).json({ success: false, error: 'Admin authorization required' });
+        }
+        const scope = String(req.body?.scope || 'all');
+        if (scope === 'bundles') {
+            invalidateServerReadCache('bundles:all');
+            invalidateServerReadCache('public:bootstrap');
+            lastSeoBundleFetch = 0;
+        } else if (scope === 'settings') {
+            invalidateServerReadCache('settings:');
+            invalidateServerReadCache('service_status');
+            invalidateServerReadCache('public:bootstrap');
+        } else {
+            invalidateServerReadCache();
+            lastSeoBundleFetch = 0;
+        }
+        return res.json({ success: true });
+    } catch (err: any) {
+        return res.status(500).json({ success: false, error: err?.message || 'Cache invalidation failed' });
     }
 });
 
@@ -2400,6 +2619,9 @@ app.patch('/api/admin/service-status/:serviceId', async (req, res) => {
         if (!ok) {
             return res.status(500).json({ success: false, error: 'Failed to update service status in database' });
         }
+
+        invalidateServerReadCache('service_status');
+        invalidateServerReadCache('public:bootstrap');
 
         return res.json({ success: true, serviceId, status });
     } catch (err: any) {
@@ -2926,20 +3148,27 @@ async function upsertAdminFirestoreDoc(
 
 const serverChristmasOps = {
     getSettings: async (): Promise<{ exists: boolean; christmasEnabled: boolean; updatedAt?: any; updatedBy?: string }> => {
-        const docSnap = await serverFirestoreOps.getDoc('settings', 'christmas');
-        if (!docSnap) {
-            throw new Error('Failed to read Christmas settings from Firestore');
-        }
-        if (!docSnap.exists) {
-            return { exists: false, christmasEnabled: false };
-        }
-        const data = docSnap.data() || {};
-        return {
-            exists: true,
-            christmasEnabled: data.christmasEnabled === true,
-            updatedAt: data.updatedAt || null,
-            updatedBy: data.updatedBy || undefined,
-        };
+        return getCachedOrFetch(
+            'settings:christmas',
+            45_000,
+            async () => {
+                const docSnap = await serverFirestoreOps.getDoc('settings', 'christmas');
+                if (!docSnap) {
+                    throw new Error('Failed to read Christmas settings from Firestore');
+                }
+                if (!docSnap.exists) {
+                    return { exists: false, christmasEnabled: false };
+                }
+                const data = docSnap.data() || {};
+                return {
+                    exists: true,
+                    christmasEnabled: data.christmasEnabled === true,
+                    updatedAt: data.updatedAt || null,
+                    updatedBy: data.updatedBy || undefined,
+                };
+            },
+            () => ({ exists: false, christmasEnabled: false })
+        );
     },
     saveSettings: async (
         christmasEnabled: boolean,
@@ -2957,6 +3186,8 @@ const serverChristmasOps = {
             },
             idToken
         );
+        invalidateServerReadCache('settings:christmas');
+        invalidateServerReadCache('public:bootstrap');
         return {
             christmasEnabled: saved.data?.christmasEnabled === true,
             updatedAt: typeof saved.data?.updatedAt === 'string' ? saved.data.updatedAt : nowIso,
@@ -2976,8 +3207,7 @@ app.get('/api/settings/christmas', async (_req, res) => {
             exists: state.exists,
             updatedAt: state.updatedAt || null,
         });
-    } catch (err: any) {
-        console.warn('[Christmas Settings Get Notice]:', err?.message || err);
+    } catch (_err: any) {
         return res.json({
             success: true,
             christmasEnabled: false,
@@ -3029,18 +3259,21 @@ app.patch('/api/admin/settings/christmas', handleAdminUpdateChristmasSettings);
 
 const serverPaymentMethodsOps = {
     getSettings: async (): Promise<{ exists: boolean } & PaymentGatewayAvailability> => {
-        const docSnap = await serverFirestoreOps.getDoc('settings', 'payment_methods');
-        if (!docSnap) {
-            throw new Error('Failed to read payment method availability settings from Firestore');
-        }
-        if (!docSnap.exists) {
-            return { exists: false, ...DEFAULT_PAYMENT_GATEWAY_AVAILABILITY };
-        }
-        const parsed = parsePaymentGatewayAvailabilityDoc(docSnap.data() || {});
-        return {
-            exists: true,
-            ...parsed,
-        };
+        return getCachedOrFetch(
+            'settings:payment_methods',
+            30_000,
+            async () => {
+                const docSnap = await serverFirestoreOps.getDoc('settings', 'payment_methods');
+                if (!docSnap || !docSnap.exists) {
+                    return { exists: false, ...DEFAULT_PAYMENT_GATEWAY_AVAILABILITY };
+                }
+                const parsed = parsePaymentGatewayAvailabilityDoc(docSnap.data() || {});
+                return {
+                    exists: true,
+                    ...parsed,
+                };
+            }
+        );
     },
     getSettingsSafe: async (): Promise<PaymentGatewayAvailability> => {
         try {
@@ -3089,6 +3322,9 @@ const serverPaymentMethodsOps = {
             },
             idToken
         );
+
+        invalidateServerReadCache('settings:payment_methods');
+        invalidateServerReadCache('public:bootstrap');
 
         return {
             paystack: saved.data?.paystack === false ? false : true,
@@ -5503,19 +5739,28 @@ app.get('/api/apk-status', (req, res) => {
   });
 });
 
-// Cached Firestore bundle retrieval for SEO server-rendered HTML
+// Cached Firestore bundle retrieval for SEO server-rendered HTML & public bootstrap
 let cachedSeoBundles: any[] = [];
 let lastSeoBundleFetch = 0;
 async function getLiveBundlesForSeo() {
   const now = Date.now();
-  if (cachedSeoBundles.length > 0 && (now - lastSeoBundleFetch) < 30000) {
+  if (cachedSeoBundles.length > 0 && (now - lastSeoBundleFetch) < 120000) {
     return cachedSeoBundles;
   }
   try {
-    const snap = await clientGetDocs(clientCollection(serverClientDb, "bundles"));
-    cachedSeoBundles = snap.docs.map(doc => ({ id: doc.id, ...doc.data() as any }));
+    const bundles = await getCachedOrFetch(
+      'bundles:all',
+      120_000,
+      async () => {
+        const snap = await clientGetDocs(clientCollection(serverClientDb, "bundles"));
+        return snap.docs.map(doc => ({ id: doc.id, ...doc.data() as any }));
+      },
+      () => cachedSeoBundles
+    );
+    cachedSeoBundles = bundles;
     lastSeoBundleFetch = now;
   } catch (err: any) {
+    if (isServerFirestoreQuotaError(err)) serverQuotaCooldownUntil = Date.now() + 90_000;
     console.warn("[SEO Server Bundles] Notice fetching live bundles:", err.message || err);
   }
   return cachedSeoBundles;
@@ -5620,7 +5865,8 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), 'dist');
-    app.use(express.static(distPath));
+    app.use('/assets', express.static(path.join(distPath, 'assets'), { maxAge: '1y', immutable: true }));
+    app.use(express.static(distPath, { maxAge: '1h' }));
     app.get('*', async (req, res) => {
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
 

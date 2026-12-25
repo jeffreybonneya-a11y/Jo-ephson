@@ -377,6 +377,7 @@ export const INITIAL_EFOOTBALL_PRODUCTS: Omit<EFootballProduct, 'id'>[] = [
 
 let isSeedingInProgress = false;
 let hasSeededOnce = false;
+const EF_SEEDED_KEY = 'dgn_ef_products_seeded_v1';
 
 /**
  * Automatically seeds the 28 distinct eFootball products (10 iOS, 10 Android, 8 Steam)
@@ -385,6 +386,14 @@ let hasSeededOnce = false;
  */
 export async function seedEFootballProducts(): Promise<void> {
   if (hasSeededOnce || isSeedingInProgress) return;
+  if (typeof window !== 'undefined') {
+    try {
+      if (localStorage.getItem(EF_SEEDED_KEY) === '1') {
+        hasSeededOnce = true;
+        return;
+      }
+    } catch {}
+  }
   isSeedingInProgress = true;
   try {
     const colRef = collection(db, 'efootballProducts');
@@ -435,12 +444,18 @@ export async function seedEFootballProducts(): Promise<void> {
       }
       await batch.commit();
       hasSeededOnce = true;
+      try { localStorage.setItem(EF_SEEDED_KEY, '1'); } catch {}
       console.log('[eFootball] Successfully committed separate iOS, Android, and Steam products.');
     } else {
       hasSeededOnce = true;
+      try { localStorage.setItem(EF_SEEDED_KEY, '1'); } catch {}
     }
   } catch (err: any) {
-    console.warn('[eFootball] Notice while checking/seeding efootballProducts:', err?.message || err);
+    if (String(err?.code || '').includes('resource-exhausted') || String(err?.message || '').toLowerCase().includes('quota')) {
+      console.warn('[eFootball] Firestore quota notice while checking/seeding efootballProducts');
+    } else {
+      console.warn('[eFootball] Notice while checking/seeding efootballProducts:', err?.message || err);
+    }
   } finally {
     isSeedingInProgress = false;
   }

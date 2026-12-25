@@ -1,40 +1,19 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, lazy, Suspense } from 'react';
 import Navbar from './components/Navbar';
 import Hero from './components/Hero';
 import BundleList from './components/BundleList';
 import HowItWorks from './components/HowItWorks';
-import CheckoutForm from './components/CheckoutForm';
-import AdminDashboard from './components/AdminDashboard';
-import OrderHistory from './components/OrderHistory';
 import Footer from './components/Footer';
-import { Bundle } from './types';
+import { Bundle, UserProfile } from './types';
 import { Toaster, toast } from 'sonner';
 import { auth, db } from './lib/firebase';
 import { onAuthStateChanged, getRedirectResult } from 'firebase/auth';
 import { syncUserCustomerRecord, ADMIN_EMAILS } from '@/src/lib/userSync';
-import { doc, getDoc, onSnapshot, query, collection, where, setDoc, serverTimestamp } from 'firebase/firestore';
-import { MessageSquare, Zap, Loader2, Crown, AlertTriangle, RefreshCw, ArrowLeft } from 'lucide-react';
+import { doc, getDoc, onSnapshot, query, collection, where, setDoc, serverTimestamp, limit } from 'firebase/firestore';
+import { Zap, Loader2, Crown, AlertTriangle, RefreshCw, ArrowLeft } from 'lucide-react';
 import { motion } from 'motion/react';
-import MyOrders from './components/MyOrders';
-import { UserProfile } from './types';
-import AgentStore from './components/AgentStore';
-import ThemeCustomizer from './components/ThemeCustomizer';
 import { useTheme } from './hooks/useTheme';
 import { useBranding } from './hooks/useBranding';
-import { seedFC } from './lib/seed';
-import TopPromosRow from './components/TopPromosRow';
-import DownloadPage from './components/DownloadPage';
-import PriceDropNotifier from './components/PriceDropNotifier';
-import GetFreeDataWidget from './components/GetFreeDataWidget';
-import WhatsAppChannelButton from './components/WhatsAppChannelButton';
-import WelcomePage from './components/WelcomePage';
-import BrandWordmark from './components/BrandWordmark';
-import SeoPageLayout from './components/SeoPageLayout';
-import BlogIndexPage from './components/BlogIndexPage';
-import BlogArticlePage from './components/BlogArticlePage';
-import AppDownloadModal from './components/AppDownloadModal';
-import WhatsAppChannelAdModal from './components/WhatsAppChannelAdModal';
-import ReferralPromoModal from './components/ReferralPromoModal';
 import { getSeoPageData, SeoPageData, SEO_PAGES } from './data/seoPages';
 import { BlogPost, getBlogPostBySlug, getBlogPostUrl } from './data/blogPosts';
 import { canonicalizeUrl, SEO_CONFIG } from './lib/seoConfig';
@@ -43,8 +22,31 @@ import { cleanupMonetagInPagePush } from './lib/monetag';
 import { useServiceStatus } from './hooks/useServiceStatus';
 import { useChristmasMode } from './hooks/useChristmasMode';
 import { ChristmasAmbientAccents } from './components/ChristmasDecorations';
-import PostPurchaseWhatsAppModal from './components/PostPurchaseWhatsAppModal';
 import { notifyPostPurchasePaymentVerified } from './lib/postPurchaseWhatsApp';
+import { subscribePublicSetting, logFirestoreNotice, isFirestoreQuotaCoolingDown } from './lib/publicStoreCache';
+
+const CheckoutForm = lazy(() => import('./components/CheckoutForm'));
+const AdminDashboard = lazy(() => import('./components/AdminDashboard'));
+const MyOrders = lazy(() => import('./components/MyOrders'));
+const AgentStore = lazy(() => import('./components/AgentStore'));
+const DownloadPage = lazy(() => import('./components/DownloadPage'));
+const SeoPageLayout = lazy(() => import('./components/SeoPageLayout'));
+const BlogIndexPage = lazy(() => import('./components/BlogIndexPage'));
+const BlogArticlePage = lazy(() => import('./components/BlogArticlePage'));
+const PriceDropNotifier = lazy(() => import('./components/PriceDropNotifier'));
+const GetFreeDataWidget = lazy(() => import('./components/GetFreeDataWidget'));
+const WhatsAppChannelButton = lazy(() => import('./components/WhatsAppChannelButton'));
+const AppDownloadModal = lazy(() => import('./components/AppDownloadModal'));
+const WhatsAppChannelAdModal = lazy(() => import('./components/WhatsAppChannelAdModal'));
+const ReferralPromoModal = lazy(() => import('./components/ReferralPromoModal'));
+const PostPurchaseWhatsAppModal = lazy(() => import('./components/PostPurchaseWhatsAppModal'));
+
+const PageViewFallback = () => (
+  <div className="flex flex-col items-center justify-center min-h-[60vh] gap-3 px-4">
+    <Loader2 className="w-9 h-9 text-primary animate-spin" />
+    <p className="text-xs font-bold uppercase tracking-widest text-muted-foreground">Loading...</p>
+  </div>
+);
 
 export default function App() {
   const { branding } = useBranding();
@@ -230,7 +232,25 @@ export default function App() {
   }, [branding, currentSeoPage, blogRoute]);
 
   useEffect(() => {
-    seedFC();
+    const handleRefreshProfile = async () => {
+      const current = auth.currentUser;
+      if (!current || current.isAnonymous || isFirestoreQuotaCoolingDown()) return;
+      try {
+        const [userSnap, agentSnap] = await Promise.all([
+          getDoc(doc(db, 'users', current.uid)),
+          getDoc(doc(db, 'agents', current.uid)),
+        ]);
+        if (userSnap.exists()) setProfile(userSnap.data() as UserProfile);
+        setHasRegisteredAgent(agentSnap.exists());
+      } catch (err) {
+        logFirestoreNotice('App refresh profile', err);
+      }
+    };
+    window.addEventListener('REFRESH_USER_PROFILE', handleRefreshProfile);
+    return () => window.removeEventListener('REFRESH_USER_PROFILE', handleRefreshProfile);
+  }, []);
+
+  useEffect(() => {
 
     // Check for payment cancellation
     if (window.location.pathname.includes('/payment-cancelled')) {
@@ -395,11 +415,9 @@ export default function App() {
     let profileUnsubscribe: (() => void) | undefined;
     let agentUnsubscribe: (() => void) | undefined;
 
-    // Fetch announcement
-    const unsubAnnouncement = onSnapshot(doc(db, 'settings', 'announcement'), (snapshot) => {
-      if (snapshot.exists()) {
-        setAnnouncement(snapshot.data() as any);
-      }
+    // Shared announcement subscription (hydrated from bootstrap cache, 0 extra reads)
+    const unsubAnnouncement = subscribePublicSetting('announcement', (data) => {
+      if (data) setAnnouncement(data as any);
     });
 
     // Check for returning redirect auth credential
@@ -458,25 +476,37 @@ export default function App() {
           console.warn("[App Auth] Non-blocking customer email sync notice:", err);
         });
 
-        // Real-time profile listener
-        profileUnsubscribe = onSnapshot(doc(db, 'users', activeUser.uid), async (docSnapshot) => {
-          if (docSnapshot.exists()) {
-            const data = docSnapshot.data() as UserProfile;
-            setProfile(data);
-            const isEmailAdmin = Boolean(
-              activeUser.emailVerified &&
-              ADMIN_EMAILS.includes((activeUser.email || '').trim().toLowerCase())
-            );
-            setIsAdmin(isEmailAdmin);
-          }
-        });
+        // Real-time profile listener with quota-safe error handler
+        if (!isFirestoreQuotaCoolingDown()) {
+          profileUnsubscribe = onSnapshot(
+            doc(db, 'users', activeUser.uid),
+            async (docSnapshot) => {
+              if (docSnapshot.exists()) {
+                const data = docSnapshot.data() as UserProfile;
+                setProfile(data);
+                const isEmailAdmin = Boolean(
+                  activeUser.emailVerified &&
+                  ADMIN_EMAILS.includes((activeUser.email || '').trim().toLowerCase())
+                );
+                setIsAdmin(isEmailAdmin);
+              }
+            },
+            (err) => {
+              logFirestoreNotice('User Profile', err);
+            }
+          );
 
-        // Real-time agent listener
-        agentUnsubscribe = onSnapshot(doc(db, 'agents', activeUser.uid), (docSnapshot) => {
-          setHasRegisteredAgent(docSnapshot.exists());
-        }, (error) => {
-          console.error("Agent listener error: ", error);
-        });
+          // Real-time agent listener with quota-safe error handler
+          agentUnsubscribe = onSnapshot(
+            doc(db, 'agents', activeUser.uid),
+            (docSnapshot) => {
+              setHasRegisteredAgent(docSnapshot.exists());
+            },
+            (error: any) => {
+              logFirestoreNotice('Agent Listener', error);
+            }
+          );
+        }
       } else {
         // If authUser is null, verify if the user explicitly clicked logout
         const isPersisted = typeof window !== 'undefined' && (localStorage.getItem('dgn_authenticated_user') === 'true' || localStorage.getItem('kingj_authenticated_user') === 'true');
@@ -544,39 +574,42 @@ export default function App() {
     }
   }, [user, isAdminView, isHistoryView, isStreamView, isDownloadView, currentSeoPage]);
 
-  // Listen for PC Games delivery
+  // Listen for PC Games delivery (bounded + quota-safe error handler)
   useEffect(() => {
     let ordersUnsub: (() => void) | undefined;
-    if (user) {
+    if (user && !isFirestoreQuotaCoolingDown()) {
       const q = query(
         collection(db, 'orders'),
         where('userId', '==', user.uid),
-        where('network', '==', 'PC Games')
+        where('network', '==', 'PC Games'),
+        limit(25)
       );
-      
-      ordersUnsub = onSnapshot(q, (snapshot) => {
-        let hasDelivered = false;
-        snapshot.docs.forEach((doc) => {
-          const data = doc.data();
-          if (data.status === 'delivered') {
-            if (data.network === "PC Games" || (data.bundle && data.bundle.includes("FC 26"))) {
-              hasDelivered = true;
+
+      ordersUnsub = onSnapshot(
+        q,
+        (snapshot) => {
+          let hasDelivered = false;
+          snapshot.docs.forEach((docSnap) => {
+            const data = docSnap.data();
+            if (data.status === 'delivered') {
+              if (data.network === "PC Games" || (data.bundle && data.bundle.includes("FC 26"))) {
+                hasDelivered = true;
+              }
             }
-          }
-        });
-        
-        if (hasDelivered) {
-          setDownloadReadyUrl("https://mega.nz/folder/8VxmSKwa#UmP1qPm5PaSvMfGTbBFvCQ");
-          // Only force the view if it wasn't already delivered (e.g. first time it appears)
-          setIsDownloadView(prev => {
-            if (!downloadReadyUrl) return true;
-            return prev;
           });
-        } else {
-          setDownloadReadyUrl(null);
-          setIsDownloadView(false);
+
+          if (hasDelivered) {
+            setDownloadReadyUrl("https://mega.nz/folder/8VxmSKwa#UmP1qPm5PaSvMfGTbBFvCQ");
+            setIsDownloadView((prev) => (!downloadReadyUrl ? true : prev));
+          } else {
+            setDownloadReadyUrl(null);
+            setIsDownloadView(false);
+          }
+        },
+        (err) => {
+          logFirestoreNotice('PC Games Delivery', err);
         }
-      });
+      );
     }
     return () => {
       if (ordersUnsub) ordersUnsub();
@@ -771,9 +804,11 @@ export default function App() {
       <>
         <Toaster position="top-center" richColors />
         <ChristmasAmbientAccents enabled={christmasEnabled} />
-        <BlogArticlePage post={blogRoute.post} onNavigateToStore={handleNavigateToStore} />
-        <WhatsAppChannelAdModal />
-        <PostPurchaseWhatsAppModal />
+        <Suspense fallback={<PageViewFallback />}>
+          <BlogArticlePage post={blogRoute.post} onNavigateToStore={handleNavigateToStore} />
+          <WhatsAppChannelAdModal />
+          <PostPurchaseWhatsAppModal />
+        </Suspense>
       </>
     );
   }
@@ -783,12 +818,14 @@ export default function App() {
       <>
         <Toaster position="top-center" richColors />
         <ChristmasAmbientAccents enabled={christmasEnabled} />
-        <BlogIndexPage
-          mode={blogRoute.mode === 'tutorials' ? 'tutorials' : 'blog'}
-          onNavigateToStore={handleNavigateToStore}
-        />
-        <WhatsAppChannelAdModal />
-        <PostPurchaseWhatsAppModal />
+        <Suspense fallback={<PageViewFallback />}>
+          <BlogIndexPage
+            mode={blogRoute.mode === 'tutorials' ? 'tutorials' : 'blog'}
+            onNavigateToStore={handleNavigateToStore}
+          />
+          <WhatsAppChannelAdModal />
+          <PostPurchaseWhatsAppModal />
+        </Suspense>
       </>
     );
   }
@@ -798,13 +835,15 @@ export default function App() {
       <>
         <Toaster position="top-center" richColors />
         <ChristmasAmbientAccents enabled={christmasEnabled} />
-        <SeoPageLayout 
-          data={currentSeoPage} 
-          onNavigateToStore={handleNavigateToStore} 
-          user={user} 
-        />
-        <WhatsAppChannelAdModal />
-        <PostPurchaseWhatsAppModal />
+        <Suspense fallback={<PageViewFallback />}>
+          <SeoPageLayout
+            data={currentSeoPage}
+            onNavigateToStore={handleNavigateToStore}
+            user={user}
+          />
+          <WhatsAppChannelAdModal />
+          <PostPurchaseWhatsAppModal />
+        </Suspense>
       </>
     );
   }
@@ -855,110 +894,112 @@ export default function App() {
       />
       
       <main>
-        {isDownloadView && downloadReadyUrl ? (
-          <DownloadPage 
-            url={downloadReadyUrl} 
-            onBack={() => setIsDownloadView(false)} 
-          />
-        ) : isAgentStoreView ? (
-          agentStoreLoading && !agentContext ? (
-            <div className="flex flex-col items-center justify-center min-h-[70vh] gap-4 px-4">
-              <Loader2 className="w-12 h-12 text-primary animate-spin" />
-              <p className="text-slate-500 font-black text-xs tracking-[0.2em]">LOADING AGENT STORE...👑</p>
-            </div>
-          ) : agentContext ? (
-            <div className="min-h-screen">
-              <div className="pt-24 pb-12 text-center bg-gradient-to-b from-primary/5 to-transparent">
-                <div className="inline-flex items-center gap-2 px-6 py-2 rounded-full bg-slate-900 text-white text-xs font-black uppercase tracking-widest mb-6 shadow-lg">
-                  <Crown className="w-4 h-4 text-primary" />
-                  VERIFIED ROYAL AGENT
-                </div>
-                <h2 className="text-4xl md:text-6xl font-black mb-4 dark:text-white uppercase tracking-tight">
-                  {(agentContext.agent_name || 'AGENT').toUpperCase()}'S DEALS
-                </h2>
-                <p className="text-slate-500 font-bold max-w-xl mx-auto text-base md:text-lg">
-                  Welcome to my store! Tap any bundle below to purchase with instant auto-delivery.
-                </p>
+        <Suspense fallback={<PageViewFallback />}>
+          {isDownloadView && downloadReadyUrl ? (
+            <DownloadPage
+              url={downloadReadyUrl}
+              onBack={() => setIsDownloadView(false)}
+            />
+          ) : isAgentStoreView ? (
+            agentStoreLoading && !agentContext ? (
+              <div className="flex flex-col items-center justify-center min-h-[70vh] gap-4 px-4">
+                <Loader2 className="w-12 h-12 text-primary animate-spin" />
+                <p className="text-slate-500 font-black text-xs tracking-[0.2em]">LOADING AGENT STORE...👑</p>
               </div>
-              <BundleList onSelectBundle={handleSelectBundle} agentContext={agentContext} />
-            </div>
-          ) : (
-            <div className="flex flex-col items-center justify-center min-h-[70vh] px-4 pt-20">
-              <div className="max-w-md w-full bg-white dark:bg-slate-950 rounded-[2rem] p-8 text-center border-2 border-slate-200 dark:border-slate-800 shadow-xl space-y-5">
-                <div className="w-16 h-16 rounded-2xl bg-amber-500/10 text-amber-500 flex items-center justify-center mx-auto">
-                  <AlertTriangle className="w-8 h-8" />
-                </div>
-                <div className="space-y-2">
-                  <h2 className="text-xl font-black uppercase tracking-tight dark:text-white">
-                    Agent Storefront Unavailable
+            ) : agentContext ? (
+              <div className="min-h-screen">
+                <div className="pt-24 pb-12 text-center bg-gradient-to-b from-primary/5 to-transparent">
+                  <div className="inline-flex items-center gap-2 px-6 py-2 rounded-full bg-slate-900 text-white text-xs font-black uppercase tracking-widest mb-6 shadow-lg">
+                    <Crown className="w-4 h-4 text-primary" />
+                    VERIFIED ROYAL AGENT
+                  </div>
+                  <h2 className="text-4xl md:text-6xl font-black mb-4 dark:text-white uppercase tracking-tight">
+                    {(agentContext.agent_name || 'AGENT').toUpperCase()}'S DEALS
                   </h2>
-                  <p className="text-sm font-semibold text-slate-500 dark:text-slate-400">
-                    {agentStoreError || 'We could not load this agent storefront right now.'}
+                  <p className="text-slate-500 font-bold max-w-xl mx-auto text-base md:text-lg">
+                    Welcome to my store! Tap any bundle below to purchase with instant auto-delivery.
                   </p>
                 </div>
-                <div className="flex flex-col sm:flex-row gap-3 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => setAgentStoreRetryKey((k) => k + 1)}
-                    className="flex-1 h-11 px-4 rounded-xl bg-primary text-secondary font-black text-xs uppercase tracking-wider inline-flex items-center justify-center gap-2 cursor-pointer hover:opacity-90 transition"
-                  >
-                    <RefreshCw className="w-4 h-4" />
-                    Retry
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => window.dispatchEvent(new Event('NAVIGATE_TO_HOME'))}
-                    className="flex-1 h-11 px-4 rounded-xl bg-slate-100 dark:bg-slate-900 text-foreground dark:text-white font-black text-xs uppercase tracking-wider inline-flex items-center justify-center gap-2 cursor-pointer hover:bg-slate-200 dark:hover:bg-slate-800 transition"
-                  >
-                    <ArrowLeft className="w-4 h-4" />
-                    Main Store
-                  </button>
+                <BundleList onSelectBundle={handleSelectBundle} agentContext={agentContext} />
+              </div>
+            ) : (
+              <div className="flex flex-col items-center justify-center min-h-[70vh] px-4 pt-20">
+                <div className="max-w-md w-full bg-white dark:bg-slate-950 rounded-[2rem] p-8 text-center border-2 border-slate-200 dark:border-slate-800 shadow-xl space-y-5">
+                  <div className="w-16 h-16 rounded-2xl bg-amber-500/10 text-amber-500 flex items-center justify-center mx-auto">
+                    <AlertTriangle className="w-8 h-8" />
+                  </div>
+                  <div className="space-y-2">
+                    <h2 className="text-xl font-black uppercase tracking-tight dark:text-white">
+                      Agent Storefront Unavailable
+                    </h2>
+                    <p className="text-sm font-semibold text-slate-500 dark:text-slate-400">
+                      {agentStoreError || 'We could not load this agent storefront right now.'}
+                    </p>
+                  </div>
+                  <div className="flex flex-col sm:flex-row gap-3 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setAgentStoreRetryKey((k) => k + 1)}
+                      className="flex-1 h-11 px-4 rounded-xl bg-primary text-secondary font-black text-xs uppercase tracking-wider inline-flex items-center justify-center gap-2 cursor-pointer hover:opacity-90 transition"
+                    >
+                      <RefreshCw className="w-4 h-4" />
+                      Retry
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => window.dispatchEvent(new Event('NAVIGATE_TO_HOME'))}
+                      className="flex-1 h-11 px-4 rounded-xl bg-slate-100 dark:bg-slate-900 text-foreground dark:text-white font-black text-xs uppercase tracking-wider inline-flex items-center justify-center gap-2 cursor-pointer hover:bg-slate-200 dark:hover:bg-slate-800 transition"
+                    >
+                      <ArrowLeft className="w-4 h-4" />
+                      Main Store
+                    </button>
+                  </div>
                 </div>
               </div>
-            </div>
-          )
-        ) : isAdminView && isAdmin ? (
-          <AdminDashboard />
-        ) : isHistoryView ? (
-          <MyOrders user={user} profile={profile} onBackHome={() => setIsHistoryView(false)} />
-        ) : isStreamView && user ? (
-          <AgentStore profile={profile} onSelectBundle={handleSelectBundle} />
-        ) : (
-          <>
-            <Hero />
-            <BundleList onSelectBundle={handleSelectBundle} isAgentUser={hasRegisteredAgent || !!profile?.isAgent} profile={profile} />
-          </>
-        )}
+            )
+          ) : isAdminView && isAdmin ? (
+            <AdminDashboard />
+          ) : isHistoryView ? (
+            <MyOrders user={user} profile={profile} onBackHome={() => setIsHistoryView(false)} />
+          ) : isStreamView && user ? (
+            <AgentStore profile={profile} onSelectBundle={handleSelectBundle} />
+          ) : (
+            <>
+              <Hero />
+              <BundleList onSelectBundle={handleSelectBundle} isAgentUser={hasRegisteredAgent || !!profile?.isAgent} profile={profile} />
+            </>
+          )}
+        </Suspense>
       </main>
 
-      <CheckoutForm 
-        bundle={selectedBundle} 
-        onClose={() => setSelectedBundle(null)} 
-        profile={profile}
-        agentContext={agentContext}
-        isAgentUser={hasRegisteredAgent || !!profile?.isAgent}
-      />
-      
+      {selectedBundle && (
+        <Suspense fallback={null}>
+          <CheckoutForm
+            bundle={selectedBundle}
+            onClose={() => setSelectedBundle(null)}
+            profile={profile}
+            agentContext={agentContext}
+            isAgentUser={hasRegisteredAgent || !!profile?.isAgent}
+          />
+        </Suspense>
+      )}
+
       <Footer />
-      {/* Disabled floating site customization and chat buttons as requested */}
-      <PriceDropNotifier />
-      <GetFreeDataWidget />
-      <WhatsAppChannelButton />
 
-      {/* Official Android App Direct Download Modal */}
-      <AppDownloadModal 
-        isOpen={isAppDownloadOpen} 
-        onClose={() => setIsAppDownloadOpen(false)} 
-      />
-
-      {/* Official WhatsApp Channel Announcement Ad */}
-      <WhatsAppChannelAdModal />
-
-      {/* Official Referral & Share Promo Modal */}
-      <ReferralPromoModal user={user} profile={profile} />
-
-      {/* Post-Purchase WhatsApp Channel Follow Dialogue */}
-      <PostPurchaseWhatsAppModal />
+      <Suspense fallback={null}>
+        {user && <PriceDropNotifier />}
+        <GetFreeDataWidget />
+        <WhatsAppChannelButton />
+        {isAppDownloadOpen && (
+          <AppDownloadModal
+            isOpen={isAppDownloadOpen}
+            onClose={() => setIsAppDownloadOpen(false)}
+          />
+        )}
+        <WhatsAppChannelAdModal />
+        <ReferralPromoModal user={user} profile={profile} />
+        <PostPurchaseWhatsAppModal />
+      </Suspense>
     </div>
   );
 }

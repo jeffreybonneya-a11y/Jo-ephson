@@ -2,9 +2,8 @@ import React, { useState, useEffect } from 'react';
 import { motion } from 'motion/react';
 import { Button } from '@/components/ui/button';
 import { GraduationCap, ArrowRight, Sparkles, CheckCircle2, AlertCircle } from 'lucide-react';
-import { db } from '@/src/lib/firebase';
-import { doc, onSnapshot } from 'firebase/firestore';
 import { useServiceStatus } from '@/src/hooks/useServiceStatus';
+import { subscribePublicSetting } from '@/src/lib/publicStoreCache';
 
 interface WaecPromoCardProps {
   onNavigateToChecker?: () => void;
@@ -16,9 +15,8 @@ export default function WaecPromoCard({ onNavigateToChecker }: WaecPromoCardProp
   const { isOutOfStock: isServiceOutOfStock } = useServiceStatus();
 
   useEffect(() => {
-    const unsub = onSnapshot(doc(db, 'settings', 'results_checker'), (snapshot) => {
-      if (snapshot.exists()) {
-        const data = snapshot.data();
+    return subscribePublicSetting('results_checker', (data) => {
+      if (data) {
         if (typeof data.inStock === 'boolean') {
           setLegacyOutOfStock(!data.inStock);
         } else if (typeof data.isOutOfStock === 'boolean') {
@@ -31,11 +29,7 @@ export default function WaecPromoCard({ onNavigateToChecker }: WaecPromoCardProp
       } else {
         setLegacyOutOfStock(false);
       }
-    }, () => {
-      setLegacyOutOfStock(false);
     });
-
-    return () => unsub();
   }, []);
 
   const isOutOfStock = legacyOutOfStock || isServiceOutOfStock('checkers');

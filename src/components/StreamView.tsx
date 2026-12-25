@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { db, auth } from '../lib/firebase';
-import { collection, query, where, onSnapshot, addDoc, serverTimestamp } from 'firebase/firestore';
+import { collection, query, where, onSnapshot, addDoc, serverTimestamp, limit } from 'firebase/firestore';
+import { logFirestoreNotice, isFirestoreQuotaCoolingDown } from '../lib/publicStoreCache';
 import { Card, CardHeader, CardTitle, CardContent, CardDescription } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -15,24 +16,32 @@ export default function StreamView() {
   const [requesting, setRequesting] = useState(false);
 
   useEffect(() => {
-    if (!auth.currentUser) {
+    if (!auth.currentUser || isFirestoreQuotaCoolingDown()) {
       setLoading(false);
       return;
     }
 
     const q = query(
       collection(db, 'streamAccess'),
-      where('userId', '==', auth.currentUser.uid)
+      where('userId', '==', auth.currentUser.uid),
+      limit(5)
     );
 
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      if (!snapshot.empty) {
-        setAccess({ id: snapshot.docs[0].id, ...snapshot.docs[0].data() } as StreamAccess);
-      } else {
-        setAccess(null);
+    const unsubscribe = onSnapshot(
+      q,
+      (snapshot) => {
+        if (!snapshot.empty) {
+          setAccess({ id: snapshot.docs[0].id, ...snapshot.docs[0].data() } as StreamAccess);
+        } else {
+          setAccess(null);
+        }
+        setLoading(false);
+      },
+      (err) => {
+        logFirestoreNotice('StreamView', err);
+        setLoading(false);
       }
-      setLoading(false);
-    });
+    );
 
     return () => unsubscribe();
   }, []);

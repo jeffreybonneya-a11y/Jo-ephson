@@ -4,7 +4,9 @@ import {
   query,
   where,
   onSnapshot,
+  limit,
 } from "firebase/firestore";
+import { logFirestoreNotice, isFirestoreQuotaCoolingDown } from "@/src/lib/publicStoreCache";
 import { db, auth } from "../lib/firebase";
 import { getApiUrl } from "@/src/lib/api";
 import { normalizeGhanaPhone, formatGhanaPhoneDisplay } from "@/src/lib/phoneUtils";
@@ -344,55 +346,64 @@ export default function MyOrders({ user, profile, onBackHome }: MyOrdersProps) {
 
     const unsubs: Array<() => void> = [];
 
-    try {
-      const qUid = query(collection(db, "orders"), where("userId", "==", activeUser.uid));
-      unsubs.push(
-        onSnapshot(
-          qUid,
-          (snap) => {
-            setLiveUidOrders(snap.docs.map((d) => normalizeClientDocToTrackedOrder(d.id, d.data())));
-            setLoading(false);
-          },
-          (err) => {
-            console.warn("Orders UID listener notice:", err?.message || err);
-          }
-        )
-      );
-    } catch {}
-
-    if (activeUser.email) {
+    if (!isFirestoreQuotaCoolingDown()) {
       try {
-        const qEmail = query(collection(db, "orders"), where("email", "==", activeUser.email));
+        const qUid = query(collection(db, "orders"), where("userId", "==", activeUser.uid), limit(100));
         unsubs.push(
           onSnapshot(
-            qEmail,
+            qUid,
             (snap) => {
-              setLiveEmailOrders(snap.docs.map((d) => normalizeClientDocToTrackedOrder(d.id, d.data())));
+              setLiveUidOrders(snap.docs.map((d) => normalizeClientDocToTrackedOrder(d.id, d.data())));
+              setLoading(false);
             },
             (err) => {
-              console.warn("Orders email listener notice:", err?.message || err);
+              logFirestoreNotice("Orders UID", err);
+              setLoading(false);
             }
           )
         );
       } catch {}
+
+      if (activeUser.email) {
+        try {
+          const qEmail = query(collection(db, "orders"), where("email", "==", activeUser.email), limit(100));
+          unsubs.push(
+            onSnapshot(
+              qEmail,
+              (snap) => {
+                setLiveEmailOrders(snap.docs.map((d) => normalizeClientDocToTrackedOrder(d.id, d.data())));
+              },
+              (err) => {
+                logFirestoreNotice("Orders Email", err);
+              }
+            )
+          );
+        } catch {}
+      }
+
+      try {
+        const qEf = query(collection(db, "efootballOrders"), where("userId", "==", activeUser.uid), limit(100));
+        unsubs.push(
+          onSnapshot(
+            qEf,
+            (snap) => {
+              setLiveEfOrders(snap.docs.map((d) => normalizeClientDocToTrackedOrder(d.id, d.data())));
+            },
+            (err) => {
+              logFirestoreNotice("eFootball Orders", err);
+            }
+          )
+        );
+      } catch {}
+    } else {
+      setLoading(false);
     }
 
-    try {
-      const qEf = query(collection(db, "efootballOrders"), where("userId", "==", activeUser.uid));
-      unsubs.push(
-        onSnapshot(
-          qEf,
-          (snap) => {
-            setLiveEfOrders(snap.docs.map((d) => normalizeClientDocToTrackedOrder(d.id, d.data())));
-          },
-          (err) => {
-            console.warn("eFootball orders listener notice:", err?.message || err);
-          }
-        )
-      );
-    } catch {}
-
+    let lastFocusSyncAt = Date.now();
     const handleFocus = () => {
+      const now = Date.now();
+      if (now - lastFocusSyncAt < 20_000) return;
+      lastFocusSyncAt = now;
       syncSignedInOrders(false);
     };
     window.addEventListener("focus", handleFocus);

@@ -2,8 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { motion } from 'motion/react';
 import { Button } from '@/components/ui/button';
 import { Share2, ArrowRight } from 'lucide-react';
-import { doc, onSnapshot } from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { subscribePublicSetting } from '../lib/publicStoreCache';
 
 interface ReferralPromoCardProps {
   onOpenModal?: () => void;
@@ -13,19 +12,11 @@ export default function ReferralPromoCard({ onOpenModal }: ReferralPromoCardProp
   const [isDisabled, setIsDisabled] = useState<boolean>(false);
 
   useEffect(() => {
-    const unsub = onSnapshot(
-      doc(db, 'settings', 'referral_promo'),
-      (snapshot) => {
-        if (snapshot.exists()) {
-          const data = snapshot.data();
-          setIsDisabled(Boolean(data.disabled));
-        }
-      },
-      (err) => {
-        console.warn('Failed to listen for referral_promo in promo card:', err);
+    return subscribePublicSetting('referral_promo', (data) => {
+      if (data) {
+        setIsDisabled(Boolean(data.disabled));
       }
-    );
-    return () => unsub();
+    });
   }, []);
 
   if (isDisabled) return null;

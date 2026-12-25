@@ -2,8 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { motion } from 'motion/react';
 import { Button } from '@/components/ui/button';
 import { Gift, ArrowRight, Zap } from 'lucide-react';
-import { doc, onSnapshot } from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { subscribePublicSetting } from '../lib/publicStoreCache';
 
 interface FreeDataPromoCardProps {
   onOpenModal?: () => void;
@@ -14,22 +13,14 @@ export default function FreeDataPromoCard({ onOpenModal }: FreeDataPromoCardProp
   const [price, setPrice] = useState<number>(1);
 
   useEffect(() => {
-    const unsub = onSnapshot(
-      doc(db, "settings", "free_data"),
-      (snapshot) => {
-        if (snapshot.exists()) {
-          const data = snapshot.data();
-          setIsDisabled(!!data.disabled);
-          if (data.price !== undefined && data.price !== null) {
-            setPrice(Number(data.price));
-          }
+    return subscribePublicSetting('free_data', (data) => {
+      if (data) {
+        setIsDisabled(!!data.disabled);
+        if (data.price !== undefined && data.price !== null) {
+          setPrice(Number(data.price));
         }
-      },
-      (err) => {
-        console.warn("Failed to listen for free_data in promo card:", err);
       }
-    );
-    return () => unsub();
+    });
   }, []);
 
   if (isDisabled) return null;

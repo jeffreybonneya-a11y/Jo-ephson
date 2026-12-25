@@ -2,6 +2,7 @@ import { useEffect, useState, useCallback } from "react";
 import { collection, onSnapshot } from "firebase/firestore";
 import { db } from "@/src/lib/firebase";
 import { getApiUrl } from "@/src/lib/api";
+import { isFirestoreQuotaCoolingDown, logFirestoreNotice } from "@/src/lib/publicStoreCache";
 import {
   ALL_SERVICE_DEFINITIONS,
   ServiceAvailabilityStatus,
@@ -71,6 +72,7 @@ function initSharedServiceStatusListener() {
     });
 
   // 2. Authoritative real-time Firestore listener on `service_status`
+  if (isFirestoreQuotaCoolingDown()) return;
   try {
     onSnapshot(
       collection(db, "service_status"),
@@ -95,7 +97,7 @@ function initSharedServiceStatusListener() {
         notifyListeners();
       },
       (err) => {
-        console.warn("[Service Status] Real-time listener notice:", err?.message || err);
+        logFirestoreNotice("[Service Status]", err);
         storeState = { ...storeState, loading: false };
         notifyListeners();
       }

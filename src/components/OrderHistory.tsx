@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
-import { collection, query, where, orderBy, onSnapshot } from 'firebase/firestore';
+import { collection, query, where, orderBy, onSnapshot, limit } from 'firebase/firestore';
 import { auth, db } from '@/src/lib/firebase';
+import { logFirestoreNotice, isFirestoreQuotaCoolingDown } from '@/src/lib/publicStoreCache';
 import { Order } from '@/src/types';
 import { deduplicateOrdersList } from '@/src/lib/orderDeduplication';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -13,12 +14,16 @@ export default function OrderHistory() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    if (!auth.currentUser) return;
+    if (!auth.currentUser || isFirestoreQuotaCoolingDown()) {
+      setLoading(false);
+      return;
+    }
 
     const q = query(
       collection(db, 'orders'),
       where('userId', '==', auth.currentUser.uid),
-      orderBy('createdAt', 'desc')
+      orderBy('createdAt', 'desc'),
+      limit(100)
     );
 
     const unsubscribe = onSnapshot(q, (snapshot) => {
@@ -29,7 +34,7 @@ export default function OrderHistory() {
       setOrders(deduplicateOrdersList(orderData));
       setLoading(false);
     }, (error) => {
-      console.error("Order history error:", error);
+      logFirestoreNotice('OrderHistory', error);
       setLoading(false);
     });
 

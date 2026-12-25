@@ -68,17 +68,18 @@ export default function AirtimeSection({ profile, agentContext }: AirtimeSection
   const [moolreModalOpen, setMoolreModalOpen] = useState<boolean>(false);
   const [moolreBasePayload, setMoolreBasePayload] = useState<Omit<MoolreInitPayload, "payerPhone" | "moolreNetwork"> | null>(null);
 
-  // Listen for real-time Airtime Settings from Firestore
+  // Listen for Airtime Settings via shared bootstrap cache
   useEffect(() => {
-    const unsub = onSnapshot(
-      doc(db, "settings", "airtime"),
-      (snap) => {
-        if (snap.exists()) {
-          const data = snap.data();
+    let active = true;
+    let unsub: (() => void) | undefined;
+    import('@/src/lib/publicStoreCache').then(({ subscribePublicSetting }) => {
+      if (!active) return;
+      unsub = subscribePublicSetting('airtime', (data) => {
+        if (data) {
           setAirtimeSettings({
             enabled: data.enabled !== undefined ? Boolean(data.enabled) : true,
             serviceCharge:
-              typeof data.serviceCharge === "number" && data.serviceCharge >= 0
+              typeof data.serviceCharge === 'number' && data.serviceCharge >= 0
                 ? data.serviceCharge
                 : 1.0,
           });
@@ -89,14 +90,13 @@ export default function AirtimeSection({ profile, agentContext }: AirtimeSection
           });
         }
         setLoadingSettings(false);
-      },
-      (err) => {
-        console.warn("Notice: settings/airtime listener error:", err);
-        setLoadingSettings(false);
-      }
-    );
+      });
+    });
 
-    return () => unsub();
+    return () => {
+      active = false;
+      if (unsub) unsub();
+    };
   }, []);
 
   // Pre-fill phone number from local storage or profile if available

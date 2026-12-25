@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
-import { collection, onSnapshot, doc } from 'firebase/firestore';
+import { collection, onSnapshot, query, limit } from 'firebase/firestore';
 import { db } from '../lib/firebase';
+import { subscribePublicSetting, isFirestoreQuotaCoolingDown, logFirestoreNotice } from '../lib/publicStoreCache';
 import { EFootballProduct } from '../types';
 import {
   INITIAL_EFOOTBALL_PRODUCTS,
@@ -53,33 +54,28 @@ export default function EFootballCoinsSection({
   const [isOrderModalOpen, setIsOrderModalOpen] = useState(false);
   const [isGuideOpen, setIsGuideOpen] = useState(false);
 
-  // 1. Subscribe to Firestore settings for eFootball cover
+  // 1. Subscribe to Firestore settings for eFootball cover (via shared cache)
   useEffect(() => {
-    const unsubCover = onSnapshot(
-      doc(db, 'settings', 'efootball_cover'),
-      (snap) => {
-        if (snap.exists()) {
-          const data = snap.data();
-          if (data?.coverUrl) {
-            setCoverUrl(data.coverUrl);
-          } else {
-            setCoverUrl(DEFAULT_EFOOTBALL_COVER_IMAGE);
-          }
+    return subscribePublicSetting(
+      'efootball_cover',
+      (data) => {
+        if (data?.coverUrl) {
+          setCoverUrl(data.coverUrl);
         } else {
           setCoverUrl(DEFAULT_EFOOTBALL_COVER_IMAGE);
         }
       },
-      (error) => {
-        console.warn('[eFootball Cover Listener Notice]:', error.message);
-      }
+      { live: true }
     );
-
-    return () => unsubCover();
   }, []);
 
-  // 2. Subscribe to Firestore efootballProducts in real-time
+  // 2. Subscribe to Firestore efootballProducts in real-time (bounded + quota guarded)
   useEffect(() => {
-    const colRef = collection(db, 'efootballProducts');
+    if (isFirestoreQuotaCoolingDown()) {
+      setLoading(false);
+      return;
+    }
+    const colRef = query(collection(db, 'efootballProducts'), limit(60));
 
     const unsubscribe = onSnapshot(
       colRef,
@@ -88,7 +84,6 @@ export default function EFootballCoinsSection({
           const items: EFootballProduct[] = [];
           snapshot.forEach((docSnap) => {
             const data = docSnap.data();
-            // Map legacy platform if found
             const rawPlat = data.platform;
             const platformKey = rawPlat === 'steam' ? 'steam' : rawPlat === 'ios' ? 'ios' : 'android';
             const platformLabel = data.platformLabel || (platformKey === 'ios' ? 'iOS' : platformKey === 'android' ? 'Android' : 'Steam');
@@ -108,17 +103,15 @@ export default function EFootballCoinsSection({
               badge: data.badge,
             });
           });
-          // Sort safely in memory
           items.sort((a, b) => (a.displayOrder || 99) - (b.displayOrder || 99));
           setProducts(items);
         } else {
-          // If Firestore collection is empty, trigger seed in background
           seedEFootballProducts().catch(console.warn);
         }
         setLoading(false);
       },
       (error) => {
-        console.warn('[eFootball Firestore Listener Notice]:', error.message);
+        logFirestoreNotice('[eFootball Products]', error);
         setLoading(false);
       }
     );

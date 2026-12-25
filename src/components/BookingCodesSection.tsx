@@ -5,8 +5,10 @@ import {
   query,
   orderBy,
   where,
+  limit,
 } from "firebase/firestore";
 import { db, auth } from "@/src/lib/firebase";
+import { isFirestoreQuotaCoolingDown, logFirestoreNotice } from "@/src/lib/publicStoreCache";
 import { BookingCode, BookingCodePurchase, UserProfile } from "@/src/types";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -220,7 +222,11 @@ export default function BookingCodesSection({
 
   // Listen to active booking codes in real-time from Firestore
   useEffect(() => {
-    const q = query(collection(db, "booking_codes"), orderBy("createdAt", "desc"));
+    if (isFirestoreQuotaCoolingDown()) {
+      setLoading(false);
+      return;
+    }
+    const q = query(collection(db, "booking_codes"), orderBy("createdAt", "desc"), limit(100));
     const unsubscribe = onSnapshot(
       q,
       (snapshot) => {
@@ -248,7 +254,7 @@ export default function BookingCodesSection({
         setLoading(false);
       },
       (err) => {
-        console.warn("[BookingCodes] Error listening to booking codes:", err);
+        logFirestoreNotice("[BookingCodes]", err);
         setLoading(false);
       }
     );
@@ -260,14 +266,15 @@ export default function BookingCodesSection({
   useEffect(() => {
     const uid = auth.currentUser?.uid || profile?.uid || "";
 
-    if (!uid) {
-      setPurchasedCodes([]);
+    if (!uid || isFirestoreQuotaCoolingDown()) {
+      if (!uid) setPurchasedCodes([]);
       return;
     }
 
     const qPurchases = query(
       collection(db, "booking_code_purchases"),
-      where("userId", "==", uid)
+      where("userId", "==", uid),
+      limit(100)
     );
 
     const unsubscribe = onSnapshot(
@@ -301,7 +308,7 @@ export default function BookingCodesSection({
         setPurchasedCodes(userPurchases);
       },
       (err) => {
-        console.warn("[BookingCodes] Error fetching purchased codes:", err);
+        logFirestoreNotice("[BookingCodes Purchases]", err);
       }
     );
 

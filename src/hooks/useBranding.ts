@@ -1,8 +1,9 @@
 import { useState, useEffect, useCallback } from 'react';
-import { doc, onSnapshot, setDoc, deleteDoc } from 'firebase/firestore';
+import { doc, setDoc, deleteDoc } from 'firebase/firestore';
 import { db } from '@/src/lib/firebase';
 import { BrandingSettings } from '@/src/types';
 import { toast } from 'sonner';
+import { subscribePublicSetting, invalidatePublicCatalogCaches } from '@/src/lib/publicStoreCache';
 
 const BRANDING_CACHE_KEY = 'dgn_site_branding_cache';
 
@@ -20,7 +21,6 @@ const DEFAULT_BRANDING: BrandingSettings = {
 export function useBranding() {
   const [branding, setBranding] = useState<BrandingSettings>(() => {
     try {
-      // Invalidate old legacy cache if present
       if (localStorage.getItem('kjd_site_branding_cache')) {
         localStorage.removeItem('kjd_site_branding_cache');
       }
@@ -36,34 +36,26 @@ export function useBranding() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    const unsub = onSnapshot(
-      doc(db, 'settings', 'branding'),
-      (snapshot) => {
-        if (snapshot.exists()) {
-          const data = snapshot.data() as BrandingSettings;
-          const merged: BrandingSettings = {
-            ...DEFAULT_BRANDING,
-            ...data,
-          };
-          setBranding(merged);
-          try {
-            localStorage.setItem(BRANDING_CACHE_KEY, JSON.stringify(merged));
-          } catch (e) {
-            // LocalStorage quota safety
-          }
-        } else {
-          setBranding(DEFAULT_BRANDING);
-          try {
-            localStorage.removeItem(BRANDING_CACHE_KEY);
-          } catch (e) {}
+    const unsub = subscribePublicSetting('branding', (data) => {
+      if (data) {
+        const merged: BrandingSettings = {
+          ...DEFAULT_BRANDING,
+          ...(data as BrandingSettings),
+        };
+        setBranding(merged);
+        try {
+          localStorage.setItem(BRANDING_CACHE_KEY, JSON.stringify(merged));
+        } catch {
+          // LocalStorage quota safety
         }
-        setLoading(false);
-      },
-      (err) => {
-        console.warn('[Branding Listener] Failed to load branding:', err);
-        setLoading(false);
+      } else {
+        setBranding(DEFAULT_BRANDING);
+        try {
+          localStorage.removeItem(BRANDING_CACHE_KEY);
+        } catch {}
       }
-    );
+      setLoading(false);
+    });
 
     return () => unsub();
   }, []);
@@ -79,7 +71,8 @@ export function useBranding() {
       setBranding(payload);
       try {
         localStorage.setItem(BRANDING_CACHE_KEY, JSON.stringify(payload));
-      } catch (e) {}
+      } catch {}
+      await invalidatePublicCatalogCaches('settings');
       toast.success('Site logo & branding updated successfully! 🎨');
       return true;
     } catch (err: any) {
@@ -95,7 +88,8 @@ export function useBranding() {
       setBranding(DEFAULT_BRANDING);
       try {
         localStorage.removeItem(BRANDING_CACHE_KEY);
-      } catch (e) {}
+      } catch {}
+      await invalidatePublicCatalogCaches('settings');
       toast.success('Reset to default DATAGHANAnow branding!');
       return true;
     } catch (err: any) {

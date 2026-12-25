@@ -85,24 +85,25 @@ export default function ReferralPromoModal({
     setReferralCode(code);
   }, [user, profile]);
 
-  // 2. Listen to Admin Settings in Firestore for Referral Promo status
+  // 2. Listen to Admin Settings for Referral Promo status via shared bootstrap cache
   useEffect(() => {
-    const unsub = onSnapshot(
-      doc(db, 'settings', 'referral_promo'),
-      (snapshot) => {
-        if (snapshot.exists()) {
-          const data = snapshot.data();
+    let active = true;
+    let unsub: (() => void) | undefined;
+    import('../lib/publicStoreCache').then(({ subscribePublicSetting }) => {
+      if (!active) return;
+      unsub = subscribePublicSetting('referral_promo', (data) => {
+        if (data) {
           setPromoDisabled(Boolean(data.disabled));
           if (data.rewardDescription) {
             setCustomRewardText(data.rewardDescription);
           }
         }
-      },
-      (err) => {
-        console.warn('Failed to listen for referral_promo settings:', err);
-      }
-    );
-    return () => unsub();
+      });
+    });
+    return () => {
+      active = false;
+      if (unsub) unsub();
+    };
   }, []);
 
   // 3. Handle Auto-Display & Custom Trigger Events

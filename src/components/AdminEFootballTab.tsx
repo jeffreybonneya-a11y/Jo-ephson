@@ -7,9 +7,13 @@ import {
   setDoc, 
   deleteDoc, 
   serverTimestamp,
-  getDoc
+  getDoc,
+  query,
+  orderBy,
+  limit
 } from 'firebase/firestore';
 import { db, auth } from '../lib/firebase';
+import { isFirestoreQuotaCoolingDown, logFirestoreNotice, subscribePublicSetting } from '../lib/publicStoreCache';
 import { EFootballProduct, EFootballOrder } from '../types';
 import { 
   seedEFootballProducts, 
@@ -105,32 +109,27 @@ export default function AdminEFootballTab({ adminEmail }: AdminEFootballTabProps
 
   // 1. Real-time Subscription to eFootball Cover Setting
   useEffect(() => {
-    const unsubCover = onSnapshot(
-      doc(db, 'settings', 'efootball_cover'),
-      (snap) => {
-        if (snap.exists()) {
-          const data = snap.data();
-          if (data?.coverUrl) {
-            setCoverUrl(data.coverUrl);
-            setCustomCoverInput(data.coverUrl);
-          } else {
-            setCoverUrl(DEFAULT_EFOOTBALL_COVER_IMAGE);
-          }
+    return subscribePublicSetting(
+      'efootball_cover',
+      (data) => {
+        if (data?.coverUrl) {
+          setCoverUrl(data.coverUrl);
+          setCustomCoverInput(data.coverUrl);
         } else {
           setCoverUrl(DEFAULT_EFOOTBALL_COVER_IMAGE);
         }
       },
-      (err) => {
-        console.warn('[Admin eFootball Cover Error]:', err);
-      }
+      { live: true }
     );
-
-    return () => unsubCover();
   }, []);
 
-  // 2. Real-time Subscription to eFootball Orders
+  // 2. Real-time Subscription to eFootball Orders (bounded)
   useEffect(() => {
-    const colRef = collection(db, 'efootballOrders');
+    if (isFirestoreQuotaCoolingDown()) {
+      setLoadingOrders(false);
+      return;
+    }
+    const colRef = query(collection(db, 'efootballOrders'), orderBy('createdAt', 'desc'), limit(200));
 
     const unsubscribe = onSnapshot(
       colRef,
@@ -198,7 +197,7 @@ export default function AdminEFootballTab({ adminEmail }: AdminEFootballTabProps
         setLoadingOrders(false);
       },
       (err) => {
-        console.warn('[Admin eFootball Orders Error]:', err);
+        logFirestoreNotice('[Admin eFootball Orders]', err);
         setLoadingOrders(false);
       }
     );
@@ -206,9 +205,13 @@ export default function AdminEFootballTab({ adminEmail }: AdminEFootballTabProps
     return () => unsubscribe();
   }, []);
 
-  // 3. Real-time Subscription to eFootball Products
+  // 3. Real-time Subscription to eFootball Products (bounded)
   useEffect(() => {
-    const colRef = collection(db, 'efootballProducts');
+    if (isFirestoreQuotaCoolingDown()) {
+      setLoadingProducts(false);
+      return;
+    }
+    const colRef = query(collection(db, 'efootballProducts'), limit(60));
 
     const unsubscribe = onSnapshot(
       colRef,
@@ -249,7 +252,7 @@ export default function AdminEFootballTab({ adminEmail }: AdminEFootballTabProps
         setLoadingProducts(false);
       },
       (err) => {
-        console.warn('[Admin eFootball Products Error]:', err);
+        logFirestoreNotice('[Admin eFootball Products]', err);
         setLoadingProducts(false);
       }
     );

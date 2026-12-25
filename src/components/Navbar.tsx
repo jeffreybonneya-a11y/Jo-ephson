@@ -5,7 +5,8 @@ import { auth, db } from '@/src/lib/firebase';
 import { signOut } from 'firebase/auth';
 import { Button } from '@/components/ui/button';
 import { LogOut, LayoutDashboard, User, ShieldCheck, Menu, X } from 'lucide-react';
-import { onSnapshot, collection, query, where } from 'firebase/firestore';
+import { onSnapshot, collection, query, where, orderBy, limit } from 'firebase/firestore';
+import { logFirestoreNotice, isFirestoreQuotaCoolingDown } from '@/src/lib/publicStoreCache';
 import { UserProfile } from '@/src/types';
 import { useBranding } from '@/src/hooks/useBranding';
 import { isOrderSuccessfullyPaid } from '@/src/lib/orderDeduplication';
@@ -125,58 +126,83 @@ export default function Navbar({
 
       window.addEventListener('RESET_ADMIN_NOTIFIER', handleResetNotifier);
 
-      const qMessages = query(collection(db, 'complaints'), where('status', '==', 'open'));
-      const unsubMessages = onSnapshot(qMessages, (snapshot) => {
-        messagesCount = snapshot.size;
-        updateCount();
-      });
+      if (isFirestoreQuotaCoolingDown()) {
+        return () => window.removeEventListener('RESET_ADMIN_NOTIFIER', handleResetNotifier);
+      }
 
-      const qOrders = query(collection(db, 'orders'));
-      let lastOrderCount = -1;
-      const unsubOrders = onSnapshot(qOrders, (snapshot) => {
-        const resetTimeMs = getResetTime();
-        const visibleOrders = snapshot.docs.filter((doc) => {
-          const o = { id: doc.id, ...doc.data() };
-          if (!isOrderSuccessfullyPaid(o)) return false;
-          const orderTime = getOrderMillis(doc);
-          return orderTime > resetTimeMs;
-        });
-
-        const newOrdersCount = visibleOrders.length;
-        if (lastOrderCount !== -1 && newOrdersCount > lastOrderCount) {
-          try {
-            const ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
-            const osc = ctx.createOscillator();
-            const gain = ctx.createGain();
-            osc.type = 'sine';
-            osc.frequency.setValueAtTime(587.33, ctx.currentTime);
-            osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.2);
-            gain.gain.setValueAtTime(0.3, ctx.currentTime);
-            gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.5);
-            osc.connect(gain);
-            gain.connect(ctx.destination);
-            osc.start();
-            osc.stop(ctx.currentTime + 0.5);
-          } catch (e) {
-            // Audio context policy catch
-          }
-          toast.success(`NEW ORDER RECEIVED! (${newOrdersCount} new)`);
+      const qMessages = query(collection(db, 'complaints'), where('status', '==', 'open'), limit(50));
+      const unsubMessages = onSnapshot(
+        qMessages,
+        (snapshot) => {
+          messagesCount = snapshot.size;
+          updateCount();
+        },
+        (err) => {
+          logFirestoreNotice('Navbar Complaints', err);
         }
-        lastOrderCount = newOrdersCount;
-        ordersCount = newOrdersCount;
-        updateCount();
-      });
+      );
 
-      const qProfitRequests = query(collection(db, 'profit_requests'), where('status', '==', 'pending'));
-      const unsubProfitRequests = onSnapshot(qProfitRequests, (snapshot) => {
-        profitRequestsCount = snapshot.size;
-        updateCount();
-      });
+      let unsubOrders: (() => void) | null = null;
+      if (!isAdminView) {
+        const qOrders = query(collection(db, 'orders'), orderBy('createdAt', 'desc'), limit(50));
+        let lastOrderCount = -1;
+        unsubOrders = onSnapshot(
+          qOrders,
+          (snapshot) => {
+            const resetTimeMs = getResetTime();
+            const visibleOrders = snapshot.docs.filter((docSnap) => {
+              const o = { id: docSnap.id, ...docSnap.data() };
+              if (!isOrderSuccessfullyPaid(o)) return false;
+              const orderTime = getOrderMillis(docSnap);
+              return orderTime > resetTimeMs;
+            });
+
+            const newOrdersCount = visibleOrders.length;
+            if (lastOrderCount !== -1 && newOrdersCount > lastOrderCount) {
+              try {
+                const ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
+                const osc = ctx.createOscillator();
+                const gain = ctx.createGain();
+                osc.type = 'sine';
+                osc.frequency.setValueAtTime(587.33, ctx.currentTime);
+                osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.2);
+                gain.gain.setValueAtTime(0.3, ctx.currentTime);
+                gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.5);
+                osc.connect(gain);
+                gain.connect(ctx.destination);
+                osc.start();
+                osc.stop(ctx.currentTime + 0.5);
+              } catch {
+                // Audio context policy catch
+              }
+              toast.success(`NEW ORDER RECEIVED! (${newOrdersCount} new)`);
+            }
+            lastOrderCount = newOrdersCount;
+            ordersCount = newOrdersCount;
+            updateCount();
+          },
+          (err) => {
+            logFirestoreNotice('Navbar Orders', err);
+          }
+        );
+      }
+
+      const qProfitRequests = query(collection(db, 'profit_requests'), where('status', '==', 'pending'), limit(50));
+      const unsubProfitRequests = onSnapshot(
+        qProfitRequests,
+        (snapshot) => {
+          profitRequestsCount = snapshot.size;
+          updateCount();
+        },
+        (err) => {
+          logFirestoreNotice('Navbar Profit Requests', err);
+        }
+      );
 
       return () => {
         window.removeEventListener('RESET_ADMIN_NOTIFIER', handleResetNotifier);
         unsubMessages();
-        unsubOrders();
+        if (unsubOrders) unsubOrders();
         unsubProfitRequests();
       };
     } else {

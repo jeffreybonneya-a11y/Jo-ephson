@@ -5,7 +5,8 @@ import { Label } from '@/components/ui/label';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { auth, db } from '../lib/firebase';
-import { doc, getDoc, setDoc, updateDoc, collection, query, where, or, getDocs, onSnapshot, serverTimestamp, addDoc, deleteDoc } from 'firebase/firestore';
+import { doc, getDoc, setDoc, updateDoc, collection, query, where, or, getDocs, onSnapshot, serverTimestamp, addDoc, deleteDoc, limit } from 'firebase/firestore';
+import { subscribePublicBundles, subscribePublicSetting, logFirestoreNotice, isFirestoreQuotaCoolingDown } from '../lib/publicStoreCache';
 import { toast } from 'sonner';
 import { Crown, Key, Loader2, Store, Activity, Settings, DollarSign, Wallet, Copy, Save, User, UserCheck, AlertTriangle, Check, ArrowRight, FileText, Send, Search, MessageSquare, GraduationCap } from 'lucide-react';
 import MyOrders from './MyOrders';
@@ -140,56 +141,102 @@ export default function AgentStore({ profile, onSelectBundle }: AgentStoreProps)
     };
 
     let hasSyncedOnMount = false;
-    const unsubAgent = onSnapshot(doc(db, 'agents', auth.currentUser.uid), (snapshot) => {
-      if (snapshot.exists()) {
-        const data = snapshot.data();
-        setAgent(data);
-        setEditName(data.agent_name || '');
-        setEditMomoName(data.momo_name || '');
-        setEditMomoNumber(data.momo_number || '');
-        
-        // Load custom prices
-        const priceMap: { [bundleId: string]: string } = {};
-        if (data.prices) {
-          Object.keys(data.prices).forEach((key) => {
-            priceMap[key] = String(data.prices[key]);
+    let unsubAgent: (() => void) | undefined;
+    let unsubWithdrawals: (() => void) | undefined;
+    let unsubOrders: (() => void) | undefined;
+
+    if (!isFirestoreQuotaCoolingDown()) {
+      unsubAgent = onSnapshot(
+        doc(db, 'agents', auth.currentUser.uid),
+        (snapshot) => {
+          if (snapshot.exists()) {
+            const data = snapshot.data();
+            setAgent(data);
+            setEditName(data.agent_name || '');
+            setEditMomoName(data.momo_name || '');
+            setEditMomoNumber(data.momo_number || '');
+
+            const priceMap: { [bundleId: string]: string } = {};
+            if (data.prices) {
+              Object.keys(data.prices).forEach((key) => {
+                priceMap[key] = String(data.prices[key]);
+              });
+            }
+            setCustomPrices((old) => ({ ...priceMap, ...old }));
+
+            if (!hasSyncedOnMount && auth.currentUser) {
+              hasSyncedOnMount = true;
+              syncPublicCatalog(auth.currentUser.uid, data);
+            }
+          } else {
+            setAgent(null);
+          }
+          setLoadingAgent(false);
+        },
+        (err) => {
+          logFirestoreNotice('AgentStore Profile', err);
+          setLoadingAgent(false);
+        }
+      );
+
+      const qWithdrawals = query(
+        collection(db, 'profit_requests'),
+        where('agent_id', '==', auth.currentUser.uid),
+        limit(100)
+      );
+      unsubWithdrawals = onSnapshot(
+        qWithdrawals,
+        (snapshot) => {
+          const requests = snapshot.docs.map((d) => ({
+            id: d.id,
+            ...d.data(),
+          }));
+          setProfitRequests(requests.sort((a: any, b: any) => (b.created_at?.seconds || 0) - (a.created_at?.seconds || 0)));
+        },
+        (err) => {
+          logFirestoreNotice('AgentStore Withdrawals', err);
+        }
+      );
+
+      const qOrders = query(
+        collection(db, 'orders'),
+        or(
+          where('agent_id', '==', auth.currentUser.uid),
+          where('agentId', '==', auth.currentUser.uid)
+        ),
+        limit(200)
+      );
+      unsubOrders = onSnapshot(
+        qOrders,
+        (snapshot) => {
+          const allFetched = snapshot.docs.map((d) => ({
+            id: d.id,
+            ...d.data(),
+          }));
+          const fetchedOrders = allFetched.filter(isOrderSuccessfullyPaid);
+          fetchedOrders.sort((a: any, b: any) => {
+            const timeA = a.createdAt?.seconds || Date.now() / 1000;
+            const timeB = b.createdAt?.seconds || Date.now() / 1000;
+            return timeB - timeA;
           });
+          setOrders(fetchedOrders);
+          setLoadingOrders(false);
+        },
+        (error) => {
+          logFirestoreNotice('AgentStore Orders', error);
+          setLoadingOrders(false);
         }
-        setCustomPrices(old => ({ ...priceMap, ...old }));
-
-        // Backfill / synchronize public storefront catalog once per dashboard mount
-        if (!hasSyncedOnMount && auth.currentUser) {
-          hasSyncedOnMount = true;
-          syncPublicCatalog(auth.currentUser.uid, data);
-        }
-      } else {
-        setAgent(null);
-      }
+      );
+    } else {
       setLoadingAgent(false);
-    });
+      setLoadingOrders(false);
+    }
 
-    const qWithdrawals = query(
-      collection(db, 'profit_requests'), 
-      where('agent_id', '==', auth.currentUser.uid)
-    );
-    const unsubWithdrawals = onSnapshot(qWithdrawals, (snapshot) => {
-      const requests = snapshot.docs.map(doc => ({
-        id: doc.id,
-        ...doc.data()
-      }));
-      setProfitRequests(requests.sort((a: any, b: any) => b.created_at?.seconds - a.created_at?.seconds));
-    });
-
-    // Fetch master bundles to let Agent override prices
-    const unsubBundles = onSnapshot(collection(db, 'bundles'), (snapshot) => {
-      const allBundles = snapshot.docs.map(doc => ({
-        id: doc.id,
-        ...doc.data()
-      })) as Bundle[];
-       const filtered = allBundles.filter((b) => {
+    const unsubBundles = subscribePublicBundles((allBundles) => {
+      const filtered = allBundles.filter((b) => {
         if (!b.active) return false;
-        if (b.network === "Telecel") {
-          const amountStr = String(b.dataAmount || b.name || "");
+        if (b.network === 'Telecel') {
+          const amountStr = String(b.dataAmount || b.name || '');
           const gbMatch = amountStr.match(/(\d+(?:\.\d+)?)\s*GB/i);
           if (gbMatch) {
             const gbValue = parseFloat(gbMatch[1]);
@@ -204,54 +251,23 @@ export default function AgentStore({ profile, onSelectBundle }: AgentStoreProps)
       setLoadingBundles(false);
     });
 
-    // Subscribe to orders generated by this agent storefront
-    if (!auth.currentUser) return;
-    const qOrders = query(
-      collection(db, 'orders'),
-      or(
-        where('agent_id', '==', auth.currentUser.uid),
-        where('agentId', '==', auth.currentUser.uid)
-      )
-    );
-    const unsubOrders = onSnapshot(qOrders, (snapshot) => {
-      const allFetched = snapshot.docs.map(doc => ({
-        id: doc.id,
-        ...doc.data()
-      }));
-      const fetchedOrders = allFetched.filter(isOrderSuccessfullyPaid);
-      // Sort orders by timestamp descending
-      fetchedOrders.sort((a: any, b: any) => {
-        const timeA = a.createdAt?.seconds || Date.now() / 1000;
-        const timeB = b.createdAt?.seconds || Date.now() / 1000;
-        return timeB - timeA;
-      });
-      setOrders(fetchedOrders);
-      setLoadingOrders(false);
-    }, (error) => {
-      console.error("Orders sync error:", error);
-      setLoadingOrders(false);
-    });
-
-    const unsubRC = onSnapshot(doc(db, 'settings', 'results_checker'), (snapshot) => {
-      if (snapshot.exists() && typeof snapshot.data().wholesalePrice === 'number') {
-        setRcWholesalePrice(snapshot.data().wholesalePrice);
+    const unsubRC = subscribePublicSetting('results_checker', (data) => {
+      if (data && typeof data.wholesalePrice === 'number') {
+        setRcWholesalePrice(data.wholesalePrice);
       }
     });
 
-    const unsubAgentStoreSetting = onSnapshot(doc(db, 'settings', 'agent_store'), (snapshot) => {
-      if (snapshot.exists()) {
-        const data = snapshot.data();
-        if (typeof data.price === 'number') {
-          setAgentStorePrice(data.price);
-        }
+    const unsubAgentStoreSetting = subscribePublicSetting('agent_store', (data) => {
+      if (data && typeof data.price === 'number') {
+        setAgentStorePrice(data.price);
       }
     });
 
     return () => {
-      unsubAgent();
-      unsubWithdrawals();
+      if (unsubAgent) unsubAgent();
+      if (unsubWithdrawals) unsubWithdrawals();
       unsubBundles();
-      unsubOrders();
+      if (unsubOrders) unsubOrders();
       unsubRC();
       unsubAgentStoreSetting();
     };
@@ -344,7 +360,7 @@ export default function AgentStore({ profile, onSelectBundle }: AgentStoreProps)
       // 2. Server-side free unlock when fee is GH₵0.00
       if (prepareData.freeUnlocked) {
         toast.success(prepareData.message || 'Agent Access Unlocked! Welcome');
-        window.location.reload();
+        window.dispatchEvent(new Event('REFRESH_USER_PROFILE'));
         keepLoadingForRedirect = true;
         return;
       }
@@ -865,8 +881,8 @@ Reference Code: ${refCode}
             onPaid={() => {
               moolrePaidRef.current = true;
               setMoolreUnlockOpen(false);
-              toast.success('Agent Access Unlocked! Refreshing...');
-              window.location.reload();
+              toast.success('Agent Access Unlocked!');
+              window.dispatchEvent(new Event('REFRESH_USER_PROFILE'));
             }}
             onSwitchToPaystack={() => {
               moolrePaidRef.current = true;

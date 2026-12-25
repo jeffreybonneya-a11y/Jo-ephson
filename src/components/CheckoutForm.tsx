@@ -165,12 +165,12 @@ export default function CheckoutForm({
   const [isFastDelivery, setIsFastDelivery] = useState<boolean>(false);
 
   useEffect(() => {
-    const unsubFast = onSnapshot(
-      doc(db, "settings", "fast_delivery"),
-      (snapshot) => {
-        if (snapshot.exists()) {
-          const data = snapshot.data();
-          // Customer Fast Delivery
+    let active = true;
+    let unsubFast: (() => void) | undefined;
+    import("@/src/lib/publicStoreCache").then(({ subscribePublicSetting }) => {
+      if (!active) return;
+      unsubFast = subscribePublicSetting("fast_delivery", (data) => {
+        if (data) {
           const cEnabled = data.customerEnabled !== undefined ? Boolean(data.customerEnabled) : true;
           let cFee = 1.50;
           if (data.customerFee != null) {
@@ -183,7 +183,6 @@ export default function CheckoutForm({
           setCustomerFastDeliveryEnabled(cEnabled);
           setCustomerFastDeliveryFee(cFee);
 
-          // Agent Fast Delivery
           const aEnabled = data.agentEnabled !== undefined ? Boolean(data.agentEnabled) : true;
           let aFee = 1.00;
           if (data.agentFee != null) {
@@ -198,10 +197,12 @@ export default function CheckoutForm({
           setAgentFastDeliveryEnabled(true);
           setAgentFastDeliveryFee(1.00);
         }
-      },
-      (err) => console.warn("Notice: settings/fast_delivery listener:", err)
-    );
-    return () => unsubFast();
+      });
+    });
+    return () => {
+      active = false;
+      if (unsubFast) unsubFast();
+    };
   }, []);
 
   const lockedNetwork = bundle
@@ -215,25 +216,32 @@ export default function CheckoutForm({
   }, [bundle, lockedNetwork]);
 
   useEffect(() => {
-    const unsub = onSnapshot(doc(db, "settings", "hidden_charges"), (docSnap) => {
-      if (docSnap.exists()) {
-        const data = docSnap.data();
-        setChargeSettings({
-          agentStoreCharge: typeof data.agentStoreCharge === "number" ? data.agentStoreCharge : 0,
+    let active = true;
+    let unsub: (() => void) | undefined;
+    import("@/src/lib/publicStoreCache").then(({ subscribePublicSetting }) => {
+      if (!active) return;
+      unsub = subscribePublicSetting("hidden_charges", (data) => {
+        if (data) {
+          setChargeSettings({
+            agentStoreCharge: typeof data.agentStoreCharge === "number" ? data.agentStoreCharge : 0,
 
-          retailMTNCharge: typeof data.retailMTNCharge === "number" ? data.retailMTNCharge : (typeof data.mtnCharge === "number" ? data.mtnCharge : (typeof data.mainStoreMTNCharge === "number" ? data.mainStoreMTNCharge : 0)),
-          retailTelecelCharge: typeof data.retailTelecelCharge === "number" ? data.retailTelecelCharge : (typeof data.telecelCharge === "number" ? data.telecelCharge : (typeof data.mainStoreTelecelCharge === "number" ? data.mainStoreTelecelCharge : 0)),
-          retailAirtelTigoCharge: typeof data.retailAirtelTigoCharge === "number" ? data.retailAirtelTigoCharge : (typeof data.airteltigoCharge === "number" ? data.airteltigoCharge : 0),
-          retailGameCharge: typeof data.retailGameCharge === "number" ? data.retailGameCharge : (typeof data.gameCharge === "number" ? data.gameCharge : (typeof data.mainStoreGameCharge === "number" ? data.mainStoreGameCharge : 0)),
+            retailMTNCharge: typeof data.retailMTNCharge === "number" ? data.retailMTNCharge : (typeof data.mtnCharge === "number" ? data.mtnCharge : (typeof data.mainStoreMTNCharge === "number" ? data.mainStoreMTNCharge : 0)),
+            retailTelecelCharge: typeof data.retailTelecelCharge === "number" ? data.retailTelecelCharge : (typeof data.telecelCharge === "number" ? data.telecelCharge : (typeof data.mainStoreTelecelCharge === "number" ? data.mainStoreTelecelCharge : 0)),
+            retailAirtelTigoCharge: typeof data.retailAirtelTigoCharge === "number" ? data.retailAirtelTigoCharge : (typeof data.airteltigoCharge === "number" ? data.airteltigoCharge : 0),
+            retailGameCharge: typeof data.retailGameCharge === "number" ? data.retailGameCharge : (typeof data.gameCharge === "number" ? data.gameCharge : (typeof data.mainStoreGameCharge === "number" ? data.mainStoreGameCharge : 0)),
 
-          wholesaleMTNCharge: typeof data.wholesaleMTNCharge === "number" ? data.wholesaleMTNCharge : 0,
-          wholesaleTelecelCharge: typeof data.wholesaleTelecelCharge === "number" ? data.wholesaleTelecelCharge : 0,
-          wholesaleAirtelTigoCharge: typeof data.wholesaleAirtelTigoCharge === "number" ? data.wholesaleAirtelTigoCharge : 0,
-          wholesaleGameCharge: typeof data.wholesaleGameCharge === "number" ? data.wholesaleGameCharge : 0,
-        });
-      }
+            wholesaleMTNCharge: typeof data.wholesaleMTNCharge === "number" ? data.wholesaleMTNCharge : 0,
+            wholesaleTelecelCharge: typeof data.wholesaleTelecelCharge === "number" ? data.wholesaleTelecelCharge : 0,
+            wholesaleAirtelTigoCharge: typeof data.wholesaleAirtelTigoCharge === "number" ? data.wholesaleAirtelTigoCharge : 0,
+            wholesaleGameCharge: typeof data.wholesaleGameCharge === "number" ? data.wholesaleGameCharge : 0,
+          });
+        }
+      });
     });
-    return () => unsub();
+    return () => {
+      active = false;
+      if (unsub) unsub();
+    };
   }, []);
 
   const {

@@ -76,9 +76,14 @@ export default function AdminDownloadsManager() {
         setDownloads(list);
         setLoading(false);
       },
-      (error) => {
-        console.error("Error listening to app_downloads:", error);
-        toast.error("Failed to load app downloads in real-time");
+      (error: any) => {
+        const msg = error?.message || String(error);
+        if (error?.code === 'resource-exhausted' || msg.toLowerCase().includes('quota')) {
+          console.warn("[AdminDownloads] Firestore daily quota exceeded.");
+        } else {
+          console.error("Error listening to app_downloads:", error);
+          toast.error("Failed to load app downloads in real-time");
+        }
         setLoading(false);
       }
     );

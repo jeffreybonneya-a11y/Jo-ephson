@@ -1,6 +1,4 @@
-import { useState, useEffect } from "react";
-import { onSnapshot, doc, collection } from "firebase/firestore";
-import { db } from "@/src/lib/firebase";
+import { useState, useEffect, useMemo, lazy, Suspense } from "react";
 import { Bundle, Network } from "@/src/types";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -20,6 +18,7 @@ import {
   DollarSign,
   PhoneCall,
   AlertTriangle,
+  Loader2,
 } from "lucide-react";
 import { toast } from "sonner";
 import { useServiceStatus } from "@/src/hooks/useServiceStatus";
@@ -27,14 +26,26 @@ import { getPcGameCatalogItem } from "@/src/lib/pcGamesCatalog";
 import { getServiceIdForProduct, ServiceId } from "@/src/lib/serviceStatus";
 import { resolveBundleDisplayPricing } from "@/src/lib/bundlePricing";
 import { Skeleton } from "@/components/ui/skeleton";
-import StreamingTab from "./StreamingTab";
-import ResultCheckerSection from "./ResultCheckerSection";
-import BookingCodesSection from "./BookingCodesSection";
-import EFootballCoinsSection from "./EFootballCoinsSection";
-import AirtimeSection from "./AirtimeSection";
+import {
+  subscribePublicSetting,
+  subscribePublicBundles,
+  filterAndDeduplicateStorefrontBundles,
+} from "@/src/lib/publicStoreCache";
 import fcMobileIcon from "@/src/assets/images/ea_sports_fc_mobile_cover_fixed_1782486697588.jpg";
 import pubgMobileIcon from "@/src/assets/images/pubg_mobile_cover_1782399506286.jpg";
 import fc26Icon from "@/src/assets/images/ea_sports_fc_26_cover_1782485615642.jpg";
+
+const StreamingTab = lazy(() => import("./StreamingTab"));
+const ResultCheckerSection = lazy(() => import("./ResultCheckerSection"));
+const BookingCodesSection = lazy(() => import("./BookingCodesSection"));
+const AirtimeSection = lazy(() => import("./AirtimeSection"));
+
+const SectionFallback = () => (
+  <div className="flex flex-col items-center justify-center py-12 gap-2">
+    <Loader2 className="w-7 h-7 text-primary animate-spin" />
+    <p className="text-xs font-bold text-muted-foreground uppercase tracking-wider">Loading section...</p>
+  </div>
+);
 
 interface BundleListProps {
   onSelectBundle: (bundle: Bundle & { wholesalePrice?: number }) => void;
@@ -373,167 +384,110 @@ export default function BundleList({
   }, []);
 
   useEffect(() => {
-    // 1. Listen for discount announcement
-    const unsubAnnouncement = onSnapshot(
-      doc(db, "settings", "announcement"),
-      (snapshot) => {
-        setAnnouncement(snapshot.exists() ? snapshot.data() : null);
-      },
-    );
+    const unsubAnnouncement = subscribePublicSetting("announcement", (data) => {
+      setAnnouncement(data);
+    });
 
-    // Listen for Results Checker stock status
-    const unsubRCStock = onSnapshot(
-      doc(db, "settings", "results_checker"),
-      (snapshot) => {
-        if (snapshot.exists()) {
-          const data = snapshot.data();
-          if (typeof data.inStock === "boolean") {
-            setIsRcOutOfStock(!data.inStock);
-          } else if (typeof data.isOutOfStock === "boolean") {
-            setIsRcOutOfStock(data.isOutOfStock);
-          } else if (typeof data.outOfStock === "boolean") {
-            setIsRcOutOfStock(data.outOfStock);
-          } else {
-            setIsRcOutOfStock(false);
-          }
+    const unsubRCStock = subscribePublicSetting("results_checker", (data) => {
+      if (data) {
+        if (typeof data.inStock === "boolean") {
+          setIsRcOutOfStock(!data.inStock);
+        } else if (typeof data.isOutOfStock === "boolean") {
+          setIsRcOutOfStock(data.isOutOfStock);
+        } else if (typeof data.outOfStock === "boolean") {
+          setIsRcOutOfStock(data.outOfStock);
         } else {
           setIsRcOutOfStock(false);
         }
-      },
-      () => {
+      } else {
         setIsRcOutOfStock(false);
       }
-    );
+    });
 
-    // Listen for Fast Delivery setting (Customer vs Agent separated)
-    const unsubFastDelivery = onSnapshot(
-      doc(db, "settings", "fast_delivery"),
-      (snapshot) => {
-        if (snapshot.exists()) {
-          const data = snapshot.data();
-          // Customer
-          const cEnabled = data.customerEnabled !== undefined ? Boolean(data.customerEnabled) : true;
-          let cFee = 1.50;
-          if (data.customerFee != null) {
-            const parsed = Number(data.customerFee);
-            if (!isNaN(parsed) && parsed >= 0) cFee = parsed;
-          } else if (data.fee != null) {
-            const parsed = Number(data.fee);
-            if (!isNaN(parsed) && parsed >= 0) cFee = parsed;
-          }
-          setCustomerFastDeliveryEnabled(cEnabled);
-          setCustomerFastDeliveryFee(cFee);
-
-          // Agent
-          const aEnabled = data.agentEnabled !== undefined ? Boolean(data.agentEnabled) : true;
-          let aFee = 1.00;
-          if (data.agentFee != null) {
-            const parsed = Number(data.agentFee);
-            if (!isNaN(parsed) && parsed >= 0) aFee = parsed;
-          }
-          setAgentFastDeliveryEnabled(aEnabled);
-          setAgentFastDeliveryFee(aFee);
-        } else {
-          setCustomerFastDeliveryEnabled(true);
-          setCustomerFastDeliveryFee(1.50);
-          setAgentFastDeliveryEnabled(true);
-          setAgentFastDeliveryFee(1.00);
+    const unsubFastDelivery = subscribePublicSetting("fast_delivery", (data) => {
+      if (data) {
+        const cEnabled = data.customerEnabled !== undefined ? Boolean(data.customerEnabled) : true;
+        let cFee = 1.50;
+        if (data.customerFee != null) {
+          const parsed = Number(data.customerFee);
+          if (!isNaN(parsed) && parsed >= 0) cFee = parsed;
+        } else if (data.fee != null) {
+          const parsed = Number(data.fee);
+          if (!isNaN(parsed) && parsed >= 0) cFee = parsed;
         }
-      },
-      (err) => console.warn("Notice: fast_delivery setting listener:", err)
-    );
+        setCustomerFastDeliveryEnabled(cEnabled);
+        setCustomerFastDeliveryFee(cFee);
 
-    // 2. Fetch offers
-    const fetchOffers = async () => {
-      try {
-        // Fetch from Firestore
-        const unsubFirestore = onSnapshot(
-          collection(db, "bundles"),
-          (snapshot) => {
-            const firestoreBundles = snapshot.docs.map((doc) => ({
-              id: doc.id,
-              ...doc.data(),
-            })) as Bundle[];
-
-            const filtered = firestoreBundles.filter((b) => {
-              if (b.active === false) return false;
-              if (b.network === "Telecel" || b.category === "Telecel") {
-                const amountStr = String(b.dataAmount || b.name || "");
-                const gbMatch = amountStr.match(/(\d+(?:\.\d+)?)\s*GB/i);
-                if (gbMatch) {
-                  const gbValue = parseFloat(gbMatch[1]);
-                  if (gbValue >= 1 && gbValue <= 5) {
-                    return false;
-                  }
-                }
-              }
-              return true;
-            });
-
-            // Clean deduplication by network + normalized dataAmount
-            const deduplicatedMap = new Map<string, Bundle>();
-            filtered.forEach((b) => {
-              const net = (b.network || b.category || "").trim();
-              let amt = (b.dataAmount || b.name || "").trim();
-              amt = amt.replace(/^Telecel\s+Data\s+/i, "").replace(/^MTN\s+Data\s+/i, "");
-              const key = `${net}__${amt.toUpperCase()}`;
-              if (!deduplicatedMap.has(key)) {
-                deduplicatedMap.set(key, b);
-              }
-            });
-
-            setBundles(Array.from(deduplicatedMap.values()));
-            setLoading(false);
-          },
-        );
-
-        return () => unsubFirestore();
-      } catch (err) {
-        console.error("Failed to fetch bundles:", err);
-        setLoading(false);
+        const aEnabled = data.agentEnabled !== undefined ? Boolean(data.agentEnabled) : true;
+        let aFee = 1.00;
+        if (data.agentFee != null) {
+          const parsed = Number(data.agentFee);
+          if (!isNaN(parsed) && parsed >= 0) aFee = parsed;
+        }
+        setAgentFastDeliveryEnabled(aEnabled);
+        setAgentFastDeliveryFee(aFee);
+      } else {
+        setCustomerFastDeliveryEnabled(true);
+        setCustomerFastDeliveryFee(1.50);
+        setAgentFastDeliveryEnabled(true);
+        setAgentFastDeliveryFee(1.00);
       }
-    };
+    });
 
-    fetchOffers();
+    const unsubBundles = subscribePublicBundles((rawBundles) => {
+      setBundles(filterAndDeduplicateStorefrontBundles(rawBundles));
+      setLoading(false);
+    });
+
     return () => {
       unsubAnnouncement();
       unsubRCStock();
       unsubFastDelivery();
+      unsubBundles();
     };
   }, []);
 
-  const isDiscountActive =
+  const isDiscountActive = Boolean(
     announcement?.active &&
-    (announcement?.type === "discount" || announcement?.type === "alert");
-
-  const processedBundles = bundles.map((b) =>
-    resolveBundleDisplayPricing(b, {
-      agentContext,
-      isAgentMode,
-      isAgentUser,
-      isDiscountActive: Boolean(isDiscountActive),
-    }),
+      (announcement?.type === "discount" || announcement?.type === "alert")
   );
 
-  const filteredBundles = processedBundles
-    .filter((b) => b.network === activeTab)
-    .filter((b) => {
-      if (!searchQuery) return true;
-      const q = searchQuery.toLowerCase();
-      return (
-        b.dataAmount.toLowerCase().includes(q) ||
-        (b.name && b.name.toLowerCase().includes(q)) ||
-        b.price.toString().includes(q)
-      );
-    })
-    .sort((a, b) => {
-      if (a.network === "Telecel" && b.network === "Telecel") {
-        const mbA = parseDataAmountToMB(a.dataAmount || a.name || "");
-        const mbB = parseDataAmountToMB(b.dataAmount || b.name || "");
-        if (mbA !== mbB) return mbA - mbB;
-      }
-      return a.price - b.price;
-    });
+  const processedBundles = useMemo(
+    () =>
+      bundles.map((b) =>
+        resolveBundleDisplayPricing(b, {
+          agentContext,
+          isAgentMode,
+          isAgentUser,
+          isDiscountActive,
+        })
+      ),
+    [bundles, agentContext, isAgentMode, isAgentUser, isDiscountActive]
+  );
+
+  const filteredBundles = useMemo(
+    () =>
+      processedBundles
+        .filter((b) => b.network === activeTab)
+        .filter((b) => {
+          if (!searchQuery) return true;
+          const q = searchQuery.toLowerCase();
+          return (
+            b.dataAmount.toLowerCase().includes(q) ||
+            (b.name && b.name.toLowerCase().includes(q)) ||
+            b.price.toString().includes(q)
+          );
+        })
+        .sort((a, b) => {
+          if (a.network === "Telecel" && b.network === "Telecel") {
+            const mbA = parseDataAmountToMB(a.dataAmount || a.name || "");
+            const mbB = parseDataAmountToMB(b.dataAmount || b.name || "");
+            if (mbA !== mbB) return mbA - mbB;
+          }
+          return a.price - b.price;
+        }),
+    [processedBundles, activeTab, searchQuery]
+  );
 
   const fcPointsFallback = [
     {
@@ -1147,7 +1101,7 @@ export default function BundleList({
           ) : (
             tabs.map((tab) => (
               <TabsContent key={tab} value={tab} className="mt-0">
-                {[
+                {tab !== activeTab ? null : [
                   "MTN",
                   "Telecel",
                   "AirtelTigo",
@@ -1371,11 +1325,17 @@ export default function BundleList({
                     </div>
                   </div>
                 ) : tab === "Airtime" ? (
-                  <AirtimeSection profile={profile} agentContext={agentContext} />
+                  <Suspense fallback={<SectionFallback />}>
+                    <AirtimeSection profile={profile} agentContext={agentContext} />
+                  </Suspense>
                 ) : tab === "Booking Codes" ? (
-                  <BookingCodesSection profile={profile} agentContext={agentContext} />
+                  <Suspense fallback={<SectionFallback />}>
+                    <BookingCodesSection profile={profile} agentContext={agentContext} />
+                  </Suspense>
                 ) : tab === "Result Checker" ? (
-                  <ResultCheckerSection agentContext={agentContext} isAgentUser={isAgentUser} />
+                  <Suspense fallback={<SectionFallback />}>
+                    <ResultCheckerSection agentContext={agentContext} isAgentUser={isAgentUser} />
+                  </Suspense>
                 ) : tab === "Game Coins" ? (
                   <div className="space-y-6">
                     {isGameCoinsOutOfStock && (
@@ -1436,6 +1396,8 @@ export default function BundleList({
                             <img
                               src={fcMobileIcon}
                               alt="Official FC ™ MOBILE Cover"
+                              loading="lazy"
+                              decoding="async"
                               className="absolute inset-0 w-full h-full object-cover z-0"
                             />
                             <div className="absolute inset-0 bg-black/40 z-10 pointer-events-none"></div>
@@ -1848,6 +1810,8 @@ export default function BundleList({
                           <img
                             src={pubgMobileIcon}
                             alt="PUBG Mobile"
+                            loading="lazy"
+                            decoding="async"
                             className="rounded-xl w-24 h-24 sm:w-32 sm:h-32 object-cover shadow-sm"
                           />
                           <div className="text-center sm:text-left flex-1">
@@ -2022,6 +1986,8 @@ export default function BundleList({
                           <img
                             src={fc26Icon}
                             alt="Official EA SPORTS FC 26 Cover"
+                            loading="lazy"
+                            decoding="async"
                             className="absolute inset-0 w-full h-full object-cover z-0 opacity-60"
                           />
                           {/* 40% dark overlay so text remains easy to read */}
@@ -2169,7 +2135,9 @@ export default function BundleList({
                     )}
                   </div>
                 ) : tab === "Premium Apps" ? (
-                  <StreamingTab onSelectBundle={onSelectBundle} bundles={bundles} />
+                  <Suspense fallback={<SectionFallback />}>
+                    <StreamingTab onSelectBundle={onSelectBundle} bundles={bundles} />
+                  </Suspense>
                 ) : (
                   <div className="min-h-[40vh] flex flex-col items-center justify-center p-8 bg-card rounded-[2rem] border-2 border-border text-center">
                     <Crown className="w-12 h-12 text-primary/30 mb-4" />

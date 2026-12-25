@@ -105,7 +105,7 @@ export default function ResultCheckerSection({ agentContext, isAgentUser }: Resu
     } catch (e) {}
   };
 
-  // Real-time listener for Results Checker price settings and hidden charges
+  // Shared settings for Results Checker pricing and hidden charges
   useEffect(() => {
     if (agentContext) {
       if (agentContext.prices && typeof agentContext.prices.results_checker === 'number') {
@@ -115,48 +115,50 @@ export default function ResultCheckerSection({ agentContext, isAgentUser }: Resu
       }
     }
 
-    const unsubPrice = onSnapshot(doc(db, 'settings', 'results_checker'), (snapshot) => {
-      if (snapshot.exists()) {
-        const data = snapshot.data();
-        if (!agentContext && typeof data.pricePerChecker === 'number') {
-          setPricePerChecker(data.pricePerChecker);
-        }
-        if (typeof data.wholesalePrice === 'number') {
-          setRcWholesalePrice(data.wholesalePrice);
-        }
-        if (typeof data.inStock === 'boolean') {
-          setLegacyRcOutOfStock(!data.inStock);
-        } else if (typeof data.isOutOfStock === 'boolean') {
-          setLegacyRcOutOfStock(data.isOutOfStock);
-        } else if (typeof data.outOfStock === 'boolean') {
-          setLegacyRcOutOfStock(data.outOfStock);
+    let active = true;
+    let unsubPrice: (() => void) | undefined;
+    let unsubCharges: (() => void) | undefined;
+
+    import('@/src/lib/publicStoreCache').then(({ subscribePublicSetting }) => {
+      if (!active) return;
+      unsubPrice = subscribePublicSetting('results_checker', (data) => {
+        if (data) {
+          if (!agentContext && typeof data.pricePerChecker === 'number') {
+            setPricePerChecker(data.pricePerChecker);
+          }
+          if (typeof data.wholesalePrice === 'number') {
+            setRcWholesalePrice(data.wholesalePrice);
+          }
+          if (typeof data.inStock === 'boolean') {
+            setLegacyRcOutOfStock(!data.inStock);
+          } else if (typeof data.isOutOfStock === 'boolean') {
+            setLegacyRcOutOfStock(data.isOutOfStock);
+          } else if (typeof data.outOfStock === 'boolean') {
+            setLegacyRcOutOfStock(data.outOfStock);
+          } else {
+            setLegacyRcOutOfStock(false);
+          }
         } else {
           setLegacyRcOutOfStock(false);
         }
-      } else {
-        setLegacyRcOutOfStock(false);
-      }
-      setLoadingPrice(false);
-    }, (error) => {
-      console.error("Failed to load results checker settings:", error);
-      setLegacyRcOutOfStock(false);
-      setLoadingPrice(false);
-    });
+        setLoadingPrice(false);
+      });
 
-    const unsubCharges = onSnapshot(doc(db, 'settings', 'hidden_charges'), (snapshot) => {
-      if (snapshot.exists()) {
-        const data = snapshot.data();
-        setChargeSettings({
-          agentStoreCharge: typeof data.agentStoreCharge === 'number' ? data.agentStoreCharge : 0,
-          retailResultsCheckerCharge: typeof data.retailResultsCheckerCharge === 'number' ? data.retailResultsCheckerCharge : (typeof data.resultsCheckerCharge === 'number' ? data.resultsCheckerCharge : 0),
-          wholesaleResultsCheckerCharge: typeof data.wholesaleResultsCheckerCharge === 'number' ? data.wholesaleResultsCheckerCharge : 0,
-        });
-      }
+      unsubCharges = subscribePublicSetting('hidden_charges', (data) => {
+        if (data) {
+          setChargeSettings({
+            agentStoreCharge: typeof data.agentStoreCharge === 'number' ? data.agentStoreCharge : 0,
+            retailResultsCheckerCharge: typeof data.retailResultsCheckerCharge === 'number' ? data.retailResultsCheckerCharge : (typeof data.resultsCheckerCharge === 'number' ? data.resultsCheckerCharge : 0),
+            wholesaleResultsCheckerCharge: typeof data.wholesaleResultsCheckerCharge === 'number' ? data.wholesaleResultsCheckerCharge : 0,
+          });
+        }
+      });
     });
 
     return () => {
-      unsubPrice();
-      unsubCharges();
+      active = false;
+      if (unsubPrice) unsubPrice();
+      if (unsubCharges) unsubCharges();
     };
   }, [agentContext]);
 

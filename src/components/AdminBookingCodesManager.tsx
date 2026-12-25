@@ -107,8 +107,13 @@ export default function AdminBookingCodesManager() {
         setBookingCodes(list);
         setLoading(false);
       },
-      (err) => {
-        console.error("Error loading booking codes:", err);
+      (err: any) => {
+        const msg = err?.message || String(err);
+        if (err?.code === 'resource-exhausted' || msg.toLowerCase().includes('quota')) {
+          console.warn('[AdminBookingCodes] Firestore daily quota exceeded.');
+        } else {
+          console.error("Error loading booking codes:", err);
+        }
         setLoading(false);
       }
     );
@@ -146,8 +151,13 @@ export default function AdminBookingCodesManager() {
         });
         setPurchases(list);
       },
-      (err) => {
-        console.error("Error loading purchases:", err);
+      (err: any) => {
+        const msg = err?.message || String(err);
+        if (err?.code === 'resource-exhausted' || msg.toLowerCase().includes('quota')) {
+          console.warn('[AdminBookingCodes] Purchases listener quota exceeded.');
+        } else {
+          console.error("Error loading purchases:", err);
+        }
       }
     );
     return () => unsubscribe();

@@ -145,13 +145,14 @@ export const GetFreeDataWidget: React.FC = () => {
     }
   }, [currentUser]);
 
-  // 1. Listen for persistent admin toggle state and price
+  // 1. Listen for persistent admin toggle state and price via shared bootstrap cache
   useEffect(() => {
-    const unsub = onSnapshot(
-      doc(db, "settings", "free_data"),
-      (snapshot) => {
-        if (snapshot.exists()) {
-          const data = snapshot.data();
+    let active = true;
+    let unsub: (() => void) | undefined;
+    import('../lib/publicStoreCache').then(({ subscribePublicSetting }) => {
+      if (!active) return;
+      unsub = subscribePublicSetting('free_data', (data) => {
+        if (data) {
           setIsDisabled(!!data.disabled);
           if (data.price !== undefined && data.price !== null) {
             setServicePrice(Number(data.price));
@@ -162,12 +163,12 @@ export const GetFreeDataWidget: React.FC = () => {
           setIsDisabled(false);
           setServicePrice(1);
         }
-      },
-      (err) => {
-        console.warn("Failed to listen for free_data settings:", err);
-      }
-    );
-    return () => unsub();
+      });
+    });
+    return () => {
+      active = false;
+      if (unsub) unsub();
+    };
   }, []);
 
   // Do not render floating widget if service is disabled by Admin
