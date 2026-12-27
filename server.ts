@@ -34,6 +34,11 @@ import {
   type SeedCatalogName,
 } from './src/server/bundleSeeding';
 import {
+  isOrderArchivedOrDeleted,
+  type OrderAuditEntry,
+} from './src/lib/orderArchive';
+import { executeAdminOrderDeletion } from './src/server/orderDeletion';
+import {
   BASELINE_AIRTELTIGO_BUNDLES,
   BASELINE_MTN_BUNDLES,
   BASELINE_TELECEL_BUNDLES,
@@ -319,6 +324,7 @@ async function updateFirestoreDoc(collectionName: string, docId: string, data: a
 const ORDER_LEDGER_FILE = path.join(os.tmpdir(), 'dgn-order-ledger.json');
 const localOrderLedger = new Map<string, { id: string; orderData: any; agentOrderData?: any; savedAtMs: number }>();
 const localVerifiedPayments = new Map<string, any>();
+const deletedOrderTombstones = new Map<string, OrderAuditEntry>();
 
 function loadLocalLedgerFromDisk() {
     try {
@@ -338,6 +344,13 @@ function loadLocalLedgerFromDisk() {
                     }
                 }
             }
+            if (Array.isArray(raw?.tombstones)) {
+                for (const t of raw.tombstones) {
+                    if (t?.key && t?.entry) {
+                        deletedOrderTombstones.set(String(t.key), t.entry);
+                    }
+                }
+            }
         }
     } catch (err: any) {
         console.warn('[Order Ledger] Load notice:', err?.message || err);
@@ -346,12 +359,19 @@ function loadLocalLedgerFromDisk() {
 
 function persistLocalLedgerToDisk() {
     try {
-        // Keep bounded to the most recent 1000 entries
+        // Keep bounded to the most recent 1000 orders and 2000 tombstones
         const ordersArr = Array.from(localOrderLedger.values())
             .sort((a, b) => (b.savedAtMs || 0) - (a.savedAtMs || 0))
             .slice(0, 1000);
         const verifiedArr = Array.from(localVerifiedPayments.values()).slice(-1000);
-        fs.writeFileSync(ORDER_LEDGER_FILE, JSON.stringify({ orders: ordersArr, verified: verifiedArr }), 'utf8');
+        const tombstonesArr = Array.from(deletedOrderTombstones.entries())
+            .slice(-2000)
+            .map(([key, entry]) => ({ key, entry }));
+        fs.writeFileSync(
+            ORDER_LEDGER_FILE,
+            JSON.stringify({ orders: ordersArr, verified: verifiedArr, tombstones: tombstonesArr }),
+            'utf8'
+        );
     } catch (err: any) {
         console.warn('[Order Ledger] Persist notice:', err?.message || err);
     }
@@ -359,8 +379,66 @@ function persistLocalLedgerToDisk() {
 
 loadLocalLedgerFromDisk();
 
+function recordDeletedOrArchivedOrderInLedger(keys: string[], entry: OrderAuditEntry) {
+    const cleanKeys = Array.from(new Set(keys.map((k) => String(k || '').trim()).filter(Boolean)));
+    if (cleanKeys.length === 0) return;
+
+    for (const key of cleanKeys) {
+        deletedOrderTombstones.set(key, entry);
+    }
+
+    if (entry.action === 'archived') {
+        const archiveFlags = {
+            isArchived: true,
+            archived: true,
+            isDeleted: true,
+            deleted: true,
+            archiveStatus: 'archived',
+            deletionMode: 'archived',
+            archivedAtIso: entry.timestampIso,
+            archivedBy: entry.actorEmail,
+            archivedByUid: entry.actorUid,
+            archiveReason: entry.reason,
+        };
+        for (const [ledgerKey, ledgerEntry] of localOrderLedger.entries()) {
+            const d = ledgerEntry?.orderData || {};
+            const matches =
+                cleanKeys.includes(ledgerKey) ||
+                cleanKeys.includes(String(d.id || '').trim()) ||
+                cleanKeys.includes(String(d.orderId || '').trim()) ||
+                cleanKeys.includes(String(d.reference || '').trim()) ||
+                cleanKeys.includes(String(d.paymentReference || '').trim());
+            if (matches) {
+                ledgerEntry.orderData = { ...d, ...archiveFlags };
+                if (ledgerEntry.agentOrderData) {
+                    ledgerEntry.agentOrderData = { ...ledgerEntry.agentOrderData, ...archiveFlags };
+                }
+            }
+        }
+    } else {
+        for (const [ledgerKey, ledgerEntry] of Array.from(localOrderLedger.entries())) {
+            const d = ledgerEntry?.orderData || {};
+            const matches =
+                cleanKeys.includes(ledgerKey) ||
+                cleanKeys.includes(String(d.id || '').trim()) ||
+                cleanKeys.includes(String(d.orderId || '').trim()) ||
+                cleanKeys.includes(String(d.reference || '').trim()) ||
+                cleanKeys.includes(String(d.paymentReference || '').trim());
+            if (matches) {
+                localOrderLedger.delete(ledgerKey);
+            }
+        }
+        for (const key of cleanKeys) {
+            localVerifiedPayments.delete(key);
+        }
+    }
+
+    persistLocalLedgerToDisk();
+}
+
 function recordLocalOrder(orderId: string, orderData: any, agentOrderData?: any) {
     if (!orderId || !orderData) return;
+    if (deletedOrderTombstones.has(orderId)) return;
     localOrderLedger.set(orderId, {
         id: orderId,
         orderData: { ...orderData },
@@ -522,6 +600,7 @@ const PAYSTACK_PENDING_STATUSES = new Set([
 
 function isProtectedPaidOrFulfilledState(orderData: any): boolean {
     if (!orderData) return false;
+    if (isOrderArchivedOrDeleted(orderData)) return true;
     const status = String(orderData.status || '').toLowerCase().trim();
     const paymentStatus = String(orderData.paymentStatus || '').toLowerCase().trim();
     const fulfillmentStatus = String(orderData.fulfillmentStatus || '').toLowerCase().trim();
@@ -2716,8 +2795,12 @@ app.post('/api/admin/sync-payments', async (req, res) => {
         for (const item of pendingOrders) {
             const orderId = String(item?.id || '').trim();
             if (!orderId) continue;
+            if (deletedOrderTombstones.has(orderId) || isOrderArchivedOrDeleted(localOrderLedger.get(orderId)?.orderData)) {
+                continue;
+            }
 
             const payRef = String(item?.paymentReference || '').trim();
+            if (payRef && deletedOrderTombstones.has(payRef)) continue;
             const cached =
                 localVerifiedPayments.get(orderId) ||
                 (payRef ? localVerifiedPayments.get(payRef) : null);
@@ -2807,6 +2890,10 @@ app.post('/api/admin/sync-payments', async (req, res) => {
         const cutoffMs = Date.now() - 48 * 60 * 60 * 1000;
         for (const entry of localOrderLedger.values()) {
             if (!entry?.id || knownOrderIds.has(entry.id)) continue;
+            if (deletedOrderTombstones.has(entry.id) || isOrderArchivedOrDeleted(entry.orderData)) continue;
+            const refCheck = String(entry.orderData?.paymentReference || '').trim();
+            const altIdCheck = String(entry.orderData?.orderId || '').trim();
+            if ((refCheck && deletedOrderTombstones.has(refCheck)) || (altIdCheck && deletedOrderTombstones.has(altIdCheck))) continue;
             if ((entry.savedAtMs || 0) < cutoffMs) continue;
             const entryProvider = String(entry.orderData?.payment_provider || '').toLowerCase().trim();
             const entryMethod = String(entry.orderData?.paymentMethod || '').toLowerCase().trim();
@@ -2815,6 +2902,7 @@ app.post('/api/admin/sync-payments', async (req, res) => {
                 !(isAgentUnlockOrderDoc(entry.orderData) && entry.orderData?.persistedToFirestore === false)
             ) continue;
             const merged = getMergedOrderData(entry.id, entry.orderData) || entry.orderData;
+            if (isOrderArchivedOrDeleted(merged)) continue;
             missingOrders.push({
                 orderId: entry.id,
                 orderData: merged,
@@ -3211,6 +3299,129 @@ async function upsertAdminFirestoreDoc(
         data: parsed?.data || {},
         updateTime: resp.data.updateTime,
     };
+}
+
+async function deleteAdminFirestoreDoc(
+    collectionName: string,
+    docId: string,
+    idToken: string
+): Promise<void> {
+    const adminApp = getResolvedAdminApp();
+    if (adminApp) {
+        try {
+            const { getFirestore: getAdminFirestore } = await import('firebase-admin/firestore');
+            const adminDb =
+                fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
+                    ? getAdminFirestore(adminApp, fbClientConfig.firestoreDatabaseId)
+                    : getAdminFirestore(adminApp);
+            await adminDb.collection(collectionName).doc(docId).delete();
+            return;
+        } catch (adminErr: any) {
+            const errCode = Number(adminErr?.code);
+            const errMsg = String(adminErr?.message || '');
+            if (errCode === 5 || /NOT_FOUND/i.test(errMsg)) {
+                return;
+            }
+            if (!idToken || !isAdminSdkPermissionError(adminErr)) {
+                throw adminErr;
+            }
+            console.warn(`[Admin Firestore Delete] Admin SDK returned PERMISSION_DENIED for ${collectionName}/${docId}; retrying with verified admin ID token.`);
+        }
+    }
+
+    const { baseDocsUrl } = getFirestoreRestBaseUrl();
+    const resp = await axios.delete(
+        `${baseDocsUrl}/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}`,
+        {
+            headers: {
+                Authorization: `Bearer ${idToken}`,
+            },
+            timeout: 12000,
+            validateStatus: () => true,
+        }
+    );
+
+    if (resp.status === 200 || resp.status === 204 || resp.status === 404) {
+        return;
+    }
+
+    const errMsg = resp.data?.error?.message || `Firestore delete failed with status ${resp.status}`;
+    const err: any = new Error(errMsg);
+    err.httpStatus = resp.status;
+    err.firestoreStatus = resp.data?.error?.status;
+    throw err;
+}
+
+async function findAdminOrderDocByField(
+    fieldName: 'id' | 'reference' | 'orderId' | 'paymentReference',
+    value: string,
+    idToken: string
+): Promise<{ exists: boolean; id: string; data: Record<string, any> } | null> {
+    const cleanVal = String(value || '').trim();
+    if (!cleanVal) return null;
+
+    const adminApp = getResolvedAdminApp();
+    if (adminApp) {
+        try {
+            const { getFirestore: getAdminFirestore } = await import('firebase-admin/firestore');
+            const adminDb =
+                fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
+                    ? getAdminFirestore(adminApp, fbClientConfig.firestoreDatabaseId)
+                    : getAdminFirestore(adminApp);
+            const snap = await adminDb.collection('orders').where(fieldName, '==', cleanVal).limit(1).get();
+            if (snap.empty) return null;
+            const d = snap.docs[0];
+            return { exists: true, id: d.id, data: d.data() || {} };
+        } catch (adminErr: any) {
+            if (!idToken || !isAdminSdkPermissionError(adminErr)) {
+                console.warn(`[Admin Firestore Query] orders.${fieldName}=${cleanVal}:`, adminErr?.message || adminErr);
+                return null;
+            }
+        }
+    }
+
+    try {
+        const { baseDocsUrl } = getFirestoreRestBaseUrl();
+        const resp = await axios.post(
+            `${baseDocsUrl}:runQuery`,
+            {
+                structuredQuery: {
+                    from: [{ collectionId: 'orders' }],
+                    where: {
+                        fieldFilter: {
+                            field: { fieldPath: fieldName },
+                            op: 'EQUAL',
+                            value: { stringValue: cleanVal },
+                        },
+                    },
+                    limit: 1,
+                },
+            },
+            {
+                headers: {
+                    Authorization: `Bearer ${idToken}`,
+                    'Content-Type': 'application/json',
+                },
+                timeout: 12000,
+                validateStatus: () => true,
+            }
+        );
+
+        if (resp.status === 200 && Array.isArray(resp.data)) {
+            for (const row of resp.data) {
+                if (row?.document) {
+                    const parsed = parseFirestoreRestDocument(row.document);
+                    if (parsed?.id) {
+                        return { exists: true, id: parsed.id, data: parsed.data || {} };
+                    }
+                }
+            }
+        }
+    } catch (restErr: any) {
+        console.warn(`[Admin Firestore Query REST] orders.${fieldName}=${cleanVal}:`, restErr?.message || restErr);
+    }
+
+    return null;
 }
 
 const serverChristmasOps = {
@@ -3820,6 +4031,71 @@ async function handleAdminUpdateOrderStatus(req: express.Request, res: express.R
 
 app.post('/api/admin/orders/:orderId/status', handleAdminUpdateOrderStatus);
 app.patch('/api/admin/orders/:orderId/status', handleAdminUpdateOrderStatus);
+
+// Authoritative Admin Order Deletion / Archiving Endpoint
+async function handleAdminDeleteOrder(req: express.Request, res: express.Response) {
+    try {
+        const authUser = await verifyRequestUser(req);
+        if (!authUser || !authUser.email) {
+            return res.status(401).json({ success: false, error: 'Authentication required' });
+        }
+        if (!ADMIN_EMAILS_LIST.includes(authUser.email.toLowerCase().trim())) {
+            return res.status(403).json({ success: false, error: 'Admin authorization required' });
+        }
+
+        const idToken = String(req.headers['authorization'] || '').slice(7).trim();
+        const requestedOrderId = String(req.params.orderId || '').trim();
+        const firestoreDocIdHint = req.body?.firestoreDocId ? String(req.body.firestoreDocId).trim() : undefined;
+        const reason = req.body?.reason ? String(req.body.reason).trim().slice(0, 160) : 'admin_deleted';
+        const forceArchive = Boolean(req.body?.forceArchive);
+
+        const result = await executeAdminOrderDeletion({
+            requestedOrderId,
+            firestoreDocIdHint,
+            adminEmail: authUser.email,
+            adminUid: authUser.uid,
+            reason,
+            forceArchive,
+            adapter: {
+                getDoc: async (collectionName, docId) => {
+                    const snap = await getAdminFirestoreDoc(collectionName, docId, idToken);
+                    return { exists: snap.exists, id: snap.id, data: snap.data || {} };
+                },
+                findOrderDocByField: async (fieldName, value) => {
+                    return findAdminOrderDocByField(fieldName, value, idToken);
+                },
+                patchDoc: async (collectionName, docId, updates) => {
+                    await patchAdminFirestoreDoc(collectionName, docId, updates, idToken);
+                },
+                deleteDoc: async (collectionName, docId) => {
+                    await deleteAdminFirestoreDoc(collectionName, docId, idToken);
+                },
+                isTombstoned: (orderId) => deletedOrderTombstones.has(orderId),
+                recordTombstone: (keys, entry) => recordDeletedOrArchivedOrderInLedger(keys, entry),
+                withLock: (orderId, fn) => withOrderUpdateLock(orderId, fn),
+            },
+        });
+
+        if (result.body.success) {
+            console.info(
+                `[Admin Order Archive/Delete] action=${result.body.action} orderId=${result.body.orderId} docId=${result.body.firestoreDocId} agentDocId=${result.body.agentOrderDocId || 'none'} by=${authUser.email}`
+            );
+        }
+
+        return res.status(result.statusCode).json(result.body);
+    } catch (err: any) {
+        const httpStatus = Number(err?.httpStatus || 500);
+        const safeStatus = httpStatus >= 400 && httpStatus < 500 ? httpStatus : 500;
+        console.error(`[Admin Order Delete Error] orderId=${req.params?.orderId}:`, err?.message || err);
+        return res.status(safeStatus).json({
+            success: false,
+            error: err?.message || 'Failed to delete or archive order in database',
+        });
+    }
+}
+
+app.delete('/api/admin/orders/:orderId', handleAdminDeleteOrder);
+app.post('/api/admin/orders/:orderId/delete', handleAdminDeleteOrder);
 
 // ============================================================================
 // AGENT ACCESS REGISTRATION / UNLOCK ORDER ENDPOINTS

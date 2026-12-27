@@ -151,7 +151,7 @@ export default function Navbar({
           (snapshot) => {
             const resetTimeMs = getResetTime();
             const visibleOrders = snapshot.docs.filter((docSnap) => {
-              const o = { id: docSnap.id, ...docSnap.data() };
+              const o = { ...(docSnap.data() as Record<string, any>), id: docSnap.id, firestoreDocId: docSnap.id };
               if (!isOrderSuccessfullyPaid(o)) return false;
               const orderTime = getOrderMillis(docSnap);
               return orderTime > resetTimeMs;

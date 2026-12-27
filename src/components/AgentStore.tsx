@@ -219,8 +219,9 @@ export default function AgentStore({ profile, onSelectBundle }: AgentStoreProps)
         qOrders,
         (snapshot) => {
           const allFetched = snapshot.docs.map((d) => ({
+            ...(d.data() as Record<string, any>),
             id: d.id,
-            ...d.data(),
+            firestoreDocId: d.id,
           }));
           const fetchedOrders = allFetched.filter(isOrderSuccessfullyPaid);
           fetchedOrders.sort((a: any, b: any) => {

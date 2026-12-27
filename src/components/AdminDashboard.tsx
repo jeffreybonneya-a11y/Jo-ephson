@@ -44,6 +44,7 @@ import {
   isFcOrCoinsOrder,
   isOrderSuccessfullyPaid,
 } from "@/src/lib/orderDeduplication";
+import { isOrderArchivedOrDeleted } from "@/src/lib/orderArchive";
 import {
   getOrderProductCategory,
   shouldShowFcDetails,
@@ -267,6 +268,9 @@ export default function AdminDashboard() {
   // Customer Management States
   const [rawAllOrders, setRawAllOrders] = useState<any[]>([]);
   const [updatingOrderIds, setUpdatingOrderIds] = useState<Record<string, boolean>>({});
+  const [deletingOrderIds, setDeletingOrderIds] = useState<Record<string, boolean>>({});
+  const deletingOrderIdsRef = React.useRef<Set<string>>(new Set());
+  const recentlyDeletedOrArchivedIdsRef = React.useRef<Set<string>>(new Set());
   const rawOrdersRef = React.useRef<any[]>([]);
   rawOrdersRef.current = rawAllOrders;
   const hasLoadedOrdersSnapshotRef = React.useRef(false);
@@ -451,11 +455,18 @@ export default function AdminDashboard() {
       : onSnapshot(
           query(collection(db, "orders"), orderBy("createdAt", "desc"), limit(500)),
           (snapshot) => {
-            const allOrders = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() as any }));
+            const allOrders = snapshot.docs.map((doc) => ({
+              ...(doc.data() as any),
+              id: doc.id,
+              firestoreDocId: doc.id,
+            }));
             rawOrdersRef.current = allOrders;
             hasLoadedOrdersSnapshotRef.current = true;
             setRawAllOrders(allOrders);
-            const cleanOrders = deduplicateOrdersList(allOrders);
+            const activeOrders = allOrders.filter(
+              (o) => !isOrderArchivedOrDeleted(o) && !recentlyDeletedOrArchivedIdsRef.current.has(String(o.id))
+            );
+            const cleanOrders = deduplicateOrdersList(activeOrders);
 
             const getOrderTime = (o: any) => {
               if (!o) return Date.now();
@@ -888,8 +899,10 @@ export default function AdminDashboard() {
       const verifiedUpdates: any[] = Array.isArray(data.verifiedUpdates) ? data.verifiedUpdates : [];
       for (const u of verifiedUpdates) {
         if (!u?.orderId) continue;
+        if (recentlyDeletedOrArchivedIdsRef.current.has(String(u.orderId))) continue;
         // Re-read latest order snapshot state in case admin updated status while sync was in-flight
         const existing = (rawOrdersRef.current || []).find((o) => o.id === u.orderId) || currentOrders.find((o) => o.id === u.orderId);
+        if (isOrderArchivedOrDeleted(existing)) continue;
         const curStatus = String(existing?.status || "").toLowerCase().trim();
         const curFulfill = String(existing?.fulfillmentStatus || existing?.adminStatus || "").toLowerCase().trim();
         const preservedFulfillment =
@@ -970,6 +983,12 @@ export default function AdminDashboard() {
       const missingOrders: any[] = Array.isArray(data.missingOrders) ? data.missingOrders : [];
       for (const m of missingOrders) {
         if (!m?.orderId || !m?.orderData) continue;
+        if (
+          recentlyDeletedOrArchivedIdsRef.current.has(String(m.orderId)) ||
+          isOrderArchivedOrDeleted(m.orderData)
+        ) {
+          continue;
+        }
         // CRITICAL: Never overwrite an existing Firestore order doc with cached server ledger data
         const existingOrderDoc = await getDoc(doc(db, "orders", m.orderId)).catch(() => null);
         if (existingOrderDoc && existingOrderDoc.exists()) continue;
@@ -1708,19 +1727,121 @@ export default function AdminDashboard() {
     }
   };
 
-  const handleDeleteAgentOrder = async (orderId: string) => {
-    try {
-      const confirmDelete = window.confirm(
-        "Royal Command: Are you sure you want to permanently delete this agent order? This action is permanent and cannot be undone. 🚨"
-      );
-      if (!confirmDelete) return;
+  const handleDeleteOrder = async (orderOrId: any, contextLabel = "order") => {
+    const targetDocId = String(
+      typeof orderOrId === "string"
+        ? orderOrId
+        : orderOrId?.firestoreDocId || orderOrId?.id || ""
+    ).trim();
+    const requestedOrderId = String(
+      typeof orderOrId === "string"
+        ? orderOrId
+        : orderOrId?.id || targetDocId
+    ).trim();
 
-      await deleteDoc(doc(db, "orders", orderId));
-      toast.success("Agent order deleted permanently! 🗑️");
+    if (!targetDocId) {
+      toast.error("Could not delete order: missing order ID.");
+      return;
+    }
+
+    if (deletingOrderIdsRef.current.has(targetDocId) || deletingOrderIds[targetDocId]) {
+      return;
+    }
+
+    const confirmDelete = window.confirm(
+      `Royal Command: Remove this ${contextLabel}? Orders with payment, fulfillment, or commission records will be archived safely so financial history stays intact.`
+    );
+    if (!confirmDelete) return;
+
+    const currentUser = auth.currentUser;
+    if (!currentUser) {
+      toast.error("Admin authentication required. Please sign in again.");
+      return;
+    }
+
+    deletingOrderIdsRef.current.add(targetDocId);
+    setDeletingOrderIds((prev) => ({ ...prev, [targetDocId]: true }));
+
+    try {
+      const token = await currentUser.getIdToken();
+      const res = await fetch(getApiUrl(`/api/admin/orders/${encodeURIComponent(targetDocId)}`), {
+        method: "DELETE",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          firestoreDocId: targetDocId,
+          requestedOrderId,
+          reason: contextLabel === "agent order" ? "admin_deleted_agent_order" : "admin_deleted_order",
+        }),
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success || !data?.confirmed) {
+        throw new Error(data?.error || `Server rejected deletion (HTTP ${res.status}). Order was not removed.`);
+      }
+
+      const confirmedKeys = [
+        targetDocId,
+        requestedOrderId,
+        String(data.firestoreDocId || "").trim(),
+        String(data.orderId || "").trim(),
+        String(data.agentOrderDocId || "").trim(),
+      ].filter(Boolean);
+      for (const k of confirmedKeys) {
+        recentlyDeletedOrArchivedIdsRef.current.add(k);
+      }
+
+      const isArchivedAction =
+        data.action === "archived" || data.action === "already_archived" || Boolean(data.archived);
+
+      // Update local UI strictly AFTER backend confirmation
+      setRawAllOrders((prev) => {
+        const next = isArchivedAction
+          ? prev.map((item) =>
+              confirmedKeys.includes(String(item?.id || ""))
+                ? {
+                    ...item,
+                    isArchived: true,
+                    archived: true,
+                    isDeleted: true,
+                    deleted: true,
+                    archiveStatus: "archived",
+                    deletionMode: "archived",
+                    archivedAtIso: data.auditEntry?.timestampIso || new Date().toISOString(),
+                    archivedBy: data.auditEntry?.actorEmail || currentUser.email || "",
+                  }
+                : item
+            )
+          : prev.filter((item) => !confirmedKeys.includes(String(item?.id || "")));
+        rawOrdersRef.current = next;
+        return next;
+      });
+      setOrders((prev) => prev.filter((item) => !confirmedKeys.includes(String(item?.id || ""))));
+
+      if (data.action === "already_archived") {
+        toast.success("Order was already archived. Financial records remain preserved.");
+      } else if (data.action === "archived") {
+        toast.success("Order archived safely — payment & commission records preserved.");
+      } else if (data.action === "already_deleted") {
+        toast.success("Order was already deleted.");
+      } else {
+        toast.success("Order deleted permanently.");
+      }
     } catch (error: any) {
-      toast.error(`Delete failed: ${error.message}`);
+      toast.error(`Delete failed: ${error?.message || "Could not remove order. Please try again."}`);
+    } finally {
+      deletingOrderIdsRef.current.delete(targetDocId);
+      setDeletingOrderIds((prev) => {
+        const next = { ...prev };
+        delete next[targetDocId];
+        return next;
+      });
     }
   };
+
+  const handleDeleteAgentOrder = (orderOrId: any) => handleDeleteOrder(orderOrId, "agent order");
 
   const handleRelockStore = async (userId: string, orderId?: string) => {
     if (orderId && updatingOrderIds[orderId]) return;
@@ -3562,29 +3683,16 @@ export default function AdminDashboard() {
                                   <Button
                                     size="sm"
                                     variant="outline"
-                                    className="h-9 w-9 p-0 rounded-xl border-2 border-slate-100 dark:border-slate-800 text-red-500 hover:bg-red-50 dark:hover:bg-red-950/30 transition-all shadow-sm"
-                                    title="Delete Order"
-                                    onClick={async () => {
-                                      if (
-                                        !window.confirm(
-                                          "Royal Decree: Delete this order permanently? 👑",
-                                        )
-                                      ) {
-                                        return;
-                                      }
-                                      try {
-                                        await deleteDoc(doc(db, "orders", order.id));
-                                        toast.success(
-                                          "Order removed from the collection! 👑",
-                                        );
-                                      } catch (err: any) {
-                                        toast.error(
-                                          `Delete failed: ${err?.message || "Could not delete order"}`,
-                                        );
-                                      }
-                                    }}
+                                    disabled={Boolean(deletingOrderIds[String(order.firestoreDocId || order.id)])}
+                                    className="h-9 w-9 p-0 rounded-xl border-2 border-slate-100 dark:border-slate-800 text-red-500 hover:bg-red-50 dark:hover:bg-red-950/30 transition-all shadow-sm disabled:opacity-50"
+                                    title="Delete / Archive Order"
+                                    onClick={() => handleDeleteOrder(order, "order")}
                                   >
-                                    <Trash2 className="w-4 h-4" />
+                                    {deletingOrderIds[String(order.firestoreDocId || order.id)] ? (
+                                      <Loader2 className="w-4 h-4 animate-spin" />
+                                    ) : (
+                                      <Trash2 className="w-4 h-4" />
+                                    )}
                                   </Button>
                                   {order.status === "delivered" &&
                                     (order.bundle === "AGENT ACCESS UNLOCK" || order.serviceType === "agent_unlock") &&
@@ -7057,11 +7165,16 @@ export default function AdminDashboard() {
                                     <Button
                                       size="sm"
                                       variant="destructive"
-                                      className="h-8 px-3 rounded-lg font-black uppercase text-[10px] shadow-sm flex items-center gap-1 cursor-pointer hover:scale-105 transition-all"
-                                      onClick={() => handleDeleteAgentOrder(o.id)}
+                                      disabled={Boolean(deletingOrderIds[String(o.firestoreDocId || o.id)])}
+                                      className="h-8 px-3 rounded-lg font-black uppercase text-[10px] shadow-sm flex items-center gap-1 cursor-pointer hover:scale-105 transition-all disabled:opacity-50 disabled:hover:scale-100"
+                                      onClick={() => handleDeleteAgentOrder(o)}
                                     >
-                                      <Trash2 className="w-3.5 h-3.5" />
-                                      Delete Order 🗑️
+                                      {deletingOrderIds[String(o.firestoreDocId || o.id)] ? (
+                                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                      ) : (
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      )}
+                                      {deletingOrderIds[String(o.firestoreDocId || o.id)] ? "Removing..." : "Delete Order"}
                                     </Button>
                                   </div>
                                 </TableCell>

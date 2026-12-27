@@ -1,5 +1,6 @@
 import { collection, getDocs, deleteDoc, doc, Firestore } from "firebase/firestore";
 import { getOrderProductCategory, isFcDetailsProduct } from "./orderDisplay";
+import { isOrderArchivedOrDeleted } from "./orderArchive";
 
 export interface DuplicateScanResult {
   totalScanned: number;
@@ -48,6 +49,7 @@ export function isFcOrCoinsOrder(order: any): boolean {
  */
 export function isOrderSuccessfullyPaid(order: any): boolean {
   if (!order) return false;
+  if (isOrderArchivedOrDeleted(order)) return false;
 
   const paymentStatus = normalizeStr(order.paymentStatus);
   const status = normalizeStr(order.status);
