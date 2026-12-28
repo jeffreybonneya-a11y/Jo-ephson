@@ -43,6 +43,14 @@ import {
   type AtomicWriteOp,
 } from './src/server/adminOrderStatus';
 import {
+  verifyPaystackWebhookSignature,
+  processPaystackWebhookEvent,
+  reconcilePendingPaystackOrders,
+  validatePaystackChargeForOrder,
+  type PaystackAutoConfirmAdapter,
+  type PendingPaystackCandidate,
+} from './src/server/paystackAutoConfirm';
+import {
   BASELINE_AIRTELTIGO_BUNDLES,
   BASELINE_MTN_BUNDLES,
   BASELINE_TELECEL_BUNDLES,
@@ -2821,6 +2829,7 @@ app.post('/api/admin/sync-payments', async (req, res) => {
         );
 
         const verifiedUpdates: any[] = [];
+        const reviewUpdates: any[] = [];
         let liveGatewayChecks = 0;
         const MAX_LIVE_CHECKS = 10;
 
@@ -2847,6 +2856,7 @@ app.post('/api/admin/sync-payments', async (req, res) => {
                     orderId,
                     status: preservedStatus,
                     paymentStatus: 'success',
+                    currency: 'GHS',
                     paymentMethod: cached.paymentMethod || 'Paystack',
                     payment_provider: cached.payment_provider || (String(cached.paymentMethod || '').toLowerCase() === 'moolre' ? 'moolre' : 'paystack'),
                     paymentReference: cached.paymentReference || orderId,
@@ -2883,14 +2893,34 @@ app.post('/api/admin/sync-payments', async (req, res) => {
 
             const psData = verifyResult?.data;
             const psStatus = String(psData?.status || '').toLowerCase().trim();
-            if (verifyResult.status && psStatus === 'success') {
-                const currency = String(psData?.currency || 'GHS').toUpperCase();
-                if (currency !== 'GHS') continue;
+            if (verifyResult.status && (psStatus === 'success' || psStatus === 'paid')) {
+                const storedOrder = localOrderLedger.get(orderId)?.orderData || item;
+                const validation = validatePaystackChargeForOrder(
+                    orderId,
+                    storedOrder,
+                    psData,
+                    String(psData?.reference || payRef || orderId)
+                );
 
-                const amountPaid = psData?.amount ? Number(psData.amount) / 100 : 0;
-                const expectedPesewas = item?.amount != null ? Math.round(Number(item.amount) * 100) : 0;
-                const paidPesewas = Math.round(amountPaid * 100);
-                if (expectedPesewas > 0 && paidPesewas < expectedPesewas - 1) {
+                if (!validation.ok) {
+                    const fail = validation as import('./src/server/paystackAutoConfirm.ts').ChargeValidationFailure;
+                    const reviewPayload = {
+                        orderId,
+                        status: 'requires_review',
+                        paymentStatus: 'requires_review',
+                        fulfillmentStatus: 'REQUIRES_REVIEW',
+                        adminStatus: 'REQUIRES_REVIEW',
+                        payment_provider: 'paystack',
+                        paymentReference: String(psData?.reference || payRef || orderId),
+                        amountPaid: fail.amountPaidGhs,
+                        currency: fail.currency,
+                        paymentReviewRequired: true,
+                        paymentReviewReason: fail.reasonCode,
+                        failureReason: fail.reason,
+                        verifiedByBackend: false,
+                    };
+                    recordLocalOrder(orderId, { ...(storedOrder || {}), ...reviewPayload });
+                    reviewUpdates.push(reviewPayload);
                     continue;
                 }
 
@@ -2903,11 +2933,14 @@ app.post('/api/admin/sync-payments', async (req, res) => {
                     orderId,
                     status: preservedStatus,
                     paymentStatus: 'success',
+                    currency: 'GHS',
                     paymentMethod: 'Paystack',
                     payment_provider: 'paystack',
-                    paymentReference: String(psData?.reference || orderId),
-                    amountPaid,
-                    paymentTimestamp: psData?.paid_at || new Date().toISOString(),
+                    paymentReference: validation.paymentReference,
+                    paystackReference: validation.paymentReference,
+                    verifiedPaymentReference: validation.paymentReference,
+                    amountPaid: validation.amountPaidGhs,
+                    paymentTimestamp: validation.paymentTimestamp,
                     verifiedByBackend: true,
                 };
                 recordVerifiedPayment(orderId, updatePayload);
@@ -2945,6 +2978,7 @@ app.post('/api/admin/sync-payments', async (req, res) => {
         return res.json({
             success: true,
             verifiedUpdates,
+            reviewUpdates,
             missingOrders
         });
     } catch (err: any) {
@@ -4977,7 +5011,7 @@ app.post('/api/booking-codes/initialize', handlePaystackInitialize);
 
 async function updateFirestoreOrderPaymentStatus(
     reference: string,
-    paymentStatus: "success" | "failed" | "cancelled" | "pending" = "success",
+    paymentStatus: "success" | "failed" | "cancelled" | "pending" | "requires_review" = "success",
     extraMeta?: Record<string, any>
 ) {
     try {
@@ -4989,9 +5023,22 @@ async function updateFirestoreOrderPaymentStatus(
         const agentOrderSnap = await getFirestoreDoc('agent_orders', targetId);
         const agentData = agentOrderSnap?.exists ? agentOrderSnap.data() : null;
 
-        // Guard: Never downgrade or mark failed/cancelled an order already verified as paid/processing/accepted/delivered/completed
+        // Guard: Never downgrade or mark failed/cancelled/requires_review an order already verified as paid/processing/accepted/delivered/completed
         if (orderData && isProtectedPaidOrFulfilledState(orderData)) {
-            if (paymentStatus === "failed" || paymentStatus === "cancelled" || paymentStatus === "pending") {
+            const curStatus = String(orderData.status || '').toLowerCase().trim();
+            const curPs = String(orderData.paymentStatus || '').toLowerCase().trim();
+            const isVerifiedProtected =
+                curPs === 'success' ||
+                curPs === 'paid' ||
+                curStatus === 'paid' ||
+                curStatus === 'processing' ||
+                curStatus === 'accepted' ||
+                curStatus === 'delivered' ||
+                curStatus === 'completed';
+            if (
+                (isVerifiedProtected && (paymentStatus === "failed" || paymentStatus === "cancelled" || paymentStatus === "pending" || paymentStatus === "requires_review")) ||
+                (paymentStatus === "failed" || paymentStatus === "cancelled" || paymentStatus === "pending")
+            ) {
                 console.warn(
                     `[Payment Guard] Refusing to overwrite protected order ${targetId} (status=${orderData.status}, paymentStatus=${orderData.paymentStatus}) with ${paymentStatus}`
                 );
@@ -5004,7 +5051,18 @@ async function updateFirestoreOrderPaymentStatus(
             let newStatus: string;
             if (paymentStatus === "success") {
                 // Preserve active fulfillment progression (processing/accepted/delivered/completed)
-                newStatus = ACTIVE_FULFILLMENT_STATUSES.has(currentStatus) ? orderData.status : "paid";
+                // and preserve declined as declined (flagged paid_after_declined). Never auto-deliver!
+                if (currentStatus === 'declined') {
+                    newStatus = 'declined';
+                } else if (currentStatus === 'processing' || currentStatus === 'accepted' || currentStatus === 'delivered' || currentStatus === 'completed') {
+                    newStatus = orderData.status;
+                } else {
+                    newStatus = "paid";
+                }
+            } else if (paymentStatus === "requires_review") {
+                newStatus = (currentStatus === 'processing' || currentStatus === 'accepted' || currentStatus === 'delivered' || currentStatus === 'completed')
+                    ? orderData.status
+                    : "requires_review";
             } else if (paymentStatus === "failed") {
                 newStatus = "failed";
             } else if (paymentStatus === "cancelled") {
@@ -5752,141 +5810,208 @@ app.post('/api/booking-codes/reveal', async (req, res) => {
     }
 });
 
-// REST Endpoint: Paystack Webhook Event Receiver
+const serverPaystackAutoConfirmAdapter: PaystackAutoConfirmAdapter = {
+    resolveOrder: async (reference: string) => {
+        const resolved = await resolveOrderDocByReference(reference);
+        let mergedData = resolved.data;
+        if (!mergedData) {
+            const agentSnap = await getFirestoreDoc('agent_orders', resolved.docId || reference).catch(() => null);
+            if (agentSnap && agentSnap.exists) {
+                const a = agentSnap.data() || {};
+                mergedData = {
+                    id: agentSnap.id || reference,
+                    reference: agentSnap.id || reference,
+                    paymentReference: a.paymentReference || agentSnap.id || reference,
+                    amount: a.finalPrice ?? a.agent_price ?? a.amount,
+                    status: a.status || 'pending',
+                    paymentStatus: a.paymentStatus || 'pending',
+                    isAgentOrder: true,
+                    agentId: a.agent_id,
+                    agent_id: a.agent_id,
+                };
+            }
+        }
+        return { docId: resolved.docId || reference, data: mergedData };
+    },
+    markPaymentSuccess: async (orderId, payload, existingOrder) => {
+        recordVerifiedPayment(orderId, {
+            orderId,
+            ...payload,
+        });
+        recordLocalOrder(orderId, {
+            ...(existingOrder || {}),
+            ...payload,
+        });
+        await updateFirestoreOrderPaymentStatus(orderId, "success", {
+            payment_provider: payload.payment_provider,
+            paymentMethod: payload.paymentMethod,
+            paymentReference: payload.paymentReference,
+            paystackReference: payload.paystackReference,
+            verifiedPaymentReference: payload.verifiedPaymentReference,
+            amountPaid: payload.amountPaid,
+            currency: payload.currency,
+            paymentTimestamp: payload.paymentTimestamp,
+            verifiedByBackend: true,
+            ...(payload.verifiedByWebhook ? { verifiedByWebhook: true } : {}),
+            ...(payload.verifiedByReconciler ? { verifiedByReconciler: true } : {}),
+            ...(payload.paymentReviewRequired
+                ? {
+                      paymentReviewRequired: true,
+                      paymentReviewReason: payload.paymentReviewReason,
+                  }
+                : { paymentReviewRequired: false }),
+            paidAt: existingOrder?.paidAt || clientServerTimestamp(),
+        });
+    },
+    markRequiresReview: async (orderId, payload, existingOrder) => {
+        recordLocalOrder(orderId, {
+            ...(existingOrder || {}),
+            ...payload,
+        });
+        await updateFirestoreOrderPaymentStatus(orderId, "requires_review", {
+            payment_provider: payload.payment_provider,
+            paymentReference: payload.paymentReference,
+            amountPaid: payload.amountPaid,
+            currency: payload.currency,
+            fulfillmentStatus: payload.fulfillmentStatus,
+            adminStatus: payload.adminStatus,
+            paymentReviewRequired: true,
+            paymentReviewReason: payload.paymentReviewReason,
+            failureReason: payload.failureReason,
+            verifiedByBackend: false,
+            ...(payload.verifiedByWebhook ? { verifiedByWebhook: true } : {}),
+            ...(payload.verifiedByReconciler ? { verifiedByReconciler: true } : {}),
+        });
+    },
+    markPaymentFailed: async (orderId, reason, existingOrder) => {
+        recordLocalOrder(orderId, {
+            ...(existingOrder || {}),
+            status: 'failed',
+            paymentStatus: 'failed',
+            failureReason: reason,
+        });
+        await updateFirestoreOrderPaymentStatus(orderId, "failed", {
+            failureReason: reason,
+        });
+    },
+    creditReferralIfEligible,
+};
+
+let paystackReconcileRunning = false;
+async function runBackgroundPaystackReconciliation() {
+    if (paystackReconcileRunning) return;
+    if (!getPaystackSecretKey()) return;
+    paystackReconcileRunning = true;
+    try {
+        const candidatesMap = new Map<string, PendingPaystackCandidate>();
+        const cutoffMs = Date.now() - 48 * 60 * 60 * 1000;
+
+        // 1. Recent pending Paystack orders from in-process ledger
+        for (const entry of localOrderLedger.values()) {
+            const d = entry?.orderData || {};
+            if (!entry?.id || deletedOrderTombstones.has(entry.id) || isOrderArchivedOrDeleted(d)) continue;
+            const createdMs = entry.savedAtMs || extractTimestampMs(d.createdAt) || 0;
+            if (createdMs && createdMs < cutoffMs) continue;
+            candidatesMap.set(entry.id, {
+                id: entry.id,
+                paymentReference: d.paymentReference || entry.id,
+                amount: d.amount,
+                paymentMethod: d.paymentMethod,
+                payment_provider: d.payment_provider,
+                status: d.status,
+                paymentStatus: d.paymentStatus,
+                createdAtMs: createdMs || undefined,
+                archived: Boolean(d.archived),
+                deleted: Boolean(d.deleted || d.isDeleted),
+            });
+        }
+
+        // 2. When Firebase Admin SDK is configured, also scan recent pending orders in Firestore
+        const adminApp = getResolvedAdminApp();
+        if (adminApp) {
+            try {
+                const { getFirestore: getAdminFirestore } = await import('firebase-admin/firestore');
+                const adminDb =
+                    fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
+                        ? getAdminFirestore(adminApp, fbClientConfig.firestoreDatabaseId)
+                        : getAdminFirestore(adminApp);
+                const snap = await adminDb
+                    .collection('orders')
+                    .where('paymentStatus', '==', 'pending')
+                    .limit(40)
+                    .get();
+                for (const docSnap of snap.docs) {
+                    const d = docSnap.data() || {};
+                    const createdMs = extractTimestampMs(d.createdAt) || 0;
+                    if (createdMs && createdMs < cutoffMs) continue;
+                    candidatesMap.set(docSnap.id, {
+                        id: docSnap.id,
+                        paymentReference: d.paymentReference || docSnap.id,
+                        amount: d.amount,
+                        paymentMethod: d.paymentMethod,
+                        payment_provider: d.payment_provider,
+                        status: d.status,
+                        paymentStatus: d.paymentStatus,
+                        createdAtMs: createdMs || undefined,
+                        archived: Boolean(d.archived),
+                        deleted: Boolean(d.deleted || d.isDeleted),
+                    });
+                }
+            } catch (adminErr: any) {
+                console.warn('[Paystack Reconciler] Admin Firestore scan notice:', adminErr?.message || adminErr);
+            }
+        }
+
+        if (candidatesMap.size === 0) return;
+        const summary = await reconcilePendingPaystackOrders({
+            candidates: Array.from(candidatesMap.values()),
+            verifyTransaction: verifyPaystackReference,
+            adapter: serverPaystackAutoConfirmAdapter,
+            maxChecksPerRun: 15,
+        });
+        if (summary.confirmed > 0 || summary.requiresReview > 0) {
+            console.log('[Paystack Reconciler Summary]', summary);
+        }
+    } catch (err: any) {
+        console.warn('[Paystack Reconciler Notice]:', err?.message || err);
+    } finally {
+        paystackReconcileRunning = false;
+    }
+}
+
+// REST Endpoint: Paystack Webhook Event Receiver (Independent of Customer Browser)
 app.post('/api/paystack-webhook', async (req, res) => {
     try {
         const secretKey = getPaystackSecretKey();
-        const signature = req.headers['x-paystack-signature'] as string;
+        const signature = req.headers['x-paystack-signature'] as string | undefined;
 
         console.log('[Paystack Webhook] Incoming webhook call with signature header:', signature ? 'Present' : 'None');
 
-        // 1. Mandatory Header and Secret Key Check: Reject missing signatures
-        if (!signature) {
-            console.warn('[Paystack Webhook Security Warning] Rejected webhook: Missing x-paystack-signature header.');
-            return res.status(400).json({ status: false, message: 'Missing x-paystack-signature header' });
-        }
-
-        if (!secretKey) {
-            console.error('[Paystack Webhook Error] PAYSTACK_SECRET_KEY is not configured on server.');
-            return res.status(500).json({ status: false, message: 'Webhook receiver configuration error' });
-        }
-
-        // 2. Strict timing-safe HMAC-SHA512 verification against raw body buffer
+        // 1. Strict timing-safe HMAC-SHA512 verification against raw body buffer
         const rawBody = (req as any).rawBody || (typeof req.body === 'string' ? req.body : JSON.stringify(req.body));
-        const computedSignature = crypto.createHmac('sha512', secretKey)
-            .update(rawBody)
-            .digest('hex');
-
-        if (!timingSafeCompareStrings(signature, computedSignature)) {
-            console.warn('[Paystack Webhook Security Alert] Signature verification failed! Mismatched HMAC.');
-            return res.status(401).json({ status: false, message: 'Invalid webhook signature' });
+        const sigCheck = verifyPaystackWebhookSignature(rawBody, signature, secretKey);
+        if (!sigCheck.valid) {
+            console.warn(`[Paystack Webhook Security Warning] Rejected webhook (${sigCheck.statusCode}): ${sigCheck.message}`);
+            return res.status(sigCheck.statusCode).json({ status: false, message: sigCheck.message });
         }
         console.log('[Paystack Webhook] Signature verified successfully.');
 
-        const payload = req.body;
-        const event = String(payload?.event || '').toLowerCase().trim();
-        const data = payload?.data || {};
-        const reference = data.reference || data.id;
-        const gatewayStatus = String(data.status || '').toLowerCase().trim();
+        const result = await processPaystackWebhookEvent({
+            payload: req.body,
+            adapter: serverPaystackAutoConfirmAdapter,
+            source: 'webhook',
+        });
 
-        console.log(`[Paystack Webhook Details] Event: ${event}, Reference: ${reference}, Status: ${gatewayStatus}`);
+        console.log(
+            `[Paystack Webhook Processed] outcome=${result.outcome} orderId=${result.orderId || 'none'} message=${result.message}`
+        );
 
-        if (event === 'charge.success' && (gatewayStatus === 'success' || gatewayStatus === 'paid')) {
-            if (reference) {
-                // Currency validation: GHS only
-                const currency = (data.currency || 'GHS').toUpperCase();
-                if (currency !== 'GHS') {
-                    console.warn(`[Paystack Webhook Warning] Webhook reference ${reference} has invalid currency: ${currency}`);
-                    return res.status(400).json({ status: false, message: 'Invalid currency' });
-                }
-
-                const amountInGHS = Number(data.amount) / 100;
-                const resolved = await resolveOrderDocByReference(String(reference));
-                const resolvedId = resolved.docId || String(reference);
-                const existingOrder = resolved.data;
-
-                // Idempotency: skip if already paid / processing / accepted / delivered / completed
-                if (isProtectedPaidOrFulfilledState(existingOrder)) {
-                    console.log(`[Paystack Webhook] Order ${resolvedId} was already verified/fulfilled (${existingOrder?.status}).`);
-                    if (existingOrder) {
-                        await creditReferralIfEligible(resolvedId, existingOrder);
-                    }
-                    return res.status(200).json({ status: true, message: 'Already fulfilled' });
-                }
-
-                // Amount validation: strictly reject underpayment
-                if (existingOrder && existingOrder.amount != null) {
-                    const expectedAmount = Number(existingOrder.amount);
-                    if (expectedAmount > 0 && amountInGHS < expectedAmount - 0.05) {
-                        console.warn(`[Paystack Webhook Security Alert] Underpayment on reference ${reference}: paid ${amountInGHS}, expected ${expectedAmount}`);
-                        await updateFirestoreDoc('orders', resolvedId, {
-                            paymentStatus: 'underpaid',
-                            status: 'failed',
-                            amountPaid: amountInGHS,
-                            failureReason: `Underpayment: paid ${amountInGHS} GHS, expected ${expectedAmount} GHS`,
-                            updatedAt: clientServerTimestamp()
-                        });
-                        return res.status(400).json({ status: false, message: 'Underpayment rejected' });
-                    }
-                }
-
-                const resolvedPaymentMethod = existingOrder?.paymentMethod === 'momo' ? 'momo' : (existingOrder?.paymentMethod || "Paystack");
-                recordVerifiedPayment(resolvedId, {
-                    orderId: resolvedId,
-                    status: ACTIVE_FULFILLMENT_STATUSES.has(String(existingOrder?.status || '').toLowerCase().trim()) ? existingOrder.status : "paid",
-                    paymentStatus: "success",
-                    payment_provider: "paystack",
-                    paymentMethod: resolvedPaymentMethod,
-                    paymentReference: String(reference),
-                    amountPaid: amountInGHS,
-                    paymentTimestamp: data.paid_at || new Date().toISOString(),
-                    verifiedByBackend: true,
-                    verifiedByWebhook: true,
-                });
-                await updateFirestoreOrderPaymentStatus(resolvedId, "success", {
-                    payment_provider: "paystack",
-                    paymentMethod: resolvedPaymentMethod,
-                    paymentReference: String(reference),
-                    amountPaid: amountInGHS,
-                    paidAt: existingOrder?.paidAt || clientServerTimestamp(),
-                    verifiedByWebhook: true,
-                });
-
-                if (existingOrder) {
-                    await creditReferralIfEligible(resolvedId, existingOrder);
-                }
-
-                console.log(`[Paystack Webhook Success] Processed charge.success for ${resolvedId}`);
-            }
-        } else if (event === 'charge.abandoned' || gatewayStatus === 'abandoned') {
-            if (reference) {
-                const resolved = await resolveOrderDocByReference(String(reference));
-                const resolvedId = resolved.docId || String(reference);
-                if (isProtectedPaidOrFulfilledState(resolved.data)) {
-                    console.warn(`[Paystack Webhook Guard] Ignoring abandoned event for already paid/fulfilled order ${resolvedId}`);
-                } else {
-                    await updateFirestoreOrderPaymentStatus(resolvedId, "cancelled", {
-                        cancellationReason: data.gateway_response || 'Payment abandoned in checkout'
-                    });
-                    console.log(`[Paystack Webhook Cancelled] Processed abandoned checkout for ${resolvedId}`);
-                }
-            }
-        } else if (event === 'charge.failed' || gatewayStatus === 'failed' || gatewayStatus === 'reversed') {
-            if (reference) {
-                const resolved = await resolveOrderDocByReference(String(reference));
-                const resolvedId = resolved.docId || String(reference);
-                if (isProtectedPaidOrFulfilledState(resolved.data)) {
-                    console.warn(`[Paystack Webhook Guard] Ignoring delayed charge.failed for already paid/fulfilled order ${resolvedId}`);
-                } else {
-                    await updateFirestoreOrderPaymentStatus(resolvedId, "failed", {
-                        failureReason: data.gateway_response || payload?.message || 'Paystack charge.failed'
-                    });
-                    console.log(`[Paystack Webhook Failed] Processed charge.failed for ${resolvedId}`);
-                }
-            }
-        }
-
-        return res.status(200).json({ status: true, message: 'Webhook processed' });
+        return res.status(result.statusCode).json({
+            status: true,
+            outcome: result.outcome,
+            ...(result.reviewReason ? { reviewReason: result.reviewReason } : {}),
+            message: result.message,
+        });
     } catch (err: any) {
         console.error('[Paystack Webhook Exception]:', err.message || err);
         return res.status(500).json({ status: false, error: err.message || 'Internal webhook error' });
@@ -6441,7 +6566,18 @@ async function startServer() {
       });
     });
   }
-  app.listen(3000, "0.0.0.0", () => console.log('Server running on 3000'));
+  app.listen(3000, "0.0.0.0", () => {
+    console.log('Server running on 3000');
+    if (getPaystackSecretKey()) {
+      const reconcileInterval = setInterval(() => {
+        void runBackgroundPaystackReconciliation();
+      }, 60_000);
+      if (typeof reconcileInterval.unref === 'function') {
+        reconcileInterval.unref();
+      }
+      console.log('[Paystack Reconciler] Automatic background payment reconciliation enabled (60s interval).');
+    }
+  });
 }
 
 if (process.env.DATAGHANA_DISABLE_AUTOSTART !== '1') {

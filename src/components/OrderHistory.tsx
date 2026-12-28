@@ -41,14 +41,22 @@ export default function OrderHistory() {
     return unsubscribe;
   }, []);
 
-  const getStatusBadge = (status: string) => {
-    switch (status) {
+  const getStatusBadge = (status: string, paymentStatus?: string) => {
+    const s = String(status || '').toLowerCase().trim();
+    const ps = String(paymentStatus || '').toLowerCase().trim();
+    if (s === 'requires_review' || ps === 'requires_review') {
+      return <Badge variant="outline" className="bg-red-50 text-red-700 border-red-200 font-bold">Requires Review</Badge>;
+    }
+    if (s === 'delivered') return <Badge variant="outline" className="bg-green-50 text-green-700 border-green-200">Delivered</Badge>;
+    if (s === 'completed') return <Badge variant="outline" className="bg-purple-50 text-purple-700 border-purple-200">Completed</Badge>;
+    if (s === 'processing') return <Badge variant="outline" className="bg-blue-50 text-blue-700 border-blue-200">Processing</Badge>;
+    if (s === 'accepted') return <Badge variant="outline" className="bg-indigo-50 text-indigo-700 border-indigo-200">Accepted</Badge>;
+    if (s === 'paid' || ps === 'success' || ps === 'paid') return <Badge variant="outline" className="bg-emerald-50 text-emerald-700 border-emerald-200 font-bold">Successful</Badge>;
+    switch (s) {
       case 'unpaid': return <Badge variant="outline" className="bg-red-50 text-red-700 border-red-200">UNPAID</Badge>;
-      case 'paid': return <Badge variant="outline" className="bg-green-50 text-green-700 border-green-200">PAID</Badge>;
       case 'pending': return <Badge variant="outline" className="bg-yellow-50 text-yellow-700 border-yellow-200">Pending</Badge>;
-      case 'processing': return <Badge variant="outline" className="bg-blue-50 text-blue-700 border-blue-200">Processing</Badge>;
-      case 'delivered': return <Badge variant="outline" className="bg-green-50 text-green-700 border-green-200">Delivered</Badge>;
       case 'cancelled': return <Badge variant="outline" className="bg-red-50 text-red-700 border-red-200">Cancelled</Badge>;
+      case 'failed': return <Badge variant="outline" className="bg-red-50 text-red-700 border-red-200">Failed</Badge>;
       default: return <Badge variant="outline">{status}</Badge>;
     }
   };
@@ -91,7 +99,7 @@ export default function OrderHistory() {
                         </p>
                         <h3 className="text-xl font-bold">{order.bundleName || order.bundle}</h3>
                       </div>
-                      {getStatusBadge(order.status)}
+                      {getStatusBadge(order.status, order.paymentStatus)}
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">

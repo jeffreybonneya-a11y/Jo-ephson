@@ -27,6 +27,7 @@ export type PaymentGateBadge =
   | 'VERIFIED'
   | 'PAYMENT NOT VERIFIED'
   | 'UNDERPAID'
+  | 'REQUIRES REVIEW'
   | 'BLOCKED';
 
 export interface PaymentGateResult {
@@ -170,6 +171,22 @@ export function evaluateOrderPaymentGate(
   }
 
   const paymentStatus = String(order.paymentStatus ?? '').toLowerCase().trim();
+  if (paymentStatus === 'requires_review' || currentStatus === 'requires_review') {
+    const isShort = expectedPesewas !== null && paidPesewas !== null && paidPesewas < expectedPesewas;
+    const expectedText = expectedPesewas !== null ? `GHS ${formatPesewasToGhs(expectedPesewas)}` : 'unknown';
+    const paidText = paidPesewas !== null ? `GHS ${formatPesewasToGhs(paidPesewas)}` : 'unknown';
+    return {
+      ...base,
+      allowed: false,
+      code: isShort ? 'UNDERPAID' : 'PAYMENT_NOT_VERIFIED',
+      badge: 'REQUIRES REVIEW',
+      reason: String(
+        order.failureReason ||
+          `Payment requires manual review (paid ${paidText}, expected ${expectedText}).`
+      ),
+    };
+  }
+
   if (paymentStatus === 'underpaid') {
     const expectedText = expectedPesewas !== null ? `GHS ${formatPesewasToGhs(expectedPesewas)}` : 'unknown';
     const paidText = paidPesewas !== null ? `GHS ${formatPesewasToGhs(paidPesewas)}` : 'GHS 0.00';

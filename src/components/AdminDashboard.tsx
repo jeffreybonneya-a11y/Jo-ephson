@@ -942,6 +942,7 @@ export default function AdminDashboard() {
               : {}),
             ...(u.amountPaid != null ? { amountPaid: Number(u.amountPaid) } : {}),
             ...(u.paymentTimestamp ? { paymentTimestamp: u.paymentTimestamp } : {}),
+            currency: "GHS",
             verifiedByBackend: true,
             updatedAt: serverTimestamp(),
           },
@@ -979,6 +980,35 @@ export default function AdminDashboard() {
         if ((existing?.bundle === "AGENT ACCESS UNLOCK" || existing?.serviceType === "agent_unlock") && existing?.userId) {
           await updateDoc(doc(db, "users", existing.userId), { isAgent: true }).catch(() => {});
         }
+      }
+
+      const reviewUpdates: any[] = Array.isArray(data.reviewUpdates) ? data.reviewUpdates : [];
+      for (const r of reviewUpdates) {
+        if (!r?.orderId) continue;
+        if (recentlyDeletedOrArchivedIdsRef.current.has(String(r.orderId))) continue;
+        const existing = (rawOrdersRef.current || []).find((o) => o.id === r.orderId) || currentOrders.find((o) => o.id === r.orderId);
+        if (isOrderArchivedOrDeleted(existing)) continue;
+        const curStatus = String(existing?.status || "").toLowerCase().trim();
+        const curPs = String(existing?.paymentStatus || "").toLowerCase().trim();
+        if (curPs === "success" || ACTIVE_FULFILLMENT.has(curStatus)) continue;
+        await setDoc(
+          doc(db, "orders", r.orderId),
+          {
+            status: "requires_review",
+            paymentStatus: "requires_review",
+            fulfillmentStatus: "REQUIRES_REVIEW",
+            adminStatus: "REQUIRES_REVIEW",
+            paymentReviewRequired: true,
+            paymentReviewReason: r.paymentReviewReason || "amount_mismatch",
+            failureReason: r.failureReason || "Payment amount requires manual review.",
+            paymentReference: r.paymentReference || existing?.paymentReference || r.orderId,
+            ...(r.amountPaid != null ? { amountPaid: Number(r.amountPaid) } : {}),
+            currency: r.currency || "GHS",
+            verifiedByBackend: false,
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
       }
 
       const missingOrders: any[] = Array.isArray(data.missingOrders) ? data.missingOrders : [];
@@ -2035,7 +2065,7 @@ export default function AdminDashboard() {
     if (statusLower === "delivered" || statusLower === "completed") return null;
     const gate: PaymentGateResult = evaluateOrderPaymentGate(record, { orderId: record.id });
     if (gate.allowed) return null;
-    const isUnderpaid = gate.badge === "UNDERPAID";
+    const isUnderpaid = gate.badge === "UNDERPAID" || gate.badge === "REQUIRES REVIEW";
     return (
       <div className="flex flex-col gap-0.5 mt-0.5">
         <Badge
@@ -2141,6 +2171,18 @@ export default function AdminDashboard() {
           className="bg-red-50 text-red-700 border-red-200 font-bold dark:bg-red-900/20 dark:text-red-400 dark:border-red-900/50"
         >
           FAILED ❌
+        </Badge>
+      );
+    }
+
+    // Incorrect / mismatched payment amount quarantined for manual review
+    if (s === "requires_review" || ps === "requires_review" || fs === "requires_review") {
+      return (
+        <Badge
+          variant="outline"
+          className="bg-red-50 text-red-700 border-red-300 font-black dark:bg-red-900/30 dark:text-red-300 dark:border-red-700/60"
+        >
+          REQUIRES REVIEW ⚠️
         </Badge>
       );
     }
