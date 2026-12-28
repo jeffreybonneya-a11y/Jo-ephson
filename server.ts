@@ -39,6 +39,10 @@ import {
 } from './src/lib/orderArchive';
 import { executeAdminOrderDeletion } from './src/server/orderDeletion';
 import {
+  executeAdminOrderStatusUpdate,
+  type AtomicWriteOp,
+} from './src/server/adminOrderStatus';
+import {
   BASELINE_AIRTELTIGO_BUNDLES,
   BASELINE_MTN_BUNDLES,
   BASELINE_TELECEL_BUNDLES,
@@ -132,6 +136,11 @@ try {
             }
         }
         admin.initializeApp(adminConfig);
+    }
+    if (!serverAdminServiceAccountValid) {
+        console.warn(
+            "[Firebase Admin] No matching Admin service account credentials configured in runtime environment. Background server-initiated Firestore writes (without a verified admin ID token) may fail under firestore.rules. Admin API endpoints remain operational via verified admin ID tokens."
+        );
     }
 } catch (e) {
     console.warn("[Firebase Admin] Init notice:", e);
@@ -235,7 +244,12 @@ const serverFirestoreOps = {
             await clientSetDoc(dRef, cleanData, { merge });
             return true;
         } catch (err: any) {
-            console.warn(`[Server Firestore] setDoc notice (${collectionName}/${docId}):`, err.message || err);
+            const msg = String(err?.message || err);
+            const isDenied = isAdminSdkPermissionError(err);
+            console.error(
+                `[Server Firestore Write FAILED] setDoc(${collectionName}/${docId})${isDenied ? ' [PERMISSION_DENIED - Admin credentials required]' : ''}:`,
+                msg
+            );
             return false;
         }
     },
@@ -251,7 +265,16 @@ const serverFirestoreOps = {
             await clientUpdateDoc(dRef, cleanData);
             return true;
         } catch (err: any) {
-            console.warn(`[Server Firestore] updateDoc notice (${collectionName}/${docId}):`, err.message || err);
+            const msg = String(err?.message || err);
+            const isDenied = isAdminSdkPermissionError(err);
+            if (isDenied) {
+                console.error(
+                    `[Server Firestore Write FAILED] updateDoc(${collectionName}/${docId}) [PERMISSION_DENIED - Admin credentials required; unauthenticated serverClientDb cannot update protected documents]:`,
+                    msg
+                );
+                return false;
+            }
+            console.warn(`[Server Firestore] updateDoc notice (${collectionName}/${docId}):`, msg);
             return serverFirestoreOps.setDoc(collectionName, docId, data, true);
         }
     },
@@ -1001,7 +1024,9 @@ const serverAuthOps = {
     }
 };
 
-async function verifyRequestUser(req: express.Request): Promise<{ uid: string; email: string; phoneNumber: string } | null> {
+async function verifyRequestUser(
+    req: express.Request
+): Promise<{ uid: string; email: string; emailVerified: boolean; phoneNumber: string } | null> {
     const authHeader = req.headers['authorization'];
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
         return null;
@@ -1014,6 +1039,7 @@ async function verifyRequestUser(req: express.Request): Promise<{ uid: string; e
         return {
             uid: String(decoded.uid),
             email: String(decoded.email || '').trim(),
+            emailVerified: decoded.email_verified === true,
             phoneNumber: String(decoded.phone_number || '').trim()
         };
     } catch {
@@ -1021,10 +1047,16 @@ async function verifyRequestUser(req: express.Request): Promise<{ uid: string; e
     }
 }
 
+function isAuthorizedAdminUser(
+    user: { uid: string; email: string; emailVerified?: boolean } | null | undefined
+): boolean {
+    if (!user || !user.email || user.emailVerified !== true) return false;
+    return ADMIN_EMAILS_LIST.includes(user.email.toLowerCase().trim());
+}
+
 async function verifyAdminAuth(req: express.Request): Promise<boolean> {
     const user = await verifyRequestUser(req);
-    if (!user) return false;
-    return ADMIN_EMAILS_LIST.includes(user.email.toLowerCase().trim());
+    return isAuthorizedAdminUser(user);
 }
 
 async function getAllBundlesForAuthoritativePricing(): Promise<BundleLike[]> {
@@ -2103,7 +2135,7 @@ app.get('/api/admin/support/tickets', async (req, res) => {
         if (!authUser) {
             return res.status(401).json({ success: false, error: 'Authentication required' });
         }
-        if (!ADMIN_EMAILS_LIST.includes(authUser.email.toLowerCase().trim())) {
+        if (!isAuthorizedAdminUser(authUser)) {
             return res.status(403).json({ success: false, error: 'Admin authorization required' });
         }
 
@@ -2146,7 +2178,7 @@ app.patch('/api/admin/support/tickets/:ticketId', async (req, res) => {
         if (!authUser) {
             return res.status(401).json({ success: false, error: 'Authentication required' });
         }
-        if (!ADMIN_EMAILS_LIST.includes(authUser.email.toLowerCase().trim())) {
+        if (!isAuthorizedAdminUser(authUser)) {
             return res.status(403).json({ success: false, error: 'Admin authorization required' });
         }
 
@@ -2223,7 +2255,7 @@ function parseFirestoreRestDocument(docObj: any): { id: string; data: Record<str
 async function lookupAgentStoreWithUserToken(
     idToken: string,
     slugCandidates: string[],
-    authUser: { uid: string; email: string }
+    authUser: { uid: string; email: string; emailVerified?: boolean }
 ): Promise<{ id: string; agent_name: string; agent_slug: string; prices: Record<string, any> } | null> {
     const projectId = fbClientConfig.projectId;
     const databaseId = fbClientConfig.firestoreDatabaseId || '(default)';
@@ -2253,7 +2285,7 @@ async function lookupAgentStoreWithUserToken(
     } catch {}
 
     // 2. If caller is an Admin, run a Firestore REST query against /agents
-    const isAdminCaller = ADMIN_EMAILS_LIST.includes(authUser.email.toLowerCase().trim());
+    const isAdminCaller = isAuthorizedAdminUser(authUser);
     if (isAdminCaller) {
         for (const candidate of slugCandidates) {
             try {
@@ -2706,7 +2738,7 @@ app.post('/api/admin/cache/invalidate', async (req, res) => {
         if (!authUser) {
             return res.status(401).json({ success: false, error: 'Authentication required' });
         }
-        if (!ADMIN_EMAILS_LIST.includes(authUser.email.toLowerCase().trim())) {
+        if (!isAuthorizedAdminUser(authUser)) {
             return res.status(403).json({ success: false, error: 'Admin authorization required' });
         }
         const scope = String(req.body?.scope || 'all');
@@ -2735,7 +2767,7 @@ app.patch('/api/admin/service-status/:serviceId', async (req, res) => {
         if (!authUser) {
             return res.status(401).json({ success: false, error: 'Authentication required' });
         }
-        if (!ADMIN_EMAILS_LIST.includes(authUser.email.toLowerCase().trim())) {
+        if (!isAuthorizedAdminUser(authUser)) {
             return res.status(403).json({ success: false, error: 'Admin authorization required' });
         }
 
@@ -3501,7 +3533,7 @@ async function handleAdminUpdateChristmasSettings(req: express.Request, res: exp
         if (!authUser) {
             return res.status(401).json({ success: false, error: 'Authentication required' });
         }
-        if (!ADMIN_EMAILS_LIST.includes(authUser.email.toLowerCase().trim())) {
+        if (!isAuthorizedAdminUser(authUser)) {
             return res.status(403).json({ success: false, error: 'Admin authorization required' });
         }
 
@@ -3642,7 +3674,7 @@ async function handleAdminUpdatePaymentMethodsSettings(req: express.Request, res
         if (!authUser) {
             return res.status(401).json({ success: false, error: 'Authentication required' });
         }
-        if (!ADMIN_EMAILS_LIST.includes(authUser.email.toLowerCase().trim())) {
+        if (!isAuthorizedAdminUser(authUser)) {
             return res.status(403).json({ success: false, error: 'Admin authorization required' });
         }
 
@@ -3698,74 +3730,175 @@ async function handleAdminUpdatePaymentMethodsSettings(req: express.Request, res
 app.post('/api/admin/settings/payment-methods', handleAdminUpdatePaymentMethodsSettings);
 app.patch('/api/admin/settings/payment-methods', handleAdminUpdatePaymentMethodsSettings);
 
-async function incrementAdminAgentProfitBalance(
-    agentId: string,
-    deltaAmount: number,
+function convertFirestoreTimestampMarkers(val: any, AdminTimestamp: any): any {
+    if (val && typeof val === 'object' && !Array.isArray(val)) {
+        if (val.__firestoreTimestamp) {
+            return (
+                parseExactFirestoreTimestamp(String(val.__firestoreTimestamp), AdminTimestamp) ||
+                AdminTimestamp.fromDate(new Date(String(val.__firestoreTimestamp)))
+            );
+        }
+        const out: Record<string, any> = {};
+        for (const k of Object.keys(val)) {
+            if (val[k] !== undefined) {
+                out[k] = convertFirestoreTimestampMarkers(val[k], AdminTimestamp);
+            }
+        }
+        return out;
+    }
+    if (Array.isArray(val)) {
+        return val
+            .map((item) => convertFirestoreTimestampMarkers(item, AdminTimestamp))
+            .filter((item) => item !== undefined);
+    }
+    return val;
+}
+
+async function commitAdminFirestoreAtomic(
+    ops: AtomicWriteOp[],
     idToken: string
 ): Promise<void> {
-    if (!agentId || !Number.isFinite(deltaAmount) || deltaAmount === 0) return;
+    if (!Array.isArray(ops) || ops.length === 0) return;
 
     const adminApp = getResolvedAdminApp();
     if (adminApp) {
         try {
-            const { getFirestore: getAdminFirestore, FieldValue } = await import('firebase-admin/firestore');
+            const {
+                getFirestore: getAdminFirestore,
+                FieldValue,
+                Timestamp: AdminTimestamp,
+            } = await import('firebase-admin/firestore');
             const adminDb =
                 fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
                     ? getAdminFirestore(adminApp, fbClientConfig.firestoreDatabaseId)
                     : getAdminFirestore(adminApp);
-            await adminDb.collection('agents').doc(agentId).update({
-                profit_balance: FieldValue.increment(deltaAmount),
+
+            await adminDb.runTransaction(async (tx) => {
+                for (const op of ops) {
+                    const docRef = adminDb.collection(op.collection).doc(op.docId);
+                    if (op.type === 'create') {
+                        const payload = convertFirestoreTimestampMarkers(op.data, AdminTimestamp);
+                        tx.create(docRef, payload);
+                    } else if (op.type === 'update') {
+                        const payload = convertFirestoreTimestampMarkers(op.data, AdminTimestamp);
+                        const exactPrecondition = op.expectedUpdateTime
+                            ? parseExactFirestoreTimestamp(op.expectedUpdateTime, AdminTimestamp)
+                            : null;
+                        if (exactPrecondition) {
+                            tx.update(docRef, payload, { lastUpdateTime: exactPrecondition });
+                        } else {
+                            tx.update(docRef, payload);
+                        }
+                    } else if (op.type === 'upsert') {
+                        const payload = convertFirestoreTimestampMarkers(op.data, AdminTimestamp);
+                        tx.set(docRef, payload, { merge: true });
+                    } else if (op.type === 'increment') {
+                        if (!Number.isFinite(op.delta) || op.delta === 0) continue;
+                        tx.update(docRef, {
+                            [op.field]: FieldValue.increment(Number(op.delta)),
+                        });
+                    }
+                }
             });
             return;
         } catch (adminErr: any) {
             if (!idToken || !isAdminSdkPermissionError(adminErr)) {
                 throw adminErr;
             }
-            console.warn(`[Admin Profit Update] Admin SDK returned PERMISSION_DENIED for agents/${agentId}; retrying with verified admin ID token.`);
+            console.warn(
+                `[Admin Atomic Commit] Admin SDK returned PERMISSION_DENIED; retrying atomic :commit with verified admin ID token.`
+            );
         }
     }
 
     const { baseDocsUrl, documentPrefix } = getFirestoreRestBaseUrl();
+    const writes: any[] = [];
+
+    for (const op of ops) {
+        const docName = `${documentPrefix}/${op.collection}/${op.docId}`;
+        if (op.type === 'increment') {
+            if (!Number.isFinite(op.delta) || op.delta === 0) continue;
+            writes.push({
+                transform: {
+                    document: docName,
+                    fieldTransforms: [
+                        {
+                            fieldPath: op.field,
+                            increment: { doubleValue: Number(op.delta) },
+                        },
+                    ],
+                },
+            });
+            continue;
+        }
+
+        const fieldPaths = Object.keys(op.data || {}).filter((k) => op.data[k] !== undefined);
+        const fields: Record<string, any> = {};
+        for (const k of fieldPaths) {
+            const encoded = encodeFirestoreRestValue(op.data[k]);
+            if (encoded !== undefined) {
+                fields[k] = encoded;
+            }
+        }
+        const encodedPaths = Object.keys(fields);
+
+        if (op.type === 'create') {
+            writes.push({
+                update: {
+                    name: docName,
+                    fields,
+                },
+                currentDocument: { exists: false },
+            });
+        } else if (op.type === 'update') {
+            writes.push({
+                update: {
+                    name: docName,
+                    fields,
+                },
+                updateMask: { fieldPaths: encodedPaths },
+                currentDocument: op.expectedUpdateTime
+                    ? { updateTime: op.expectedUpdateTime }
+                    : { exists: true },
+            });
+        } else if (op.type === 'upsert') {
+            writes.push({
+                update: {
+                    name: docName,
+                    fields,
+                },
+                updateMask: { fieldPaths: encodedPaths },
+            });
+        }
+    }
+
+    if (writes.length === 0) return;
+
     const resp = await axios.post(
         `${baseDocsUrl}:commit`,
-        {
-            writes: [
-                {
-                    transform: {
-                        document: `${documentPrefix}/agents/${agentId}`,
-                        fieldTransforms: [
-                            {
-                                fieldPath: 'profit_balance',
-                                increment: { doubleValue: Number(deltaAmount) },
-                            },
-                        ],
-                    },
-                },
-            ],
-        },
+        { writes },
         {
             headers: {
                 Authorization: `Bearer ${idToken}`,
                 'Content-Type': 'application/json',
             },
-            timeout: 12000,
+            timeout: 15000,
             validateStatus: () => true,
         }
     );
 
     if (resp.status !== 200) {
-        const errMsg = resp.data?.error?.message || `Agent balance update failed with status ${resp.status}`;
+        const errMsg = resp.data?.error?.message || `Atomic commit failed with status ${resp.status}`;
         const err: any = new Error(errMsg);
         err.httpStatus = resp.status;
+        err.code = resp.data?.error?.status || resp.data?.error?.code;
         throw err;
     }
 }
 
 const serverAdminOrderOps = {
     getDoc: getAdminFirestoreDoc,
-    patchDoc: patchAdminFirestoreDoc,
-    upsertDoc: upsertAdminFirestoreDoc,
-    incrementAgentProfit: incrementAdminAgentProfitBalance,
+    commitAtomic: commitAdminFirestoreAtomic,
 };
 
 async function handleAdminUpdateOrderStatus(req: express.Request, res: express.Response) {
@@ -3774,246 +3907,41 @@ async function handleAdminUpdateOrderStatus(req: express.Request, res: express.R
         if (!authUser) {
             return res.status(401).json({ success: false, error: 'Authentication required' });
         }
-        if (!ADMIN_EMAILS_LIST.includes(authUser.email.toLowerCase().trim())) {
+        if (!isAuthorizedAdminUser(authUser)) {
             return res.status(403).json({ success: false, error: 'Admin authorization required' });
         }
 
         const idToken = String(req.headers['authorization'] || '').slice(7).trim();
         const orderId = String(req.params.orderId || '').trim();
-        if (!orderId || !/^[a-zA-Z0-9_-]{1,128}$/.test(orderId)) {
-            return res.status(400).json({ success: false, error: 'Invalid orderId format' });
-        }
-
         const requestedStatus = String(req.body?.status || '').toLowerCase().trim();
-        if (!ALLOWED_ADMIN_ORDER_STATUSES.has(requestedStatus)) {
-            return res.status(400).json({
-                success: false,
-                error: `Invalid order status "${requestedStatus}". Allowed: ${Array.from(ALLOWED_ADMIN_ORDER_STATUSES).join(', ')}`,
-            });
-        }
-
         const baseFulfillmentUpdatedAtMs = Number(req.body?.baseFulfillmentUpdatedAtMs || 0);
         const agentUnlockAction = req.body?.agentUnlockAction as 'grant' | 'relock' | undefined;
         const revertAgentProfit = Boolean(req.body?.revertAgentProfit);
 
-        const result = await withOrderUpdateLock(orderId, async () => {
-            const existingSnap = await serverAdminOrderOps.getDoc('orders', orderId, idToken);
-            if (!existingSnap.exists) {
-                return { statusCode: 404, body: { success: false, error: `Order ${orderId} not found in Firestore` } };
-            }
-
-            const existingData = existingSnap.data || {};
-            const existingFulfillUpdatedMs = Number(existingData.fulfillmentUpdatedAtMs || 0);
-            if (
-                baseFulfillmentUpdatedAtMs > 0 &&
-                existingFulfillUpdatedMs > baseFulfillmentUpdatedAtMs &&
-                String(existingData.status || '').toLowerCase().trim() !== requestedStatus
-            ) {
-                return {
-                    statusCode: 409,
-                    body: {
-                        success: false,
-                        conflict: true,
-                        error: 'Order was updated more recently in the database. Latest status preserved.',
-                        order: { id: orderId, ...existingData },
-                    },
-                };
-            }
-
-            const fulfillmentStatus = ORDER_FULFILLMENT_STATUS_MAP[requestedStatus] || requestedStatus.toUpperCase();
-            const nowIso = new Date().toISOString();
-            const nextFulfillmentUpdatedAtMs = Math.max(Date.now(), existingFulfillUpdatedMs + 1);
-
-            // Preserve paymentStatus separately from fulfillment status
-            const existingRawStatus = String(existingData.status || '').toLowerCase().trim();
-            const existingPayStatus = String(existingData.paymentStatus || '').toLowerCase().trim();
-            const preservedPaymentStatus =
-                existingPayStatus ||
-                (existingRawStatus === 'paid' || existingRawStatus === 'success' || existingRawStatus === 'successful'
-                    ? 'success'
-                    : undefined);
-
-            const orderUpdates: Record<string, any> = {
-                status: requestedStatus,
-                fulfillmentStatus,
-                adminStatus: fulfillmentStatus,
-                fulfillmentUpdatedAtMs: nextFulfillmentUpdatedAtMs,
-                updatedAt: { __firestoreTimestamp: nowIso },
-                updatedBy: authUser.email,
-                ...(preservedPaymentStatus && !existingData.paymentStatus ? { paymentStatus: preservedPaymentStatus } : {}),
-            };
-
-            if (revertAgentProfit) {
-                orderUpdates.profit_credited = false;
-                orderUpdates.profitAwarded = false;
-            }
-
-            const patchedOrder = await serverAdminOrderOps.patchDoc(
-                'orders',
-                orderId,
-                orderUpdates,
-                idToken,
-                existingSnap.updateTime
-            );
-
-            let confirmedOrderData: Record<string, any> = {
-                id: patchedOrder.id,
-                ...patchedOrder.data,
-            };
-
-            // Sync agent_orders if document exists
-            try {
-                const agentOrderSnap = await serverAdminOrderOps.getDoc('agent_orders', orderId, idToken);
-                if (agentOrderSnap.exists) {
-                    const agentOrderUpdates: Record<string, any> = {
-                        status: requestedStatus,
-                        fulfillmentStatus,
-                        adminStatus: fulfillmentStatus,
-                        fulfillmentUpdatedAtMs: nextFulfillmentUpdatedAtMs,
-                        ...(revertAgentProfit ? { profit_credited: false } : {}),
-                    };
-                    await serverAdminOrderOps.patchDoc(
-                        'agent_orders',
-                        orderId,
-                        agentOrderUpdates,
-                        idToken,
-                        agentOrderSnap.updateTime
-                    );
-                }
-            } catch (agentOrderErr: any) {
-                console.warn(`[Admin Order Status] agent_orders sync notice for ${orderId}:`, agentOrderErr?.message || agentOrderErr);
-            }
-
-            // Sync efootballOrders if document exists
-            try {
-                const efOrderSnap = await serverAdminOrderOps.getDoc('efootballOrders', orderId, idToken);
-                if (efOrderSnap.exists) {
-                    await serverAdminOrderOps.patchDoc(
-                        'efootballOrders',
-                        orderId,
-                        {
-                            status: requestedStatus,
-                            fulfillmentStatus,
-                            adminStatus: fulfillmentStatus,
-                            fulfillmentUpdatedAtMs: nextFulfillmentUpdatedAtMs,
-                            updatedAt: { __firestoreTimestamp: nowIso },
-                        },
-                        idToken,
-                        efOrderSnap.updateTime
-                    );
-                }
-            } catch (efErr: any) {
-                console.warn(`[Admin Order Status] efootballOrders sync notice for ${orderId}:`, efErr?.message || efErr);
-            }
-
-            // Handle Agent Access Unlock / Relock (upsert so missing users/{uid} docs never fail with 5 NOT_FOUND)
-            let agentUnlocked = false;
-            let agentRelocked = false;
-            const targetUserId = String(existingData.userId || '').trim();
-            if (targetUserId && (agentUnlockAction === 'grant' || (requestedStatus === 'delivered' && isAgentUnlockOrderDoc(existingData)))) {
-                const userSnap = await serverAdminOrderOps.getDoc('users', targetUserId, idToken).catch(() => ({ exists: false, data: {} }));
-                if (userSnap && userSnap.exists) {
-                    await serverAdminOrderOps.upsertDoc(
-                        'users',
-                        targetUserId,
-                        { isAgent: true, updatedAt: { __firestoreTimestamp: nowIso } },
-                        idToken
-                    );
-                } else {
-                    const rawEmail = String(existingData.email || '').trim();
-                    const fallbackEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)
-                        ? rawEmail
-                        : `agent-${targetUserId.slice(0, 12)}@dataghananow.com`;
-                    const fallbackName =
-                        String(existingData.customerName || existingData.agentName || existingData.agent_name || '').trim() ||
-                        (fallbackEmail.includes('@') ? fallbackEmail.split('@')[0] : 'Agent Customer');
-                    const fallbackPhone = String(existingData.phone || '').trim();
-                    await serverAdminOrderOps.upsertDoc(
-                        'users',
-                        targetUserId,
-                        {
-                            uid: targetUserId,
-                            id: targetUserId,
-                            email: fallbackEmail,
-                            fullName: fallbackName,
-                            displayName: fallbackName,
-                            ...(fallbackPhone ? { phoneNumber: fallbackPhone } : {}),
-                            role: 'user',
-                            isAgent: true,
-                            walletBalance: 0,
-                            createdAt: { __firestoreTimestamp: nowIso },
-                            updatedAt: { __firestoreTimestamp: nowIso },
-                        },
-                        idToken
-                    );
-                }
-                agentUnlocked = true;
-            } else if (targetUserId && agentUnlockAction === 'relock') {
-                const userSnap = await serverAdminOrderOps.getDoc('users', targetUserId, idToken).catch(() => ({ exists: false, data: {} }));
-                if (userSnap && userSnap.exists) {
-                    await serverAdminOrderOps.upsertDoc(
-                        'users',
-                        targetUserId,
-                        { isAgent: false, updatedAt: { __firestoreTimestamp: nowIso } },
-                        idToken
-                    );
-                }
-                agentRelocked = true;
-            }
-
-            // Handle Agent profit crediting or reverting atomically
-            let profitCredited = 0;
-            let profitReverted = 0;
-            const agentIdVal = String(existingData.agent_id || existingData.agentId || '').trim();
-            const agentProfitVal = Number(existingData.agent_profit || existingData.profit || 0);
-            const isAlreadyCredited = existingData.profit_credited === true || existingData.profitAwarded === true;
-
-            if (requestedStatus === 'delivered' && agentIdVal && agentProfitVal > 0 && !isAlreadyCredited) {
-                await serverAdminOrderOps.incrementAgentProfit(agentIdVal, agentProfitVal, idToken);
-                const profitPatched = await serverAdminOrderOps.patchDoc(
-                    'orders',
-                    orderId,
-                    { profit_credited: true, profitAwarded: true },
-                    idToken
-                );
-                confirmedOrderData = { id: profitPatched.id, ...profitPatched.data };
-                try {
-                    const agentOrderSnap = await serverAdminOrderOps.getDoc('agent_orders', orderId, idToken);
-                    if (agentOrderSnap.exists) {
-                        await serverAdminOrderOps.patchDoc('agent_orders', orderId, { profit_credited: true }, idToken);
-                    }
-                } catch {}
-                profitCredited = agentProfitVal;
-            } else if (revertAgentProfit && agentIdVal && agentProfitVal > 0) {
-                await serverAdminOrderOps.incrementAgentProfit(agentIdVal, -agentProfitVal, idToken);
-                profitReverted = agentProfitVal;
-            }
-
-            // Keep server-side localOrderLedger & localVerifiedPayments in sync so background sync never reverts status
-            recordAdminOrderStatusInLedger(orderId, {
-                status: confirmedOrderData.status || requestedStatus,
-                fulfillmentStatus: confirmedOrderData.fulfillmentStatus || fulfillmentStatus,
-                adminStatus: confirmedOrderData.adminStatus || fulfillmentStatus,
-                fulfillmentUpdatedAtMs: confirmedOrderData.fulfillmentUpdatedAtMs || nextFulfillmentUpdatedAtMs,
-                ...(confirmedOrderData.paymentStatus ? { paymentStatus: confirmedOrderData.paymentStatus } : {}),
-                ...(confirmedOrderData.profit_credited !== undefined ? { profit_credited: confirmedOrderData.profit_credited } : {}),
-                ...(confirmedOrderData.profitAwarded !== undefined ? { profitAwarded: confirmedOrderData.profitAwarded } : {}),
-            });
-
-            return {
-                statusCode: 200,
-                body: {
-                    success: true,
-                    confirmed: true,
-                    orderId,
-                    order: confirmedOrderData,
-                    agentUnlocked,
-                    agentRelocked,
-                    profitCredited,
-                    profitReverted,
-                },
-            };
+        const result = await executeAdminOrderStatusUpdate({
+            orderId,
+            requestedStatus,
+            adminEmail: authUser.email,
+            adminUid: authUser.uid,
+            idToken,
+            baseFulfillmentUpdatedAtMs,
+            agentUnlockAction,
+            revertAgentProfit,
+            allowedStatuses: ALLOWED_ADMIN_ORDER_STATUSES,
+            fulfillmentStatusMap: ORDER_FULFILLMENT_STATUS_MAP,
+            adapter: {
+                getDoc: serverAdminOrderOps.getDoc,
+                commitAtomic: serverAdminOrderOps.commitAtomic,
+                withLock: withOrderUpdateLock,
+                recordLedger: recordAdminOrderStatusInLedger,
+            },
         });
+
+        if (result.body?.blocked) {
+            console.warn(
+                `[Admin Order Status BLOCKED] orderId=${orderId} requested=${requestedStatus} code=${result.body.code} by=${authUser.email}`
+            );
+        }
 
         return res.status(result.statusCode).json(result.body);
     } catch (err: any) {
@@ -4039,7 +3967,7 @@ async function handleAdminDeleteOrder(req: express.Request, res: express.Respons
         if (!authUser || !authUser.email) {
             return res.status(401).json({ success: false, error: 'Authentication required' });
         }
-        if (!ADMIN_EMAILS_LIST.includes(authUser.email.toLowerCase().trim())) {
+        if (!isAuthorizedAdminUser(authUser)) {
             return res.status(403).json({ success: false, error: 'Admin authorization required' });
         }
 
@@ -4419,33 +4347,36 @@ app.post('/api/agent-access/prepare-order', async (req, res) => {
             updatedAtIso: nowIso,
         };
 
-        const idToken = String(req.headers['authorization'] || '').slice(7).trim();
-
-        // 8. Persist durably in Firestore (preserving original createdAt when reusing)
+        // 8. Persist durably in Firestore strictly via server-side Admin SDK (never customer token,
+        //    since firestore.rules prohibits non-admin creation of agent_unlock orders).
         let persistedToFirestore = false;
         try {
-            const firestorePayload: Record<string, any> = {
-                ...orderDoc,
-                updatedAt: clientServerTimestamp(),
-                ...(!reused ? { createdAt: clientServerTimestamp() } : {}),
-            };
-            if (!reused && idToken) {
-                persistedToFirestore = await createPendingOrderViaRest(orderId, { ...orderDoc, createdAtIso: prevCreatedAtIso }, idToken);
-            }
-            if (!persistedToFirestore) {
-                persistedToFirestore = await setFirestoreDoc('orders', orderId, firestorePayload, reused);
-            }
-            // If reusing an order that only existed in localOrderLedger (not yet in Firestore), create it now
-            if (!persistedToFirestore && reused && idToken) {
-                const existingSnap = await getFirestoreDoc('orders', orderId);
-                if (!existingSnap || !existingSnap.exists) {
-                    persistedToFirestore = await createPendingOrderViaRest(orderId, { ...orderDoc, createdAtIso: prevCreatedAtIso }, idToken);
+            const adminApp = getResolvedAdminApp();
+            if (adminApp) {
+                const { getFirestore: getAdminFirestore, FieldValue } = await import('firebase-admin/firestore');
+                const adminDb =
+                    fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
+                        ? getAdminFirestore(adminApp, fbClientConfig.firestoreDatabaseId)
+                        : getAdminFirestore(adminApp);
+                const docRef = adminDb.collection('orders').doc(orderId);
+                const adminPayload: Record<string, any> = {
+                    ...orderDoc,
+                    updatedAt: FieldValue.serverTimestamp(),
+                    ...(!reused ? { createdAt: FieldValue.serverTimestamp() } : {}),
+                };
+                if (!reused) {
+                    await docRef.create(adminPayload);
                 } else {
-                    persistedToFirestore = true;
+                    await docRef.set(adminPayload, { merge: true });
                 }
+                persistedToFirestore = true;
+            } else {
+                console.error(
+                    `[Agent Unlock] Server Firebase Admin SDK is unavailable; cannot durably create agent_unlock order ${orderId} in Firestore (kept in localOrderLedger only).`
+                );
             }
         } catch (err: any) {
-            console.warn(`[Agent Unlock] Firestore persist notice for ${orderId}:`, err?.message || err);
+            console.error(`[Agent Unlock] Admin SDK persist failed for ${orderId}:`, err?.message || err);
         }
 
         // 9. Record in localOrderLedger immediately so Admin Dashboard sync sees it right away
@@ -5082,7 +5013,7 @@ async function updateFirestoreOrderPaymentStatus(
                 newStatus = orderData?.status || "pending";
             }
 
-            await updateFirestoreDoc('orders', targetId, {
+            const orderUpdated = await updateFirestoreDoc('orders', targetId, {
                 paymentStatus,
                 status: newStatus,
                 ...(agentData ? {
@@ -5099,15 +5030,19 @@ async function updateFirestoreOrderPaymentStatus(
                 ...(extraMeta || {}),
                 updatedAt: clientServerTimestamp()
             });
-            console.log(`[Server Firestore] Updated order ${targetId} to status: ${newStatus}`);
+            if (orderUpdated) {
+                console.log(`[Server Firestore] Updated order ${targetId} to status: ${newStatus}`);
+            } else {
+                console.error(`[Server Firestore Write FAILED] Order ${targetId} was NOT updated to paymentStatus=${paymentStatus} status=${newStatus} in Firestore. Configure valid Firebase Admin credentials to persist background payment-status updates.`);
+            }
 
             // Instantly grant Agent Access if this was an Agent Unlock order and payment is successful
-            if (paymentStatus === "success" && isAgentUnlockOrderDoc(orderData) && orderData?.userId) {
+            if (orderUpdated && paymentStatus === "success" && isAgentUnlockOrderDoc(orderData) && orderData?.userId) {
                 await grantAgentAccessIdempotent(String(orderData.userId));
             }
         } else if (agentData && paymentStatus === "success") {
             // Order existed in agent_orders but not in orders collection - create it in orders
-            await setFirestoreDoc('orders', targetId, {
+            const reconstructed = await setFirestoreDoc('orders', targetId, {
                 id: targetId,
                 reference: targetId,
                 paymentStatus: "success",
@@ -5138,7 +5073,11 @@ async function updateFirestoreOrderPaymentStatus(
                 createdAt: agentData.created_at || clientServerTimestamp(),
                 updatedAt: clientServerTimestamp()
             }, true);
-            console.log(`[Server Firestore] Reconstructed order ${targetId} from agent_orders doc`);
+            if (reconstructed) {
+                console.log(`[Server Firestore] Reconstructed order ${targetId} from agent_orders doc`);
+            } else {
+                console.error(`[Server Firestore Write FAILED] Could not reconstruct order ${targetId} from agent_orders in Firestore.`);
+            }
         } else {
             console.log(`[Server Firestore] Order document ${targetId} not found in Firestore.`);
         }
@@ -5156,11 +5095,15 @@ async function updateFirestoreOrderPaymentStatus(
                     paymentStatus === "success"
                         ? (ACTIVE_FULFILLMENT_STATUSES.has(currentAgentStatus) ? agentData?.status : "success")
                         : paymentStatus;
-                await updateFirestoreDoc('agent_orders', targetId, {
+                const agentUpdated = await updateFirestoreDoc('agent_orders', targetId, {
                     status: preservedAgentStatus,
                     paymentStatus: paymentStatus
                 });
-                console.log(`[Server Firestore] Successfully updated agent_orders document ${targetId} to status: ${preservedAgentStatus}`);
+                if (agentUpdated) {
+                    console.log(`[Server Firestore] Successfully updated agent_orders document ${targetId} to status: ${preservedAgentStatus}`);
+                } else {
+                    console.error(`[Server Firestore Write FAILED] agent_orders/${targetId} was NOT updated to status=${preservedAgentStatus}, paymentStatus=${paymentStatus}.`);
+                }
             }
         }
 
@@ -6059,7 +6002,7 @@ app.post('/api/admin/seed-bundles', async (req, res) => {
         if (!authUser) {
             return res.status(401).json({ success: false, error: 'Authentication required' });
         }
-        if (!ADMIN_EMAILS_LIST.includes(authUser.email.toLowerCase().trim())) {
+        if (!isAuthorizedAdminUser(authUser)) {
             return res.status(403).json({ success: false, error: 'Admin authorization required' });
         }
 

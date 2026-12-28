@@ -373,42 +373,8 @@ export default function AgentStore({ profile, onSelectBundle }: AgentStoreProps)
 
       setPreparedUnlockOrderId(createdOrderId);
 
-      // Belt-and-suspenders: if backend could not persist the initial pending order to Firestore,
-      // write it directly using the authenticated customer's Firestore permission (status=pending only).
-      if (!prepareData.persistedToFirestore && !prepareData.reused && auth.currentUser) {
-        try {
-          const orderRef = doc(db, 'orders', createdOrderId);
-          const existingDoc = await getDoc(orderRef).catch(() => null);
-          if (!existingDoc || !existingDoc.exists()) {
-            const clientOrderPayload = prepareData.order || {};
-            await setDoc(orderRef, {
-              ...clientOrderPayload,
-              id: createdOrderId,
-              orderId: createdOrderId,
-              reference: createdOrderId,
-              paymentReference: createdOrderId,
-              userId: auth.currentUser.uid,
-              customerId: auth.currentUser.uid,
-              email: String(prepareData.email || profile?.email || auth.currentUser.email || '').trim(),
-              phone: String(prepareData.phone || profile?.phoneNumber || '').trim(),
-              network: 'SYSTEM',
-              category: 'Agent Access',
-              serviceType: 'agent_unlock',
-              orderType: 'Agent Registration',
-              bundle: 'AGENT ACCESS UNLOCK',
-              bundleName: 'Agent Access',
-              amount: Number(prepareData.amount || priceHint),
-              status: 'pending',
-              paymentStatus: 'pending',
-              verifiedByBackend: false,
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
-          }
-        } catch (clientPersistErr) {
-          console.warn('Client fallback pending agent_unlock order write notice:', clientPersistErr);
-        }
-      }
+      // agent_unlock orders must originate strictly from server-side /api/agent-access/prepare-order.
+      // Never create agent_unlock orders directly from the browser via Firestore setDoc.
       const authoritativeGateway: PaymentGatewayChoice =
         prepareData.paymentMethod === 'moolre' ? 'moolre' : 'paystack';
       const authoritativeAmountPesewas = Number(prepareData.amountPesewas || Math.round(Number(prepareData.amount || 0) * 100));

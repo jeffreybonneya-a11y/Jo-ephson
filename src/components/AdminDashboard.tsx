@@ -45,6 +45,7 @@ import {
   isOrderSuccessfullyPaid,
 } from "@/src/lib/orderDeduplication";
 import { isOrderArchivedOrDeleted } from "@/src/lib/orderArchive";
+import { evaluateOrderPaymentGate, type PaymentGateResult } from "@/src/lib/orderPaymentGate";
 import {
   getOrderProductCategory,
   shouldShowFcDetails,
@@ -1612,6 +1613,16 @@ export default function AdminDashboard() {
     orderData?: any,
   ) => {
     if (updatingOrderIds[orderId]) return;
+    if (
+      orderData &&
+      (status === "accepted" || status === "processing" || status === "delivered" || status === "completed")
+    ) {
+      const gate = evaluateOrderPaymentGate(orderData, { orderId });
+      if (!gate.allowed) {
+        toast.error(`Action blocked (${gate.badge}): ${gate.reason}`);
+        return;
+      }
+    }
     setUpdatingOrderIds((prev) => ({ ...prev, [orderId]: true }));
     try {
       const result = await persistOrderStatusViaBackend(orderId, status, orderData);
@@ -2015,6 +2026,36 @@ export default function AdminDashboard() {
       >
         {paymentMethod || paymentProvider}
       </Badge>
+    );
+  };
+
+  const renderPaymentVerificationDetails = (record: any) => {
+    if (!record || record.type === "stream") return null;
+    const statusLower = String(record.status || "").toLowerCase().trim();
+    if (statusLower === "delivered" || statusLower === "completed") return null;
+    const gate: PaymentGateResult = evaluateOrderPaymentGate(record, { orderId: record.id });
+    if (gate.allowed) return null;
+    const isUnderpaid = gate.badge === "UNDERPAID";
+    return (
+      <div className="flex flex-col gap-0.5 mt-0.5">
+        <Badge
+          variant="outline"
+          title={gate.reason}
+          className={`w-fit font-black text-[9px] uppercase ${
+            isUnderpaid
+              ? "bg-red-50 text-red-700 border-red-300 dark:bg-red-900/30 dark:text-red-300 dark:border-red-700/60"
+              : "bg-amber-50 text-amber-700 border-amber-300 dark:bg-amber-900/20 dark:text-amber-300 dark:border-amber-700/60"
+          }`}
+        >
+          {gate.badge}
+        </Badge>
+        {(gate.expectedAmount !== null || gate.paidAmount !== null) && (
+          <span className="text-[9px] font-mono text-slate-600 dark:text-slate-300">
+            Exp: GHS {gate.expectedAmount !== null ? gate.expectedAmount.toFixed(2) : "—"}
+            {gate.paidAmount !== null ? ` • Paid: GHS ${gate.paidAmount.toFixed(2)}` : ""}
+          </span>
+        )}
+      </div>
     );
   };
 
@@ -3523,6 +3564,7 @@ export default function AdminDashboard() {
                             <div className="flex flex-col gap-1">
                               {getStatusBadge(order.status, order.paymentStatus, order.fulfillmentStatus)}
                               {renderPaymentMethodBadge(order.paymentMethod, order.payment_provider)}
+                              {renderPaymentVerificationDetails(order)}
                               {order.paymentReviewRequired && (
                                 <Badge
                                   variant="outline"
@@ -3576,77 +3618,102 @@ export default function AdminDashboard() {
                                 ) : null
                               ) : (
                                 <>
-                                  {(order.status === "pending" || order.status === "pending_verification" || order.status === "paid" || order.status === "success" || order.status === "successful" || ((order.bundle === "AGENT ACCESS UNLOCK" || order.serviceType === "agent_unlock") && (order.status === "cancelled" || order.status === "failed"))) && (
-                                    <div className="flex flex-wrap items-center justify-end gap-1.5">
-                                      <Button
-                                        size="sm"
-                                        disabled={Boolean(updatingOrderIds[order.id])}
-                                        className="h-8 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-black uppercase text-[10px] shadow-sm flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
-                                        onClick={() =>
-                                          handleUpdateOrderStatus(
-                                            order.id,
-                                            "processing",
-                                            order,
-                                          )
-                                        }
-                                      >
-                                        {updatingOrderIds[order.id] ? <Loader2 className="w-3 h-3 animate-spin" /> : <Check className="w-3 h-3" />}
-                                        Accept ✅
-                                      </Button>
-                                      <Button
-                                        size="sm"
-                                        disabled={Boolean(updatingOrderIds[order.id])}
-                                        className="h-8 px-3 rounded-xl bg-green-600 hover:bg-green-700 text-white font-black uppercase text-[10px] shadow-sm flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
-                                        onClick={() => {
-                                          if (window.confirm("Deliver this order now? 🚚")) {
-                                            handleUpdateOrderStatus(
-                                              order.id,
-                                              "delivered",
-                                              order,
-                                            );
-                                          }
-                                        }}
-                                      >
-                                        {updatingOrderIds[order.id] ? <Loader2 className="w-3 h-3 animate-spin" /> : <CheckCircle className="w-3 h-3" />}
-                                        Deliver 🚚
-                                      </Button>
-                                      <Button
-                                        size="sm"
-                                        variant="destructive"
-                                        disabled={Boolean(updatingOrderIds[order.id])}
-                                        className="h-8 px-3 rounded-xl font-black uppercase text-[10px] shadow-sm flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
-                                        onClick={() =>
-                                          handleUpdateOrderStatus(
-                                            order.id,
-                                            "declined",
-                                            order,
-                                          )
-                                        }
-                                      >
-                                        {updatingOrderIds[order.id] ? <Loader2 className="w-3 h-3 animate-spin" /> : <XCircle className="w-3 h-3" />}
-                                        Decline ❌
-                                      </Button>
-                                    </div>
-                                  )}
-                                  {(order.status === "accepted" || order.status === "processing") && (
-                                    <Button
-                                      size="sm"
-                                      disabled={Boolean(updatingOrderIds[order.id])}
-                                      className="h-9 px-4 rounded-xl bg-green-600 hover:bg-green-700 text-white font-black uppercase text-[10px] shadow-sm flex items-center gap-2 cursor-pointer disabled:opacity-60"
-                                      onClick={() => {
-                                        if (window.confirm("Deliver this order? 🚚")) {
-                                          handleUpdateOrderStatus(
-                                            order.id,
-                                            "delivered",
-                                            order,
-                                          );
-                                        }
-                                      }}
-                                    >
-                                      {updatingOrderIds[order.id] ? <Loader2 className="w-3 h-3 animate-spin" /> : <CheckCircle className="w-3 h-3" />}
-                                      Deliver 🚚
-                                    </Button>
-                                  )}
+                                  {(order.status === "pending" || order.status === "pending_verification" || order.status === "paid" || order.status === "success" || order.status === "successful" || ((order.bundle === "AGENT ACCESS UNLOCK" || order.serviceType === "agent_unlock") && (order.status === "cancelled" || order.status === "failed"))) && (() => {
+                                    const gate = evaluateOrderPaymentGate(order, { orderId: order.id });
+                                    const actionBlocked = !gate.allowed;
+                                    return (
+                                      <div className="flex flex-col items-end gap-1">
+                                        <div className="flex flex-wrap items-center justify-end gap-1.5">
+                                          <Button
+                                            size="sm"
+                                            title={actionBlocked ? gate.reason : "Accept and mark order Processing"}
+                                            disabled={Boolean(updatingOrderIds[order.id]) || actionBlocked}
+                                            className="h-8 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-black uppercase text-[10px] shadow-sm flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                                            onClick={() =>
+                                              handleUpdateOrderStatus(
+                                                order.id,
+                                                "processing",
+                                                order,
+                                              )
+                                            }
+                                          >
+                                            {updatingOrderIds[order.id] ? <Loader2 className="w-3 h-3 animate-spin" /> : <Check className="w-3 h-3" />}
+                                            Accept ✅
+                                          </Button>
+                                          <Button
+                                            size="sm"
+                                            title={actionBlocked ? gate.reason : "Deliver order now"}
+                                            disabled={Boolean(updatingOrderIds[order.id]) || actionBlocked}
+                                            className="h-8 px-3 rounded-xl bg-green-600 hover:bg-green-700 text-white font-black uppercase text-[10px] shadow-sm flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                                            onClick={() => {
+                                              if (window.confirm("Deliver this order now? 🚚")) {
+                                                handleUpdateOrderStatus(
+                                                  order.id,
+                                                  "delivered",
+                                                  order,
+                                                );
+                                              }
+                                            }}
+                                          >
+                                            {updatingOrderIds[order.id] ? <Loader2 className="w-3 h-3 animate-spin" /> : <CheckCircle className="w-3 h-3" />}
+                                            Deliver 🚚
+                                          </Button>
+                                          <Button
+                                            size="sm"
+                                            variant="destructive"
+                                            disabled={Boolean(updatingOrderIds[order.id])}
+                                            className="h-8 px-3 rounded-xl font-black uppercase text-[10px] shadow-sm flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                                            onClick={() =>
+                                              handleUpdateOrderStatus(
+                                                order.id,
+                                                "declined",
+                                                order,
+                                              )
+                                            }
+                                          >
+                                            {updatingOrderIds[order.id] ? <Loader2 className="w-3 h-3 animate-spin" /> : <XCircle className="w-3 h-3" />}
+                                            Decline ❌
+                                          </Button>
+                                        </div>
+                                        {actionBlocked && (
+                                          <span className="text-[9px] font-semibold text-red-600 dark:text-red-400 max-w-[260px] text-right leading-tight">
+                                            {gate.reason}
+                                          </span>
+                                        )}
+                                      </div>
+                                    );
+                                  })()}
+                                  {(order.status === "accepted" || order.status === "processing") && (() => {
+                                    const gate = evaluateOrderPaymentGate(order, { orderId: order.id });
+                                    const actionBlocked = !gate.allowed;
+                                    return (
+                                      <div className="flex flex-col items-end gap-1">
+                                        <Button
+                                          size="sm"
+                                          title={actionBlocked ? gate.reason : "Deliver this order"}
+                                          disabled={Boolean(updatingOrderIds[order.id]) || actionBlocked}
+                                          className="h-9 px-4 rounded-xl bg-green-600 hover:bg-green-700 text-white font-black uppercase text-[10px] shadow-sm flex items-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                                          onClick={() => {
+                                            if (window.confirm("Deliver this order? 🚚")) {
+                                              handleUpdateOrderStatus(
+                                                order.id,
+                                                "delivered",
+                                                order,
+                                              );
+                                            }
+                                          }}
+                                        >
+                                          {updatingOrderIds[order.id] ? <Loader2 className="w-3 h-3 animate-spin" /> : <CheckCircle className="w-3 h-3" />}
+                                          Deliver 🚚
+                                        </Button>
+                                        {actionBlocked && (
+                                          <span className="text-[9px] font-semibold text-red-600 dark:text-red-400 max-w-[240px] text-right leading-tight">
+                                            {gate.reason}
+                                          </span>
+                                        )}
+                                      </div>
+                                    );
+                                  })()}
                                   {order.status === "delivered" && (
                                     <div className="flex flex-col gap-1.5 items-end">
                                       <Badge className="bg-green-100 text-green-800 border-green-200 dark:bg-green-900/20 dark:text-green-400 dark:border-green-900/50 opacity-60 pointer-events-none px-3 py-1.5 rounded-xl font-black uppercase text-[10px]">
@@ -6847,81 +6914,107 @@ export default function AdminDashboard() {
                                   <div className="flex flex-col items-end gap-1">
                                     {getStatusBadge(o.status, o.paymentStatus, o.fulfillmentStatus)}
                                     {renderPaymentMethodBadge(o.paymentMethod, o.payment_provider)}
+                                    {renderPaymentVerificationDetails(o)}
                                   </div>
                                 </TableCell>
                                 <TableCell className="text-right p-4">
                                   <div className="flex justify-end gap-2">
-                                    {(o.status === "pending" || o.status === "pending_verification" || o.status === "paid" || o.status === "success" || o.status === "successful") && (
-                                      <>
-                                        <Button
-                                          size="sm"
-                                          disabled={Boolean(updatingOrderIds[o.id])}
-                                          className="h-8 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-black uppercase text-[9px] shadow-sm flex items-center gap-1 cursor-pointer disabled:opacity-60"
-                                          onClick={() =>
-                                            handleUpdateOrderStatus(
-                                              o.id,
-                                              "processing",
-                                              o,
-                                            )
-                                          }
-                                        >
-                                          {updatingOrderIds[o.id] ? <Loader2 className="w-3 h-3 animate-spin" /> : <Check className="w-3 h-3" />}
-                                          Accept ✅
-                                        </Button>
-                                        <Button
-                                          size="sm"
-                                          disabled={Boolean(updatingOrderIds[o.id])}
-                                          className="h-8 px-3 rounded-lg bg-green-600 hover:bg-green-700 text-white font-black uppercase text-[9px] shadow-sm flex items-center gap-1 cursor-pointer disabled:opacity-60"
-                                          onClick={() => {
-                                            if (window.confirm("Deliver this agent order now? 🚚")) {
-                                              handleUpdateOrderStatus(
-                                                o.id,
-                                                "delivered",
-                                                o,
-                                              );
-                                            }
-                                          }}
-                                        >
-                                          {updatingOrderIds[o.id] ? <Loader2 className="w-3 h-3 animate-spin" /> : <CheckCircle className="w-3 h-3" />}
-                                          Deliver 🚚
-                                        </Button>
-                                        <Button
-                                          size="sm"
-                                          variant="destructive"
-                                          disabled={Boolean(updatingOrderIds[o.id])}
-                                          className="h-8 px-3 rounded-lg font-black uppercase text-[9px] shadow-sm flex items-center gap-1 cursor-pointer disabled:opacity-60"
-                                          onClick={() =>
-                                            handleUpdateOrderStatus(
-                                              o.id,
-                                              "declined",
-                                              o,
-                                            )
-                                          }
-                                        >
-                                          {updatingOrderIds[o.id] ? <Loader2 className="w-3 h-3 animate-spin" /> : <XCircle className="w-3 h-3" />}
-                                          Decline ❌
-                                        </Button>
-                                      </>
-                                    )}
-                                    {(o.status === "accepted" || o.status === "processing") && (
-                                      <Button
-                                        size="sm"
-                                        disabled={Boolean(updatingOrderIds[o.id])}
-                                        className="h-8 px-3 rounded-lg bg-green-600 hover:bg-green-700 text-white font-black uppercase text-[9px] shadow-sm flex items-center gap-1 cursor-pointer disabled:opacity-60"
-                                        onClick={() => {
-                                          if (window.confirm("Deliver this order? 🚚")) {
-                                            handleUpdateOrderStatus(
-                                              o.id,
-                                              "delivered",
-                                              o,
-                                            );
-                                          }
-                                        }}
-                                      >
-                                        {updatingOrderIds[o.id] ? <Loader2 className="w-3 h-3 animate-spin" /> : <CheckCircle className="w-3 h-3" />}
-                                        Deliver 🚚
-                                      </Button>
-                                    )}
+                                    {(o.status === "pending" || o.status === "pending_verification" || o.status === "paid" || o.status === "success" || o.status === "successful") && (() => {
+                                      const gate = evaluateOrderPaymentGate(o, { orderId: o.id });
+                                      const actionBlocked = !gate.allowed;
+                                      return (
+                                        <div className="flex flex-col items-end gap-1">
+                                          <div className="flex gap-1.5">
+                                            <Button
+                                              size="sm"
+                                              title={actionBlocked ? gate.reason : "Accept and mark order Processing"}
+                                              disabled={Boolean(updatingOrderIds[o.id]) || actionBlocked}
+                                              className="h-8 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-black uppercase text-[9px] shadow-sm flex items-center gap-1 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                                              onClick={() =>
+                                                handleUpdateOrderStatus(
+                                                  o.id,
+                                                  "processing",
+                                                  o,
+                                                )
+                                              }
+                                            >
+                                              {updatingOrderIds[o.id] ? <Loader2 className="w-3 h-3 animate-spin" /> : <Check className="w-3 h-3" />}
+                                              Accept ✅
+                                            </Button>
+                                            <Button
+                                              size="sm"
+                                              title={actionBlocked ? gate.reason : "Deliver agent order now"}
+                                              disabled={Boolean(updatingOrderIds[o.id]) || actionBlocked}
+                                              className="h-8 px-3 rounded-lg bg-green-600 hover:bg-green-700 text-white font-black uppercase text-[9px] shadow-sm flex items-center gap-1 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                                              onClick={() => {
+                                                if (window.confirm("Deliver this agent order now? 🚚")) {
+                                                  handleUpdateOrderStatus(
+                                                    o.id,
+                                                    "delivered",
+                                                    o,
+                                                  );
+                                                }
+                                              }}
+                                            >
+                                              {updatingOrderIds[o.id] ? <Loader2 className="w-3 h-3 animate-spin" /> : <CheckCircle className="w-3 h-3" />}
+                                              Deliver 🚚
+                                            </Button>
+                                            <Button
+                                              size="sm"
+                                              variant="destructive"
+                                              disabled={Boolean(updatingOrderIds[o.id])}
+                                              className="h-8 px-3 rounded-lg font-black uppercase text-[9px] shadow-sm flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                                              onClick={() =>
+                                                handleUpdateOrderStatus(
+                                                  o.id,
+                                                  "declined",
+                                                  o,
+                                                )
+                                              }
+                                            >
+                                              {updatingOrderIds[o.id] ? <Loader2 className="w-3 h-3 animate-spin" /> : <XCircle className="w-3 h-3" />}
+                                              Decline ❌
+                                            </Button>
+                                          </div>
+                                          {actionBlocked && (
+                                            <span className="text-[9px] font-semibold text-red-600 dark:text-red-400 max-w-[240px] text-right leading-tight">
+                                              {gate.reason}
+                                            </span>
+                                          )}
+                                        </div>
+                                      );
+                                    })()}
+                                    {(o.status === "accepted" || o.status === "processing") && (() => {
+                                      const gate = evaluateOrderPaymentGate(o, { orderId: o.id });
+                                      const actionBlocked = !gate.allowed;
+                                      return (
+                                        <div className="flex flex-col items-end gap-1">
+                                          <Button
+                                            size="sm"
+                                            title={actionBlocked ? gate.reason : "Deliver this order"}
+                                            disabled={Boolean(updatingOrderIds[o.id]) || actionBlocked}
+                                            className="h-8 px-3 rounded-lg bg-green-600 hover:bg-green-700 text-white font-black uppercase text-[9px] shadow-sm flex items-center gap-1 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                                            onClick={() => {
+                                              if (window.confirm("Deliver this order? 🚚")) {
+                                                handleUpdateOrderStatus(
+                                                  o.id,
+                                                  "delivered",
+                                                  o,
+                                                );
+                                              }
+                                            }}
+                                          >
+                                            {updatingOrderIds[o.id] ? <Loader2 className="w-3 h-3 animate-spin" /> : <CheckCircle className="w-3 h-3" />}
+                                            Deliver 🚚
+                                          </Button>
+                                          {actionBlocked && (
+                                            <span className="text-[9px] font-semibold text-red-600 dark:text-red-400 max-w-[220px] text-right leading-tight">
+                                              {gate.reason}
+                                            </span>
+                                          )}
+                                        </div>
+                                      );
+                                    })()}
                                     {o.status !== "delivered" &&
                                       (o.bundle === "AGENT ACCESS UNLOCK" || o.serviceType === "agent_unlock") &&
                                       o.userId && (

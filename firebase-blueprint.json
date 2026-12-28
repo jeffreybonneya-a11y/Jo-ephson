@@ -311,6 +311,51 @@
         "updatedBy": { "type": "string" }
       },
       "required": ["serviceId", "serviceName", "status"]
+    },
+    "AgentCommission": {
+      "title": "Agent Commission Ledger Entry",
+      "description": "Deterministic commission ledger keyed by order ID to guarantee at-most-once atomic agent profit crediting.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "orderId": { "type": "string" },
+        "agentId": { "type": "string" },
+        "amount": { "type": "number" },
+        "amountPesewas": { "type": "number" },
+        "currency": { "type": "string", "enum": ["GHS"] },
+        "status": { "type": "string", "enum": ["credited", "reversed"] },
+        "creditCount": { "type": "number" },
+        "paymentReference": { "type": "string" },
+        "creditedAt": { "type": "string", "format": "date-time" },
+        "creditedBy": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "reversedAmount": { "type": "number" },
+        "reversedAt": { "type": "string", "format": "date-time" },
+        "reversedBy": { "type": "string" },
+        "legacyReverted": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "orderId", "agentId", "amount", "amountPesewas", "currency", "status", "creditCount", "paymentReference", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "Administrative Audit Log",
+      "description": "Immutable admin-only audit record for sensitive actions such as manual agent unlock grants and relocks.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "action": { "type": "string", "enum": ["manual_agent_unlock_grant", "manual_agent_unlock_relock"] },
+        "adminEmail": { "type": "string", "format": "email" },
+        "adminUid": { "type": "string" },
+        "targetUserId": { "type": "string" },
+        "orderId": { "type": "string" },
+        "paymentBypassed": { "type": "boolean" },
+        "previousIsAgent": { "type": "boolean" },
+        "newIsAgent": { "type": "boolean" },
+        "previousOrderStatus": { "type": "string" },
+        "newOrderStatus": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "action", "adminEmail", "adminUid", "targetUserId", "orderId", "paymentBypassed", "previousIsAgent", "newIsAgent", "previousOrderStatus", "newOrderStatus", "createdAt"]
     }
   },
   "firestore": {
@@ -381,6 +426,14 @@
     "/service_status/{statusId}": {
       "schema": "ServiceStatus",
       "description": "Real-time service availability status documents."
+    },
+    "/agent_commissions/{orderId}": {
+      "schema": "AgentCommission",
+      "description": "Deterministic commission ledger keyed by order ID."
+    },
+    "/audit_logs/{logId}": {
+      "schema": "AuditLog",
+      "description": "Immutable admin-only audit trail for manual agent unlock actions."
     }
   }
 }

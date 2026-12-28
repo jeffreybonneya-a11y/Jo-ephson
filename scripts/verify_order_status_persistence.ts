@@ -38,16 +38,15 @@ async function runTests() {
   let forceErrorMessage = 'Simulated Firestore PERMISSION_DENIED / network failure';
 
   const origGetDoc = serverAdminOrderOps.getDoc;
-  const origPatchDoc = serverAdminOrderOps.patchDoc;
-  const origIncrementProfit = serverAdminOrderOps.incrementAgentProfit;
+  const origCommitAtomic = serverAdminOrderOps.commitAtomic;
   const origVerifyToken = serverAuthOps.verifyIdToken;
 
   serverAuthOps.verifyIdToken = async (token: string) => {
     if (token === 'valid-admin-token') {
-      return { uid: 'admin-uid-1', email: 'jeffreybonneya@gmail.com', phone_number: '' } as any;
+      return { uid: 'admin-uid-1', email: 'jeffreybonneya@gmail.com', email_verified: true, phone_number: '' } as any;
     }
     if (token === 'non-admin-token') {
-      return { uid: 'user-uid-1', email: 'customer@example.com', phone_number: '' } as any;
+      return { uid: 'user-uid-1', email: 'customer@example.com', email_verified: true, phone_number: '' } as any;
     }
     throw new Error('Invalid token');
   };
@@ -66,58 +65,59 @@ async function runTests() {
     };
   };
 
-  serverAdminOrderOps.patchDoc = async (
-    collectionName: string,
-    docId: string,
-    updates: Record<string, any>,
-    _idToken: string,
-    expectedUpdateTime?: string
-  ) => {
+  serverAdminOrderOps.commitAtomic = async (ops) => {
     if (forceNextPatchFailure) {
       forceNextPatchFailure = false;
       const err: any = new Error(forceErrorMessage);
       err.httpStatus = 500;
       throw err;
     }
-    const col = mockDb[collectionName];
-    if (!col || !col.has(docId)) {
-      const err: any = new Error(`Document ${collectionName}/${docId} does not exist`);
-      err.httpStatus = 404;
-      throw err;
-    }
-    const existing = col.get(docId)!;
-    if (expectedUpdateTime && existing.updateTime !== expectedUpdateTime) {
-      const err: any = new Error('Precondition failed: updateTime mismatch');
-      err.httpStatus = 409;
-      throw err;
-    }
-    const normalizedUpdates: Record<string, any> = {};
-    for (const [k, v] of Object.entries(updates)) {
-      if (v && typeof v === 'object' && v.__firestoreTimestamp) {
-        normalizedUpdates[k] = v.__firestoreTimestamp;
-      } else {
-        normalizedUpdates[k] = v;
+    const normalize = (data: Record<string, any>) => {
+      const out: Record<string, any> = {};
+      for (const [k, v] of Object.entries(data)) {
+        out[k] = v && typeof v === 'object' && v.__firestoreTimestamp ? v.__firestoreTimestamp : v;
+      }
+      return out;
+    };
+    for (const op of ops) {
+      if (!mockDb[op.collection]) mockDb[op.collection] = new Map();
+      const col = mockDb[op.collection];
+      const existing = col.get(op.docId);
+      const nextUpdateTime = `2026-11-30T16:00:${String(seq++).padStart(2, '0')}Z`;
+      if (op.type === 'create') {
+        if (existing) {
+          const err: any = new Error(`ALREADY_EXISTS: ${op.collection}/${op.docId}`);
+          err.httpStatus = 409;
+          throw err;
+        }
+        col.set(op.docId, { data: normalize(op.data), updateTime: nextUpdateTime });
+      } else if (op.type === 'update') {
+        if (!existing) {
+          const err: any = new Error(`Document ${op.collection}/${op.docId} does not exist`);
+          err.httpStatus = 404;
+          throw err;
+        }
+        if (op.expectedUpdateTime && existing.updateTime !== op.expectedUpdateTime) {
+          const err: any = new Error('Precondition failed: updateTime mismatch');
+          err.httpStatus = 409;
+          throw err;
+        }
+        col.set(op.docId, { data: { ...existing.data, ...normalize(op.data) }, updateTime: nextUpdateTime });
+      } else if (op.type === 'upsert') {
+        col.set(op.docId, {
+          data: { ...(existing?.data || {}), ...normalize(op.data) },
+          updateTime: nextUpdateTime,
+        });
+      } else if (op.type === 'increment') {
+        if (!existing) {
+          const err: any = new Error(`Document ${op.collection}/${op.docId} does not exist`);
+          err.httpStatus = 404;
+          throw err;
+        }
+        existing.data[op.field] = Number(existing.data[op.field] || 0) + Number(op.delta);
+        existing.updateTime = nextUpdateTime;
       }
     }
-    const nextData = { ...existing.data, ...normalizedUpdates };
-    const nextUpdateTime = `2026-11-30T16:00:${String(seq++).padStart(2, '0')}Z`;
-    col.set(docId, { data: nextData, updateTime: nextUpdateTime });
-    return {
-      id: docId,
-      data: JSON.parse(JSON.stringify(nextData)),
-      updateTime: nextUpdateTime,
-    };
-  };
-
-  serverAdminOrderOps.incrementAgentProfit = async (agentId: string, deltaAmount: number) => {
-    const agentEntry = mockDb.agents.get(agentId);
-    if (!agentEntry) {
-      const err: any = new Error(`Agent ${agentId} not found`);
-      err.httpStatus = 404;
-      throw err;
-    }
-    agentEntry.data.profit_balance = Number(agentEntry.data.profit_balance || 0) + Number(deltaAmount);
-    agentEntry.updateTime = `2026-11-30T16:00:${String(seq++).padStart(2, '0')}Z`;
   };
 
   // Start temporary test HTTP server wrapping the real server.ts Express app
@@ -403,8 +403,7 @@ async function runTests() {
       fs.unlinkSync(ledgerFile);
     }
     serverAdminOrderOps.getDoc = origGetDoc;
-    serverAdminOrderOps.patchDoc = origPatchDoc;
-    serverAdminOrderOps.incrementAgentProfit = origIncrementProfit;
+    serverAdminOrderOps.commitAtomic = origCommitAtomic;
     serverAuthOps.verifyIdToken = origVerifyToken;
     testServer.close();
   }

@@ -696,7 +696,7 @@ async function main() {
         assert.equal(parsed.seconds, orig.seconds, `seconds mismatch for ${formatted}`);
         assert.equal(parsed.nanoseconds, orig.nanoseconds, `nanoseconds mismatch for ${formatted}`);
       }
-      assert.equal(typeof serverAdminOrderOps.patchDoc, 'function');
+      assert.equal(typeof serverAdminOrderOps.commitAtomic, 'function');
     });
 
     await check('Admin accept (processing) and delete are never overwritten or resurrected by Moolre', async () => {

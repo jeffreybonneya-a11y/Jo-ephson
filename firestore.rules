@@ -38,11 +38,56 @@ service cloud.firestore {
 
     function isAdmin() {
       return isAuthenticated() &&
+             ("email_verified" in request.auth.token && request.auth.token.email_verified == true) &&
              ("email" in request.auth.token && (
                (request.auth.token.email.lower() == "kingjdeals@gmail.com") ||
                (request.auth.token.email.lower() == "jeffreybonneya@gmail.com") ||
                (request.auth.token.email.lower() == "emmagyapong62@gmail.com")
              ));
+    }
+
+    function isAgentUnlockOrderPayload(data) {
+      return (data.get('serviceType', '') is string && data.get('serviceType', '').lower() == 'agent_unlock') ||
+             (data.get('bundle', '') is string && data.get('bundle', '').upper() == 'AGENT ACCESS UNLOCK') ||
+             (data.get('orderType', '') is string && data.get('orderType', '').lower() == 'agent registration');
+    }
+
+    function isValidAgentCommission(data) {
+      return data.keys().hasAll(['id', 'orderId', 'agentId', 'amount', 'amountPesewas', 'currency', 'status', 'creditCount', 'paymentReference', 'updatedAt']) &&
+             data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
+             data.orderId is string && data.orderId == data.id &&
+             data.agentId is string && data.agentId.size() > 0 && data.agentId.size() <= 128 &&
+             data.amount is number && data.amount > 0 &&
+             data.amountPesewas is number && data.amountPesewas > 0 &&
+             data.currency is string && data.currency == 'GHS' &&
+             data.status in ['credited', 'reversed'] &&
+             data.creditCount is number && data.creditCount >= 1 &&
+             data.paymentReference is string &&
+             data.updatedAt is timestamp &&
+             (!('creditedAt' in data) || data.creditedAt is timestamp) &&
+             (!('creditedBy' in data) || data.creditedBy is string) &&
+             (!('createdAt' in data) || data.createdAt is timestamp) &&
+             (!('reversedAmount' in data) || data.reversedAmount is number) &&
+             (!('reversedAt' in data) || data.reversedAt is timestamp) &&
+             (!('reversedBy' in data) || data.reversedBy is string) &&
+             (!('legacyReverted' in data) || data.legacyReverted is bool);
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['id', 'action', 'adminEmail', 'adminUid', 'targetUserId', 'orderId', 'paymentBypassed', 'previousIsAgent', 'newIsAgent', 'previousOrderStatus', 'newOrderStatus', 'createdAt']) &&
+             data.keys().hasOnly(['id', 'action', 'adminEmail', 'adminUid', 'targetUserId', 'orderId', 'paymentBypassed', 'previousIsAgent', 'newIsAgent', 'previousOrderStatus', 'newOrderStatus', 'createdAt']) &&
+             data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
+             data.action in ['manual_agent_unlock_grant', 'manual_agent_unlock_relock'] &&
+             data.adminEmail is string && isValidEmail(data.adminEmail) &&
+             data.adminUid is string && data.adminUid.size() <= 128 &&
+             data.targetUserId is string && data.targetUserId.size() > 0 && data.targetUserId.size() <= 128 &&
+             data.orderId is string && data.orderId.size() > 0 && data.orderId.size() <= 128 &&
+             data.paymentBypassed is bool &&
+             data.previousIsAgent is bool &&
+             data.newIsAgent is bool &&
+             data.previousOrderStatus is string && data.previousOrderStatus.size() <= 64 &&
+             data.newOrderStatus is string && data.newOrderStatus.size() <= 64 &&
+             data.createdAt is timestamp;
     }
 
     function isOwner(userId) {
@@ -298,6 +343,8 @@ service cloud.firestore {
         request.resource.data.get('verifiedByBackend', false) == false &&
         request.resource.data.get('profitAwarded', false) == false &&
         request.resource.data.get('profit_credited', false) == false &&
+        !isAgentUnlockOrderPayload(request.resource.data) &&
+        !('amountPaid' in request.resource.data) &&
         (
           (!isAuthenticated() && request.resource.data.get('userId', '').matches('^guest_.*')) ||
           (isAuthenticated() && (
@@ -412,6 +459,20 @@ service cloud.firestore {
         request.resource.data.get('profit_credited', false) == false
       );
       allow update, delete: if isAdmin();
+    }
+
+    match /agent_commissions/{orderId} {
+      allow get: if isValidId(orderId) && (isAdmin() || (isAuthenticated() && resource.data.agentId == request.auth.uid));
+      allow list: if isAdmin() || (isAuthenticated() && resource.data.agentId == request.auth.uid);
+      allow create, update: if isValidId(orderId) && isAdmin() && isValidAgentCommission(request.resource.data);
+      allow delete: if false;
+    }
+
+    match /audit_logs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(logId) && isAdmin() && isValidAuditLog(request.resource.data);
+      allow update, delete: if false;
     }
 
     match /profit_requests/{requestId} {
