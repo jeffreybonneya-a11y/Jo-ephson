@@ -276,12 +276,25 @@ export interface PaystackAutoConfirmAdapter {
     existingOrder: any | null
   ) => Promise<void>;
   creditReferralIfEligible?: (orderId: string, existingOrder: any) => Promise<void>;
+  isDeletedOrder?: (keys: string[]) => Promise<boolean> | boolean;
+  recordUnmatchedPayment?: (params: {
+    orderId: string;
+    reference: string;
+    amountPaidGhs: number | null;
+    paidPesewas: number | null;
+    currency: string;
+    paymentTimestamp: string;
+    gatewayData: any;
+    source: 'webhook' | 'reconciler';
+    reason: string;
+  }) => Promise<void>;
 }
 
 export type WebhookProcessOutcome =
   | 'confirmed'
   | 'already_confirmed'
   | 'requires_review'
+  | 'unmatched_deleted_order'
   | 'kept_pending'
   | 'failed'
   | 'ignored';
@@ -312,6 +325,64 @@ export async function processPaystackWebhookEvent(params: {
   const resolved = await adapter.resolveOrder(reference);
   const resolvedId = resolved.docId || reference;
   const existingOrder = resolved.data;
+
+  const candidateKeys = Array.from(
+    new Set(
+      [
+        reference,
+        resolvedId,
+        String(existingOrder?.id || '').trim(),
+        String(existingOrder?.orderId || '').trim(),
+        String(existingOrder?.reference || '').trim(),
+        String(existingOrder?.paymentReference || '').trim(),
+        String(existingOrder?.paystackReference || '').trim(),
+      ].filter(Boolean)
+    )
+  );
+
+  // Guard: If this order was permanently deleted, NEVER recreate it, deliver it, or credit commission.
+  // If Paystack reports a successful payment for it, record it in unmatched_payments for admin review.
+  if (adapter.isDeletedOrder && (await adapter.isDeletedOrder(candidateKeys))) {
+    if (event === 'charge.success' && (gatewayStatus === 'success' || gatewayStatus === 'paid')) {
+      const paidPesewasRaw = Number(data?.amount);
+      const validPaidPesewas =
+        Number.isFinite(paidPesewasRaw) && paidPesewasRaw > 0
+          ? Math.round(paidPesewasRaw)
+          : null;
+      const amountPaidGhs = validPaidPesewas === null ? null : validPaidPesewas / 100;
+      const rawCurrency = String(data?.currency || 'GHS').trim().toUpperCase() || 'GHS';
+      const paymentTimestamp = String(data?.paid_at || data?.paidAt || new Date().toISOString());
+
+      if (adapter.recordUnmatchedPayment) {
+        await adapter.recordUnmatchedPayment({
+          orderId: resolvedId,
+          reference,
+          amountPaidGhs,
+          paidPesewas: validPaidPesewas,
+          currency: rawCurrency,
+          paymentTimestamp,
+          gatewayData: data,
+          source,
+          reason: 'paid_after_deleted',
+        });
+      }
+
+      return {
+        statusCode: 200,
+        outcome: 'unmatched_deleted_order',
+        orderId: resolvedId,
+        reviewReason: 'paid_after_deleted',
+        message: 'Order was permanently deleted; successful payment recorded for administrative review without recreating the order.',
+      };
+    }
+
+    return {
+      statusCode: 200,
+      outcome: 'ignored',
+      orderId: resolvedId,
+      message: 'Order was permanently deleted; ignoring non-success event.',
+    };
+  }
 
   if (existingOrder && isArchivedOrder(existingOrder)) {
     return { statusCode: 200, outcome: 'ignored', orderId: resolvedId, message: 'Order archived' };
@@ -547,6 +618,14 @@ export async function reconcilePendingPaystackOrders(params: {
 
     const refToCheck = String(item.paymentReference || item.id).trim();
     if (!refToCheck) {
+      summary.skipped += 1;
+      continue;
+    }
+
+    if (
+      adapter.isDeletedOrder &&
+      (await adapter.isDeletedOrder(Array.from(new Set([item.id, refToCheck].filter(Boolean)))))
+    ) {
       summary.skipped += 1;
       continue;
     }

@@ -44,7 +44,11 @@ import {
   isFcOrCoinsOrder,
   isOrderSuccessfullyPaid,
 } from "@/src/lib/orderDeduplication";
-import { isOrderArchivedOrDeleted } from "@/src/lib/orderArchive";
+import {
+  isOrderArchivedOrDeleted,
+  evaluateOrderDeletionEligibility,
+  type OrderDeletionEligibility,
+} from "@/src/lib/orderArchive";
 import { evaluateOrderPaymentGate, type PaymentGateResult } from "@/src/lib/orderPaymentGate";
 import {
   getOrderProductCategory,
@@ -76,6 +80,14 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import {
   Trash2,
   Check,
@@ -272,6 +284,16 @@ export default function AdminDashboard() {
   const [deletingOrderIds, setDeletingOrderIds] = useState<Record<string, boolean>>({});
   const deletingOrderIdsRef = React.useRef<Set<string>>(new Set());
   const recentlyDeletedOrArchivedIdsRef = React.useRef<Set<string>>(new Set());
+  const [deleteDialogState, setDeleteDialogState] = useState<{
+    order: any;
+    contextLabel: string;
+    targetDocId: string;
+    requestedOrderId: string;
+    eligibility: OrderDeletionEligibility;
+    serverBlockReason?: string;
+  } | null>(null);
+  const [isConfirmingOrderDelete, setIsConfirmingOrderDelete] = useState(false);
+  const [unmatchedPayments, setUnmatchedPayments] = useState<any[]>([]);
   const rawOrdersRef = React.useRef<any[]>([]);
   rawOrdersRef.current = rawAllOrders;
   const hasLoadedOrdersSnapshotRef = React.useRef(false);
@@ -615,6 +637,29 @@ export default function AdminDashboard() {
           }
         );
 
+    // 8b. Listen for Unmatched Payments requiring admin review (bounded, sorted client-side)
+    const unsubUnmatchedPayments = quotaBlocked
+      ? noop
+      : onSnapshot(
+          query(collection(db, "unmatched_payments"), limit(50)),
+          (snapshot) => {
+            const list = snapshot.docs
+              .map((d) => ({
+                id: d.id,
+                ...d.data(),
+              }))
+              .sort((a: any, b: any) => {
+                const aMs = getCustomerTimestampMillis(a.detectedAt || a.createdAtIso || a.updatedAt);
+                const bMs = getCustomerTimestampMillis(b.detectedAt || b.createdAtIso || b.updatedAt);
+                return bMs - aMs;
+              });
+            setUnmatchedPayments(list);
+          },
+          (err: any) => {
+            logFirestoreNotice("[Admin Unmatched Payments]", err);
+          }
+        );
+
     // 9. Listen for Results Checker Settings (shared cache)
     const unsubResultsChecker = subscribePublicSetting(
       "results_checker",
@@ -798,6 +843,7 @@ export default function AdminDashboard() {
       unsubComplaints();
       unsubAgents();
       unsubProfitRequests();
+      unsubUnmatchedPayments();
       unsubResultsChecker();
       unsubFreeData();
       unsubReferralPromo();
@@ -1011,47 +1057,8 @@ export default function AdminDashboard() {
         );
       }
 
-      const missingOrders: any[] = Array.isArray(data.missingOrders) ? data.missingOrders : [];
-      for (const m of missingOrders) {
-        if (!m?.orderId || !m?.orderData) continue;
-        if (
-          recentlyDeletedOrArchivedIdsRef.current.has(String(m.orderId)) ||
-          isOrderArchivedOrDeleted(m.orderData)
-        ) {
-          continue;
-        }
-        // CRITICAL: Never overwrite an existing Firestore order doc with cached server ledger data
-        const existingOrderDoc = await getDoc(doc(db, "orders", m.orderId)).catch(() => null);
-        if (existingOrderDoc && existingOrderDoc.exists()) continue;
-
-        const { createdAt, updatedAt, ...restOrderData } = m.orderData;
-        const createdMs = getCustomerTimestampMillis(createdAt);
-        await setDoc(
-          doc(db, "orders", m.orderId),
-          {
-            ...restOrderData,
-            createdAt: createdMs > 0 ? Timestamp.fromMillis(createdMs) : serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          },
-          { merge: true }
-        );
-
-        if (m.agentOrderData) {
-          const existingAgentDoc = await getDoc(doc(db, "agent_orders", m.orderId)).catch(() => null);
-          if (!existingAgentDoc || !existingAgentDoc.exists()) {
-            const { created_at, ...restAgentData } = m.agentOrderData;
-            const agentCreatedMs = getCustomerTimestampMillis(created_at);
-            await setDoc(
-              doc(db, "agent_orders", m.orderId),
-              {
-                ...restAgentData,
-                created_at: agentCreatedMs > 0 ? Timestamp.fromMillis(agentCreatedMs) : serverTimestamp(),
-              },
-              { merge: true }
-            ).catch(() => {});
-          }
-        }
-      }
+      // Durable deletion protection: never recreate deleted Firestore orders from cached server ledger data.
+      // (Server sync-payments also no longer returns missingOrders.)
     } catch (syncErr) {
       console.warn("Notice: pending payment sync skipped:", syncErr);
     } finally {
@@ -1768,7 +1775,7 @@ export default function AdminDashboard() {
     }
   };
 
-  const handleDeleteOrder = async (orderOrId: any, contextLabel = "order") => {
+  const handleDeleteOrder = (orderOrId: any, contextLabel = "order") => {
     const targetDocId = String(
       typeof orderOrId === "string"
         ? orderOrId
@@ -1789,10 +1796,39 @@ export default function AdminDashboard() {
       return;
     }
 
-    const confirmDelete = window.confirm(
-      `Royal Command: Remove this ${contextLabel}? Orders with payment, fulfillment, or commission records will be archived safely so financial history stays intact.`
-    );
-    if (!confirmDelete) return;
+    const orderObj =
+      typeof orderOrId === "object" && orderOrId !== null
+        ? orderOrId
+        : rawOrdersRef.current.find(
+            (o) =>
+              String(o?.firestoreDocId || o?.id || "").trim() === targetDocId ||
+              String(o?.id || "").trim() === requestedOrderId
+          ) || { id: requestedOrderId, firestoreDocId: targetDocId };
+
+    const eligibility = evaluateOrderDeletionEligibility(orderObj, null, {
+      docId: targetDocId,
+    });
+
+    setDeleteDialogState({
+      order: orderObj,
+      contextLabel,
+      targetDocId,
+      requestedOrderId,
+      eligibility,
+    });
+  };
+
+  const confirmPermanentOrderDelete = async () => {
+    if (!deleteDialogState || isConfirmingOrderDelete) return;
+    const { targetDocId, requestedOrderId, contextLabel, eligibility } = deleteDialogState;
+
+    if (!eligibility.eligible || deleteDialogState.serverBlockReason) {
+      return;
+    }
+
+    if (deletingOrderIdsRef.current.has(targetDocId) || deletingOrderIds[targetDocId]) {
+      return;
+    }
 
     const currentUser = auth.currentUser;
     if (!currentUser) {
@@ -1800,6 +1836,7 @@ export default function AdminDashboard() {
       return;
     }
 
+    setIsConfirmingOrderDelete(true);
     deletingOrderIdsRef.current.add(targetDocId);
     setDeletingOrderIds((prev) => ({ ...prev, [targetDocId]: true }));
 
@@ -1819,8 +1856,23 @@ export default function AdminDashboard() {
       });
 
       const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.success || !data?.confirmed) {
-        throw new Error(data?.error || `Server rejected deletion (HTTP ${res.status}). Order was not removed.`);
+
+      if (res.status === 409 && data?.blocked) {
+        const blockMsg =
+          data?.error ||
+          "This order is protected and cannot be permanently deleted.";
+        setDeleteDialogState((prev) =>
+          prev ? { ...prev, serverBlockReason: blockMsg } : null
+        );
+        toast.error(blockMsg);
+        return;
+      }
+
+      if (!res.ok || !data?.success || !data?.confirmed || !data?.deleted) {
+        throw new Error(
+          data?.error ||
+            `Server rejected deletion (HTTP ${res.status}). Order was not removed.`
+        );
       }
 
       const confirmedKeys = [
@@ -1829,50 +1881,43 @@ export default function AdminDashboard() {
         String(data.firestoreDocId || "").trim(),
         String(data.orderId || "").trim(),
         String(data.agentOrderDocId || "").trim(),
+        String(deleteDialogState.order?.paymentReference || "").trim(),
+        String(deleteDialogState.order?.paystackReference || "").trim(),
       ].filter(Boolean);
       for (const k of confirmedKeys) {
         recentlyDeletedOrArchivedIdsRef.current.add(k);
       }
 
-      const isArchivedAction =
-        data.action === "archived" || data.action === "already_archived" || Boolean(data.archived);
-
-      // Update local UI strictly AFTER backend confirmation
+      // Update local UI strictly AFTER confirmed database deletion
       setRawAllOrders((prev) => {
-        const next = isArchivedAction
-          ? prev.map((item) =>
-              confirmedKeys.includes(String(item?.id || ""))
-                ? {
-                    ...item,
-                    isArchived: true,
-                    archived: true,
-                    isDeleted: true,
-                    deleted: true,
-                    archiveStatus: "archived",
-                    deletionMode: "archived",
-                    archivedAtIso: data.auditEntry?.timestampIso || new Date().toISOString(),
-                    archivedBy: data.auditEntry?.actorEmail || currentUser.email || "",
-                  }
-                : item
-            )
-          : prev.filter((item) => !confirmedKeys.includes(String(item?.id || "")));
+        const next = prev.filter(
+          (item) =>
+            !confirmedKeys.includes(String(item?.firestoreDocId || "").trim()) &&
+            !confirmedKeys.includes(String(item?.id || "").trim())
+        );
         rawOrdersRef.current = next;
         return next;
       });
-      setOrders((prev) => prev.filter((item) => !confirmedKeys.includes(String(item?.id || ""))));
+      setOrders((prev) =>
+        prev.filter(
+          (item) =>
+            !confirmedKeys.includes(String(item?.firestoreDocId || "").trim()) &&
+            !confirmedKeys.includes(String(item?.id || "").trim())
+        )
+      );
 
-      if (data.action === "already_archived") {
-        toast.success("Order was already archived. Financial records remain preserved.");
-      } else if (data.action === "archived") {
-        toast.success("Order archived safely — payment & commission records preserved.");
-      } else if (data.action === "already_deleted") {
-        toast.success("Order was already deleted.");
+      setDeleteDialogState(null);
+      if (data.action === "already_deleted") {
+        toast.success("Order was already permanently deleted.");
       } else {
-        toast.success("Order deleted permanently.");
+        toast.success("Order permanently deleted.");
       }
     } catch (error: any) {
-      toast.error(`Delete failed: ${error?.message || "Could not remove order. Please try again."}`);
+      toast.error(
+        `Delete failed: ${error?.message || "Could not permanently delete order. Please try again."}`
+      );
     } finally {
+      setIsConfirmingOrderDelete(false);
       deletingOrderIdsRef.current.delete(targetDocId);
       setDeletingOrderIds((prev) => {
         const next = { ...prev };
@@ -7111,6 +7156,70 @@ export default function AdminDashboard() {
 
                 {/* 4. Delete Agent Orders Tab Content */}
                 <TabsContent value="delete" className="outline-none">
+                  {/* Unmatched Delayed Payments Review Panel */}
+                  {unmatchedPayments.length > 0 && (
+                    <div className="mb-6 p-5 rounded-2xl bg-red-50 dark:bg-red-950/30 border-2 border-red-300 dark:border-red-800 space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <AlertTriangle className="w-5 h-5 text-red-600 dark:text-red-400" />
+                          <h4 className="font-black text-sm uppercase text-red-700 dark:text-red-300 tracking-wide">
+                            Unmatched Payments Requiring Review ({unmatchedPayments.length})
+                          </h4>
+                        </div>
+                        <Badge variant="destructive" className="text-[10px] font-bold uppercase">
+                          Manual Review
+                        </Badge>
+                      </div>
+                      <p className="text-xs text-red-700/90 dark:text-red-200/90">
+                        Successful Paystack payments arrived for previously deleted orders. No order was recreated, delivered, or credited with commission. Review and refund or fulfill manually.
+                      </p>
+                      <div className="overflow-x-auto rounded-xl border border-red-200 dark:border-red-900 bg-white dark:bg-slate-950">
+                        <Table>
+                          <TableHeader>
+                            <TableRow>
+                              <TableHead className="text-[10px] font-bold uppercase">Reference</TableHead>
+                              <TableHead className="text-[10px] font-bold uppercase">Deleted Order ID</TableHead>
+                              <TableHead className="text-[10px] font-bold uppercase">Amount</TableHead>
+                              <TableHead className="text-[10px] font-bold uppercase">Customer</TableHead>
+                              <TableHead className="text-[10px] font-bold uppercase">Source / Reason</TableHead>
+                              <TableHead className="text-[10px] font-bold uppercase">Status</TableHead>
+                            </TableRow>
+                          </TableHeader>
+                          <TableBody>
+                            {unmatchedPayments.map((p: any) => (
+                              <TableRow key={p.id}>
+                                <TableCell className="font-mono text-xs font-bold">
+                                  {p.paymentReference || p.id}
+                                </TableCell>
+                                <TableCell className="font-mono text-xs">
+                                  {p.orderId || "—"}
+                                </TableCell>
+                                <TableCell className="font-mono text-xs font-bold text-red-700 dark:text-red-300">
+                                  {p.currency || "GHS"} {Number(p.amountPaid || 0).toFixed(2)}
+                                </TableCell>
+                                <TableCell className="text-xs">
+                                  <div>{p.customerEmail || "—"}</div>
+                                  {p.customerPhone && (
+                                    <div className="text-[10px] text-slate-500 font-mono">{p.customerPhone}</div>
+                                  )}
+                                </TableCell>
+                                <TableCell className="text-xs">
+                                  <div className="font-semibold">{p.source || "paystack"}</div>
+                                  <div className="text-[10px] text-slate-500">{p.reason || "paid_after_deleted"}</div>
+                                </TableCell>
+                                <TableCell>
+                                  <Badge variant="outline" className="text-[10px] uppercase font-bold">
+                                    {p.status || "requires_review"}
+                                  </Badge>
+                                </TableCell>
+                              </TableRow>
+                            ))}
+                          </TableBody>
+                        </Table>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Duplicate Orders Cleanup Center Card */}
                   <div className="mb-6 p-5 rounded-2xl bg-gradient-to-r from-amber-500/10 via-red-500/10 to-purple-500/10 border-2 border-amber-500/30 dark:border-amber-500/20 flex flex-col md:flex-row items-start md:items-center justify-between gap-4 shadow-sm">
                     <div className="space-y-1">
@@ -7660,6 +7769,125 @@ export default function AdminDashboard() {
           )}
         </TabsContent>
       </Tabs>
+
+      {/* In-App Permanent Order Deletion Confirmation / Protection Modal */}
+      <Dialog
+        open={Boolean(deleteDialogState)}
+        onOpenChange={(open) => {
+          if (!open && !isConfirmingOrderDelete) {
+            setDeleteDialogState(null);
+          }
+        }}
+      >
+        <DialogContent className="sm:max-w-md" showCloseButton={!isConfirmingOrderDelete}>
+          {deleteDialogState &&
+            (() => {
+              const isBlocked =
+                !deleteDialogState.eligibility.eligible ||
+                Boolean(deleteDialogState.serverBlockReason);
+              const blockReason =
+                deleteDialogState.serverBlockReason ||
+                deleteDialogState.eligibility.reason;
+              const ord = deleteDialogState.order || {};
+              const displayAmount = Number(ord.amount ?? ord.price ?? ord.totalAmount ?? 0);
+
+              return (
+                <>
+                  <DialogHeader>
+                    <DialogTitle className={isBlocked ? "text-amber-600 dark:text-amber-400 flex items-center gap-2" : "text-destructive flex items-center gap-2"}>
+                      <AlertTriangle className="w-5 h-5 shrink-0" />
+                      {isBlocked ? "Order cannot be deleted" : "Permanently delete this order?"}
+                    </DialogTitle>
+                    <DialogDescription>
+                      {isBlocked
+                        ? blockReason
+                        : "This action cannot be undone. The eligible order will be permanently removed from the database."}
+                    </DialogDescription>
+                  </DialogHeader>
+
+                  <div className="rounded-lg border bg-muted/40 p-3 text-xs space-y-1.5">
+                    <div className="flex justify-between gap-3">
+                      <span className="text-muted-foreground">Order ID</span>
+                      <span className="font-mono font-semibold break-all text-right">
+                        {deleteDialogState.requestedOrderId}
+                      </span>
+                    </div>
+                    {ord.network && (
+                      <div className="flex justify-between gap-3">
+                        <span className="text-muted-foreground">Network</span>
+                        <span className="font-semibold">{ord.network}</span>
+                      </div>
+                    )}
+                    {ord.bundle && (
+                      <div className="flex justify-between gap-3">
+                        <span className="text-muted-foreground">Bundle</span>
+                        <span className="font-semibold text-right">{ord.bundle}</span>
+                      </div>
+                    )}
+                    {Number.isFinite(displayAmount) && displayAmount > 0 && (
+                      <div className="flex justify-between gap-3">
+                        <span className="text-muted-foreground">Amount</span>
+                        <span className="font-mono font-semibold">GHS {displayAmount.toFixed(2)}</span>
+                      </div>
+                    )}
+                    <div className="flex justify-between gap-3">
+                      <span className="text-muted-foreground">Order Status</span>
+                      <span className="font-semibold capitalize">{String(ord.status || "pending")}</span>
+                    </div>
+                    <div className="flex justify-between gap-3">
+                      <span className="text-muted-foreground">Payment Status</span>
+                      <span className="font-semibold capitalize">{String(ord.paymentStatus || "unverified")}</span>
+                    </div>
+                  </div>
+
+                  {!isBlocked && (
+                    <p className="text-xs text-muted-foreground">
+                      Reason eligible: {deleteDialogState.eligibility.reason}
+                    </p>
+                  )}
+
+                  <DialogFooter>
+                    {isBlocked ? (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        onClick={() => setDeleteDialogState(null)}
+                      >
+                        Close
+                      </Button>
+                    ) : (
+                      <>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          disabled={isConfirmingOrderDelete}
+                          onClick={() => setDeleteDialogState(null)}
+                        >
+                          Cancel
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="destructive"
+                          disabled={isConfirmingOrderDelete}
+                          onClick={confirmPermanentOrderDelete}
+                        >
+                          {isConfirmingOrderDelete ? (
+                            <>
+                              <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                              Deleting...
+                            </>
+                          ) : (
+                            "Permanently Delete"
+                          )}
+                        </Button>
+                      </>
+                    )}
+                  </DialogFooter>
+                </>
+              );
+            })()}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

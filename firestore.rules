@@ -90,6 +90,45 @@ service cloud.firestore {
              data.createdAt is timestamp;
     }
 
+    function isValidDeletedOrderTombstone(data, orderId) {
+      return data.keys().hasAll(['id', 'orderId', 'firestoreDocId', 'tombstoneKeys', 'deletedBy', 'deletedByUid', 'reason', 'deletedAt', 'deletedAtIso']) &&
+             data.keys().hasOnly(['id', 'orderId', 'firestoreDocId', 'tombstoneKeys', 'deletedBy', 'deletedByUid', 'reason', 'previousStatus', 'previousPaymentStatus', 'deletedAt', 'deletedAtIso']) &&
+             data.id is string && data.id == orderId && data.id.size() > 0 && data.id.size() <= 128 &&
+             data.orderId is string && data.orderId.size() > 0 && data.orderId.size() <= 128 &&
+             data.firestoreDocId is string && data.firestoreDocId.size() > 0 && data.firestoreDocId.size() <= 128 &&
+             data.tombstoneKeys is list && data.tombstoneKeys.size() > 0 && data.tombstoneKeys.size() <= 20 && data.tombstoneKeys[0] is string &&
+             data.deletedBy is string && data.deletedBy.size() <= 200 &&
+             data.deletedByUid is string && data.deletedByUid.size() <= 128 &&
+             data.reason is string && data.reason.size() <= 200 &&
+             (!('previousStatus' in data) || (data.previousStatus is string && data.previousStatus.size() <= 64)) &&
+             (!('previousPaymentStatus' in data) || (data.previousPaymentStatus is string && data.previousPaymentStatus.size() <= 64)) &&
+             data.deletedAt is timestamp &&
+             data.deletedAtIso is string && data.deletedAtIso.size() <= 64;
+    }
+
+    function isValidUnmatchedPayment(data, paymentId) {
+      return data.keys().hasAll(['id', 'orderId', 'paymentReference', 'currency', 'status', 'reason', 'source', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['id', 'orderId', 'paymentReference', 'amountPaid', 'paidPesewas', 'currency', 'paymentTimestamp', 'customerEmail', 'customerPhone', 'channel', 'source', 'status', 'reason', 'resolvedBy', 'resolvedAt', 'resolutionNote', 'createdAt', 'updatedAt']) &&
+             data.id is string && data.id == paymentId && data.id.size() > 0 && data.id.size() <= 128 &&
+             data.orderId is string && data.orderId.size() <= 128 &&
+             data.paymentReference is string && data.paymentReference.size() > 0 && data.paymentReference.size() <= 128 &&
+             (!('amountPaid' in data) || data.amountPaid == null || data.amountPaid is number) &&
+             (!('paidPesewas' in data) || data.paidPesewas == null || data.paidPesewas is number) &&
+             data.currency is string && data.currency.size() <= 16 &&
+             (!('paymentTimestamp' in data) || (data.paymentTimestamp is string && data.paymentTimestamp.size() <= 64)) &&
+             (!('customerEmail' in data) || (data.customerEmail is string && data.customerEmail.size() <= 200)) &&
+             (!('customerPhone' in data) || (data.customerPhone is string && data.customerPhone.size() <= 40)) &&
+             (!('channel' in data) || (data.channel is string && data.channel.size() <= 64)) &&
+             data.source in ['webhook', 'reconciler', 'verify_payment', 'payment_status_sync'] &&
+             data.status in ['requires_review', 'resolved', 'refunded'] &&
+             data.reason is string && data.reason.size() <= 120 &&
+             (!('resolvedBy' in data) || (data.resolvedBy is string && data.resolvedBy.size() <= 200)) &&
+             (!('resolvedAt' in data) || data.resolvedAt is timestamp) &&
+             (!('resolutionNote' in data) || (data.resolutionNote is string && data.resolutionNote.size() <= 500)) &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
     function isOwner(userId) {
       return isAuthenticated() && request.auth.uid == userId;
     }
@@ -473,6 +512,23 @@ service cloud.firestore {
       allow list: if isAdmin();
       allow create: if isValidId(logId) && isAdmin() && isValidAuditLog(request.resource.data);
       allow update, delete: if false;
+    }
+
+    match /deleted_orders/{orderId} {
+      allow get: if isValidId(orderId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(orderId) && isAdmin() && isValidDeletedOrderTombstone(request.resource.data, orderId);
+      allow update, delete: if false;
+    }
+
+    match /unmatched_payments/{paymentId} {
+      allow get: if isValidId(paymentId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(paymentId) && isAdmin() && isValidUnmatchedPayment(request.resource.data, paymentId);
+      allow update: if isValidId(paymentId) && isAdmin() &&
+                    isValidUnmatchedPayment(request.resource.data, paymentId) &&
+                    request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'resolvedBy', 'resolvedAt', 'resolutionNote', 'updatedAt']);
+      allow delete: if false;
     }
 
     match /profit_requests/{requestId} {

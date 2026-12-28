@@ -356,6 +356,51 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "action", "adminEmail", "adminUid", "targetUserId", "orderId", "paymentBypassed", "previousIsAgent", "newIsAgent", "previousOrderStatus", "newOrderStatus", "createdAt"]
+    },
+    "DeletedOrderTombstone": {
+      "title": "Deleted Order Tombstone",
+      "description": "Immutable tombstone recording permanently deleted orders so restarts, sync loops, delayed webhooks, and background reconciliation never recreate them.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "orderId": { "type": "string" },
+        "firestoreDocId": { "type": "string" },
+        "tombstoneKeys": { "type": "array" },
+        "deletedBy": { "type": "string" },
+        "deletedByUid": { "type": "string" },
+        "reason": { "type": "string" },
+        "previousStatus": { "type": "string" },
+        "previousPaymentStatus": { "type": "string" },
+        "deletedAt": { "type": "string", "format": "date-time" },
+        "deletedAtIso": { "type": "string" }
+      },
+      "required": ["id", "orderId", "firestoreDocId", "tombstoneKeys", "deletedBy", "deletedByUid", "reason", "deletedAt", "deletedAtIso"]
+    },
+    "UnmatchedPayment": {
+      "title": "Unmatched Payment Review Record",
+      "description": "Immutable review record for successful Paystack payments received after the corresponding order was permanently deleted.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "orderId": { "type": "string" },
+        "paymentReference": { "type": "string" },
+        "amountPaid": { "type": "number" },
+        "paidPesewas": { "type": "number" },
+        "currency": { "type": "string" },
+        "paymentTimestamp": { "type": "string" },
+        "customerEmail": { "type": "string" },
+        "customerPhone": { "type": "string" },
+        "channel": { "type": "string" },
+        "source": { "type": "string", "enum": ["webhook", "reconciler", "verify_payment", "payment_status_sync"] },
+        "status": { "type": "string", "enum": ["requires_review", "resolved", "refunded"] },
+        "reason": { "type": "string" },
+        "resolvedBy": { "type": "string" },
+        "resolvedAt": { "type": "string", "format": "date-time" },
+        "resolutionNote": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "orderId", "paymentReference", "currency", "status", "reason", "source", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -434,6 +479,14 @@
     "/audit_logs/{logId}": {
       "schema": "AuditLog",
       "description": "Immutable admin-only audit trail for manual agent unlock actions."
+    },
+    "/deleted_orders/{orderId}": {
+      "schema": "DeletedOrderTombstone",
+      "description": "Immutable durable tombstones preventing permanently deleted orders from being resurrected."
+    },
+    "/unmatched_payments/{paymentId}": {
+      "schema": "UnmatchedPayment",
+      "description": "Admin review queue for delayed successful payments belonging to permanently deleted orders."
     }
   }
 }

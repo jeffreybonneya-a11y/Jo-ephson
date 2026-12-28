@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
-  isOrderArchivedOrDeleted,
+  PENDING_DELETION_WAIT_MS,
+  evaluateOrderDeletionEligibility,
   hasFinancialOrCommissionRecords,
   type OrderAuditEntry,
 } from '../src/lib/orderArchive';
@@ -10,7 +11,11 @@ import {
   type OrderDeletionAdapter,
   type OrderDocSnapshot,
 } from '../src/server/orderDeletion';
-import { isOrderSuccessfullyPaid } from '../src/lib/orderDeduplication';
+import {
+  processPaystackWebhookEvent,
+  reconcilePendingPaystackOrders,
+  type PaystackAutoConfirmAdapter,
+} from '../src/server/paystackAutoConfirm';
 
 type StoreMap = Map<string, Record<string, any>>;
 
@@ -34,22 +39,28 @@ async function runTest(name: string, fn: () => Promise<string> | string) {
   }
 }
 
-function createInMemoryHarness(initial: {
+function createHarness(initial: {
   orders?: Record<string, Record<string, any>>;
   agent_orders?: Record<string, Record<string, any>>;
+  agent_commissions?: Record<string, Record<string, any>>;
   agents?: Record<string, Record<string, any>>;
   users?: Record<string, Record<string, any>>;
+  deleted_orders?: Record<string, Record<string, any>>;
+  unmatched_payments?: Record<string, Record<string, any>>;
 }) {
   const orders: StoreMap = new Map(Object.entries(initial.orders || {}));
   const agentOrders: StoreMap = new Map(Object.entries(initial.agent_orders || {}));
+  const commissions: StoreMap = new Map(Object.entries(initial.agent_commissions || {}));
   const agents: StoreMap = new Map(Object.entries(initial.agents || {}));
   const users: StoreMap = new Map(Object.entries(initial.users || {}));
-  const tombstones = new Map<string, OrderAuditEntry>();
+  const durableTombstones: StoreMap = new Map(Object.entries(initial.deleted_orders || {}));
+  const unmatchedPayments: StoreMap = new Map(Object.entries(initial.unmatched_payments || {}));
+  const localTombstones = new Map<string, OrderAuditEntry>();
   const ledger = new Map<string, { id: string; orderData: any; agentOrderData?: any; savedAtMs: number }>();
   const verifiedPayments = new Map<string, any>();
   const locks = new Map<string, Promise<void>>();
-  const patchCalls: Array<{ col: string; id: string; updates: Record<string, any> }> = [];
   const deleteCalls: Array<{ col: string; id: string }> = [];
+  const referralCredits: string[] = [];
 
   for (const [id, data] of orders.entries()) {
     ledger.set(id, {
@@ -62,7 +73,19 @@ function createInMemoryHarness(initial: {
 
   const getStore = (col: 'orders' | 'agent_orders') => (col === 'orders' ? orders : agentOrders);
 
-  const adapter: OrderDeletionAdapter = {
+  const isDurableTombstoned = async (keys: string[]) => {
+    const clean = Array.from(new Set(keys.map((k) => String(k || '').trim()).filter(Boolean)));
+    for (const k of clean) {
+      if (durableTombstones.has(k)) return true;
+    }
+    for (const doc of durableTombstones.values()) {
+      const tKeys: string[] = Array.isArray(doc.tombstoneKeys) ? doc.tombstoneKeys : [];
+      if (clean.some((k) => tKeys.includes(k))) return true;
+    }
+    return false;
+  };
+
+  const deletionAdapter: OrderDeletionAdapter = {
     getDoc: async (col, docId): Promise<OrderDocSnapshot> => {
       const data = getStore(col).get(docId);
       return data ? { exists: true, id: docId, data: { ...data } } : { exists: false, id: docId, data: {} };
@@ -75,40 +98,46 @@ function createInMemoryHarness(initial: {
       }
       return null;
     },
+    findAgentOrderDocByField: async (fieldName, value) => {
+      for (const [id, data] of agentOrders.entries()) {
+        if (String(data?.[fieldName] || '').trim() === value) {
+          return { exists: true, id, data: { ...data } };
+        }
+      }
+      return null;
+    },
+    hasCommissionLedger: async (orderId) => commissions.has(orderId),
     patchDoc: async (col, docId, updates) => {
       const store = getStore(col);
       const cur = store.get(docId);
       if (!cur) throw new Error(`NOT_FOUND: ${col}/${docId}`);
-      patchCalls.push({ col, id: docId, updates });
       store.set(docId, { ...cur, ...updates });
     },
     deleteDoc: async (col, docId) => {
       deleteCalls.push({ col, id: docId });
       getStore(col).delete(docId);
     },
-    isTombstoned: (orderId) => tombstones.has(orderId),
+    verifyDocDeleted: async (col, docId) => !getStore(col).has(docId),
+    isTombstoned: (orderId) => localTombstones.has(orderId),
+    isDurableTombstoned,
+    writeDurableTombstone: async (primaryDocId, keys, entry) => {
+      durableTombstones.set(primaryDocId, {
+        orderId: entry.orderId,
+        firestoreDocId: primaryDocId,
+        tombstoneKeys: Array.from(new Set(keys)),
+        actorEmail: entry.actorEmail,
+        actorUid: entry.actorUid,
+        deletedAtIso: entry.timestampIso,
+        reason: entry.reason,
+        previousStatus: entry.previousStatus,
+        previousPaymentStatus: entry.previousPaymentStatus,
+      });
+    },
     recordTombstone: (keys, entry) => {
-      for (const k of keys) tombstones.set(k, entry);
-      if (entry.action === 'archived') {
-        const flags = {
-          isArchived: true,
-          archived: true,
-          isDeleted: true,
-          deleted: true,
-          archiveStatus: 'archived',
-          deletionMode: 'archived',
-        };
-        for (const [ledgerKey, le] of ledger.entries()) {
-          if (keys.includes(ledgerKey) || keys.includes(String(le.orderData?.id || ''))) {
-            le.orderData = { ...le.orderData, ...flags };
-            if (le.agentOrderData) le.agentOrderData = { ...le.agentOrderData, ...flags };
-          }
-        }
-      } else {
-        for (const k of keys) {
-          ledger.delete(k);
-          verifiedPayments.delete(k);
-        }
+      for (const k of keys) {
+        localTombstones.set(k, entry);
+        ledger.delete(k);
+        verifiedPayments.delete(k);
       }
     },
     withLock: async <T>(orderId: string, fn: () => Promise<T>): Promise<T> => {
@@ -127,315 +156,502 @@ function createInMemoryHarness(initial: {
     },
   };
 
-  // Mirrors /api/admin/sync-payments missingOrders + verifiedUpdates filtering
-  function simulateMissingOrders(knownOrderIds: Set<string>) {
-    const out: any[] = [];
-    for (const entry of ledger.values()) {
-      if (!entry?.id || knownOrderIds.has(entry.id)) continue;
-      if (tombstones.has(entry.id) || isOrderArchivedOrDeleted(entry.orderData)) continue;
-      const refCheck = String(entry.orderData?.paymentReference || '').trim();
-      if (refCheck && tombstones.has(refCheck)) continue;
-      out.push(entry);
-    }
-    return out;
+  const paystackAdapter: PaystackAutoConfirmAdapter = {
+    resolveOrder: async (ref) => {
+      if (orders.has(ref)) return { docId: ref, data: { ...orders.get(ref) } };
+      for (const [id, data] of orders.entries()) {
+        if (
+          String(data?.paymentReference || '').trim() === ref ||
+          String(data?.paystackReference || '').trim() === ref
+        ) {
+          return { docId: id, data: { ...data } };
+        }
+      }
+      return { docId: ref, data: null };
+    },
+    isDeletedOrder: async (keys) => {
+      if (keys.some((k) => localTombstones.has(k))) return true;
+      return isDurableTombstoned(keys);
+    },
+    recordUnmatchedPayment: async (params) => {
+      const docId = params.reference;
+      if (unmatchedPayments.has(docId)) return; // Idempotent for duplicate notifications
+      unmatchedPayments.set(docId, {
+        id: docId,
+        orderId: params.orderId,
+        paymentReference: params.reference,
+        amountPaid: params.amountPaidGhs,
+        paidPesewas: params.paidPesewas,
+        currency: params.currency,
+        paymentTimestamp: params.paymentTimestamp,
+        customerEmail: params.gatewayData?.customer?.email || '',
+        customerPhone: params.gatewayData?.metadata?.phone || '',
+        source: params.source,
+        reason: params.reason,
+        status: 'requires_review',
+      });
+    },
+    markPaymentSuccess: async (orderId, payload) => {
+      const cur = orders.get(orderId) || {};
+      orders.set(orderId, { ...cur, ...payload });
+    },
+    markRequiresReview: async (orderId, payload) => {
+      const cur = orders.get(orderId) || {};
+      orders.set(orderId, { ...cur, ...payload });
+    },
+    markPaymentFailed: async (orderId, reason) => {
+      const cur = orders.get(orderId) || {};
+      orders.set(orderId, { ...cur, paymentStatus: 'failed', failureReason: reason });
+    },
+    creditReferralIfEligible: async (orderId) => {
+      referralCredits.push(orderId);
+    },
+  };
+
+  function simulateBackendRestart() {
+    localTombstones.clear();
+    ledger.clear();
+    verifiedPayments.clear();
   }
 
   return {
     orders,
     agentOrders,
+    commissions,
     agents,
     users,
-    tombstones,
+    durableTombstones,
+    unmatchedPayments,
+    localTombstones,
     ledger,
     verifiedPayments,
-    patchCalls,
     deleteCalls,
-    adapter,
-    simulateMissingOrders,
+    referralCredits,
+    deletionAdapter,
+    paystackAdapter,
+    simulateBackendRestart,
   };
 }
 
 const ADMIN_EMAIL = 'jeffreybonneya@gmail.com';
 const ADMIN_UID = 'admin_uid_test';
+const NOW_MS = Date.parse('2026-12-28T10:00:00.000Z');
+const NOW_ISO = new Date(NOW_MS).toISOString();
+const HOURS = 60 * 60 * 1000;
 
 async function main() {
-  await runTest('Pending unpaid customer order is deleted & tombstoned (never resurrected)', async () => {
-    const h = createInMemoryHarness({
+  await runTest('Permanent deletion of eligible failed order removes main & agent_orders + writes durable tombstone', async () => {
+    const h = createHarness({
       orders: {
-        ord_pend_1: {
-          id: 'ord_pend_1',
+        ord_at_1gb: {
+          id: 'ord_at_1gb',
+          network: 'AirtelTigo',
+          bundle: '1GB',
+          amount: 5.0,
+          paymentMethod: 'Paystack',
           status: 'pending',
-          paymentStatus: 'pending',
-          amount: 20,
-          paymentReference: 'ord_pend_1',
+          paymentStatus: 'failed',
+          paymentReference: 'ord_at_1gb',
           userId: 'cust_1',
+          createdAt: new Date(NOW_MS - 2 * HOURS).toISOString(),
+        },
+      },
+      agent_orders: {
+        ord_at_1gb: {
+          id: 'ord_at_1gb',
+          status: 'pending',
+          paymentStatus: 'failed',
         },
       },
       users: { cust_1: { walletBalance: 50 } },
     });
 
     const res = await executeAdminOrderDeletion({
-      requestedOrderId: 'ord_pend_1',
+      requestedOrderId: 'ord_at_1gb',
       adminEmail: ADMIN_EMAIL,
       adminUid: ADMIN_UID,
-      nowIso: '2026-12-27T10:00:00.000Z',
-      adapter: h.adapter,
+      nowIso: NOW_ISO,
+      nowMs: NOW_MS,
+      adapter: h.deletionAdapter,
     });
 
     assert.equal(res.statusCode, 200);
     assert.equal(res.body.success, true);
     assert.equal(res.body.confirmed, true);
+    assert.equal(res.body.deleted, true);
     assert.equal(res.body.action, 'deleted');
-    assert.equal(h.orders.has('ord_pend_1'), false);
-    assert.equal(h.tombstones.has('ord_pend_1'), true);
-    assert.equal(h.simulateMissingOrders(new Set()).length, 0);
+    assert.equal(h.orders.has('ord_at_1gb'), false);
+    assert.equal(h.agentOrders.has('ord_at_1gb'), false);
+    assert.equal(h.durableTombstones.has('ord_at_1gb'), true);
     assert.equal(h.users.get('cust_1')?.walletBalance, 50);
-    return 'action=deleted, tombstoned, 0 missingOrders, walletBalance intact (50)';
+    return 'deleted from orders & agent_orders, durable tombstone created, balance intact';
   });
 
-  await runTest('Declined unpaid order is deleted & tombstoned', async () => {
-    const h = createInMemoryHarness({
+  await runTest('Pending and abandoned orders enforce strict 48-hour waiting period (and missing timestamp blocks)', async () => {
+    const h = createHarness({
       orders: {
-        ord_dec_unpaid: {
-          id: 'ord_dec_unpaid',
-          status: 'declined',
+        ord_pend_fresh: {
+          id: 'ord_pend_fresh',
+          status: 'pending',
+          paymentStatus: 'pending',
+          amount: 10,
+          createdAt: new Date(NOW_MS - 12 * HOURS).toISOString(),
+        },
+        ord_pend_47h: {
+          id: 'ord_pend_47h',
+          status: 'pending',
+          paymentStatus: 'pending',
+          amount: 10,
+          createdAt: new Date(NOW_MS - 47 * HOURS).toISOString(),
+        },
+        ord_abandoned_10h: {
+          id: 'ord_abandoned_10h',
+          status: 'abandoned',
+          paymentStatus: 'abandoned',
+          amount: 10,
+          createdAt: new Date(NOW_MS - 10 * HOURS).toISOString(),
+        },
+        ord_missing_ts: {
+          id: 'ord_missing_ts',
+          status: 'pending',
+          paymentStatus: 'pending',
+          amount: 10,
+        },
+        ord_pend_49h: {
+          id: 'ord_pend_49h',
+          status: 'pending',
+          paymentStatus: 'pending',
+          amount: 10,
+          createdAt: new Date(NOW_MS - 49 * HOURS).toISOString(),
+        },
+        ord_abandoned_50h: {
+          id: 'ord_abandoned_50h',
+          status: 'abandoned',
+          paymentStatus: 'abandoned',
+          amount: 10,
+          createdAt: new Date(NOW_MS - 50 * HOURS).toISOString(),
+        },
+      },
+    });
+
+    assert.equal(PENDING_DELETION_WAIT_MS, 48 * 60 * 60 * 1000);
+
+    for (const [id, expectedWait] of [
+      ['ord_pend_fresh', 36],
+      ['ord_pend_47h', 1],
+      ['ord_abandoned_10h', 38],
+      ['ord_missing_ts', 48],
+    ] as const) {
+      const r = await executeAdminOrderDeletion({
+        requestedOrderId: id,
+        adminEmail: ADMIN_EMAIL,
+        adminUid: ADMIN_UID,
+        nowIso: NOW_ISO,
+        nowMs: NOW_MS,
+        adapter: h.deletionAdapter,
+      });
+      assert.equal(r.statusCode, 409, `${id} must be blocked with 409`);
+      assert.equal(r.body.blocked, true);
+      assert.equal(r.body.code, 'WAITING_PERIOD_ACTIVE');
+      assert.equal(r.body.remainingWaitHours, expectedWait);
+      assert.equal(h.orders.has(id), true, `${id} must remain in Firestore`);
+    }
+
+    for (const id of ['ord_pend_49h', 'ord_abandoned_50h']) {
+      const r = await executeAdminOrderDeletion({
+        requestedOrderId: id,
+        adminEmail: ADMIN_EMAIL,
+        adminUid: ADMIN_UID,
+        nowIso: NOW_ISO,
+        nowMs: NOW_MS,
+        adapter: h.deletionAdapter,
+      });
+      assert.equal(r.statusCode, 200, `${id} >48h must delete`);
+      assert.equal(r.body.deleted, true);
+      assert.equal(h.orders.has(id), false);
+    }
+
+    return '4 fresh/missing-timestamp orders blocked (409 + remainingWaitHours); 2 expired (>48h) deleted';
+  });
+
+  await runTest('Cancelled unpaid order is eligible immediately; cancelled paid order is blocked', async () => {
+    const h = createHarness({
+      orders: {
+        ord_cancel_unpaid: {
+          id: 'ord_cancel_unpaid',
+          status: 'cancelled',
+          paymentStatus: 'pending',
+          amount: 12,
+          createdAt: new Date(NOW_MS - 10 * 60 * 1000).toISOString(),
+        },
+        ord_cancel_paid: {
+          id: 'ord_cancel_paid',
+          status: 'cancelled',
+          paymentStatus: 'success',
+          amount: 12,
+          amountPaid: 12,
+          verifiedByBackend: true,
+        },
+      },
+    });
+
+    const unpaid = await executeAdminOrderDeletion({
+      requestedOrderId: 'ord_cancel_unpaid',
+      adminEmail: ADMIN_EMAIL,
+      adminUid: ADMIN_UID,
+      nowIso: NOW_ISO,
+      nowMs: NOW_MS,
+      adapter: h.deletionAdapter,
+    });
+    assert.equal(unpaid.statusCode, 200);
+    assert.equal(unpaid.body.deleted, true);
+
+    const paid = await executeAdminOrderDeletion({
+      requestedOrderId: 'ord_cancel_paid',
+      adminEmail: ADMIN_EMAIL,
+      adminUid: ADMIN_UID,
+      nowIso: NOW_ISO,
+      nowMs: NOW_MS,
+      adapter: h.deletionAdapter,
+    });
+    assert.equal(paid.statusCode, 409);
+    assert.equal(paid.body.blocked, true);
+    assert.equal(paid.body.code, 'PROTECTED_PAID');
+    assert.equal(h.orders.has('ord_cancel_paid'), true);
+
+    return 'unpaid cancelled deleted immediately; paid cancelled blocked with 409 PROTECTED_PAID';
+  });
+
+  await runTest('All protected order classes return 409 and preserve docs, commissions, and balances', async () => {
+    const protectedCases: Array<{ id: string; code: string; data: Record<string, any> }> = [
+      { id: 'p_paid', code: 'PROTECTED_PAID', data: { status: 'paid', paymentStatus: 'success', amountPaid: 20, verifiedByBackend: true } },
+      { id: 'p_deliv', code: 'PROTECTED_DELIVERED', data: { status: 'delivered', paymentStatus: 'success', amountPaid: 20 } },
+      { id: 'p_proc', code: 'PROTECTED_PROCESSING', data: { status: 'processing', paymentStatus: 'pending', amount: 20 } },
+      { id: 'p_accept', code: 'PROTECTED_PROCESSING', data: { status: 'accepted', paymentStatus: 'pending', amount: 20 } },
+      { id: 'p_review', code: 'PROTECTED_REQUIRES_REVIEW', data: { status: 'requires_review', paymentStatus: 'requires_review', amount: 20 } },
+      { id: 'p_comm_flag', code: 'PROTECTED_COMMISSION', data: { status: 'delivered', paymentStatus: 'success', profit_credited: true } },
+      { id: 'p_comm_ledger', code: 'PROTECTED_COMMISSION', data: { status: 'failed', paymentStatus: 'failed' } },
+      { id: 'p_amt_paid', code: 'PROTECTED_PAID', data: { status: 'failed', paymentStatus: 'failed', amountPaid: 5 } },
+      { id: 'p_verified', code: 'PROTECTED_PAID', data: { status: 'failed', paymentStatus: 'failed', verifiedByBackend: true } },
+      { id: 'p_momo_sent', code: 'PROTECTED_PAYMENT_RECORD', data: { status: 'pending', paymentStatus: 'pending', momoSentClicked: true } },
+    ];
+
+    const h = createHarness({
+      orders: Object.fromEntries(protectedCases.map((c) => [c.id, { id: c.id, ...c.data }])),
+      agent_commissions: { p_comm_ledger: { orderId: 'p_comm_ledger', amount: 3.5 } },
+      agents: { ag_1: { profit_balance: 100 } },
+    });
+
+    for (const c of protectedCases) {
+      const r = await executeAdminOrderDeletion({
+        requestedOrderId: c.id,
+        adminEmail: ADMIN_EMAIL,
+        adminUid: ADMIN_UID,
+        nowIso: NOW_ISO,
+        nowMs: NOW_MS,
+        adapter: h.deletionAdapter,
+      });
+      assert.equal(r.statusCode, 409, `${c.id} must return 409`);
+      assert.equal(r.body.blocked, true);
+      assert.equal(r.body.code, c.code, `${c.id} expected ${c.code}, got ${r.body.code}`);
+      assert.equal(h.orders.has(c.id), true);
+    }
+
+    assert.equal(h.commissions.has('p_comm_ledger'), true);
+    assert.equal(h.agents.get('ag_1')?.profit_balance, 100);
+    assert.equal(h.deleteCalls.length, 0);
+    return `all ${protectedCases.length} protected scenarios blocked with 409; 0 deletes; commission & balance intact`;
+  });
+
+  await runTest('Doc ID and paymentReference / paystackReference mismatch resolves both orders & agent_orders', async () => {
+    const h = createHarness({
+      orders: {
+        REAL_ORDER_DOC_1: {
+          id: 'LOGICAL_ORD_77',
+          paymentReference: 'PSTK_REF_77',
+          paystackReference: 'PSTK_ALT_77',
+          status: 'failed',
+          paymentStatus: 'failed',
+          amount: 5,
+        },
+      },
+      agent_orders: {
+        REAL_AGENT_DOC_99: {
+          id: 'AGENT_ROW_99',
+          paymentReference: 'PSTK_REF_77',
+          status: 'failed',
+          paymentStatus: 'failed',
+        },
+      },
+    });
+
+    const res = await executeAdminOrderDeletion({
+      requestedOrderId: 'PSTK_ALT_77',
+      adminEmail: ADMIN_EMAIL,
+      adminUid: ADMIN_UID,
+      nowIso: NOW_ISO,
+      nowMs: NOW_MS,
+      adapter: h.deletionAdapter,
+    });
+
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.firestoreDocId, 'REAL_ORDER_DOC_1');
+    assert.equal(res.body.agentOrderDocId, 'REAL_AGENT_DOC_99');
+    assert.equal(h.orders.has('REAL_ORDER_DOC_1'), false);
+    assert.equal(h.agentOrders.has('REAL_AGENT_DOC_99'), false);
+    assert.equal(await h.deletionAdapter.isDurableTombstoned!(['PSTK_REF_77']), true);
+    assert.equal(await h.deletionAdapter.isDurableTombstoned!(['PSTK_ALT_77']), true);
+    assert.equal(await h.deletionAdapter.isDurableTombstoned!(['LOGICAL_ORD_77']), true);
+    return 'resolved REAL_ORDER_DOC_1 & REAL_AGENT_DOC_99 via reference; all alias keys durably tombstoned';
+  });
+
+  await runTest('Durable tombstone survives backend restart and blocks re-delete / webhook / reconciler resurrection', async () => {
+    const h = createHarness({
+      orders: {
+        ord_restart_1: {
+          id: 'ord_restart_1',
+          paymentReference: 'PSTK_RESTART_1',
+          status: 'cancelled',
           paymentStatus: 'failed',
           amount: 15,
         },
       },
     });
 
-    const res = await executeAdminOrderDeletion({
-      requestedOrderId: 'ord_dec_unpaid',
+    const del = await executeAdminOrderDeletion({
+      requestedOrderId: 'ord_restart_1',
       adminEmail: ADMIN_EMAIL,
       adminUid: ADMIN_UID,
-      adapter: h.adapter,
+      nowIso: NOW_ISO,
+      nowMs: NOW_MS,
+      adapter: h.deletionAdapter,
     });
+    assert.equal(del.statusCode, 200);
 
-    assert.equal(res.body.action, 'deleted');
-    assert.equal(h.orders.has('ord_dec_unpaid'), false);
-    assert.equal(h.tombstones.has('ord_dec_unpaid'), true);
-    assert.equal(h.simulateMissingOrders(new Set()).length, 0);
-    return 'action=deleted, tombstoned, 0 missingOrders';
+    // Simulate full backend restart (all RAM maps cleared)
+    h.simulateBackendRestart();
+    assert.equal(h.localTombstones.size, 0);
+
+    // Re-calling delete returns already_deleted without recreating or erroring
+    const retry = await executeAdminOrderDeletion({
+      requestedOrderId: 'PSTK_RESTART_1',
+      adminEmail: ADMIN_EMAIL,
+      adminUid: ADMIN_UID,
+      nowIso: NOW_ISO,
+      nowMs: NOW_MS,
+      adapter: h.deletionAdapter,
+    });
+    assert.equal(retry.statusCode, 200);
+    assert.equal(retry.body.action, 'already_deleted');
+
+    // Reconciler skips tombstoned candidate after restart
+    let verifyCalled = 0;
+    const summary = await reconcilePendingPaystackOrders({
+      candidates: [{ id: 'ord_restart_1', paymentReference: 'PSTK_RESTART_1', status: 'pending', paymentStatus: 'pending', createdAtMs: NOW_MS - HOURS }],
+      verifyTransaction: async () => {
+        verifyCalled += 1;
+        return { status: true, data: { status: 'success', reference: 'PSTK_RESTART_1', amount: 1500, currency: 'GHS' } };
+      },
+      adapter: h.paystackAdapter,
+      nowMs: NOW_MS,
+    });
+    assert.equal(summary.skipped, 1);
+    assert.equal(summary.checked, 0);
+    assert.equal(verifyCalled, 0);
+    assert.equal(h.orders.has('ord_restart_1'), false);
+
+    return 'tombstone survived RAM wipe; retry=already_deleted; reconciler skipped without calling Paystack';
   });
 
-  await runTest('Declined order WITH payment reference is archived (financial fields preserved)', async () => {
-    const h = createInMemoryHarness({
+  await runTest('Delayed Paystack charge.success on deleted order records unmatched_payments (no resurrection, idempotent)', async () => {
+    const h = createHarness({
       orders: {
-        ord_dec_paid: {
-          id: 'ord_dec_paid',
-          status: 'declined',
+        ord_late_1: {
+          id: 'ord_late_1',
+          paymentReference: 'PSTK_LATE_1',
+          status: 'pending',
+          paymentStatus: 'pending',
+          amount: 25,
+          createdAt: new Date(NOW_MS - 50 * HOURS).toISOString(),
+        },
+      },
+    });
+
+    const delLate = await executeAdminOrderDeletion({
+      requestedOrderId: 'ord_late_1',
+      adminEmail: ADMIN_EMAIL,
+      adminUid: ADMIN_UID,
+      nowIso: NOW_ISO,
+      nowMs: NOW_MS,
+      adapter: h.deletionAdapter,
+    });
+    assert.equal(delLate.statusCode, 200, 'Eligible >48h pending order with checkout paymentReference must delete');
+    assert.equal(delLate.body.deleted, true);
+
+    h.simulateBackendRestart();
+
+    const webhookPayload = {
+      event: 'charge.success',
+      data: {
+        reference: 'PSTK_LATE_1',
+        status: 'success',
+        amount: 2500,
+        currency: 'GHS',
+        paid_at: NOW_ISO,
+        customer: { email: 'buyer@example.com' },
+        metadata: { phone: '0241234567' },
+      },
+    };
+
+    // First delayed webhook
+    const w1 = await processPaystackWebhookEvent({
+      payload: webhookPayload,
+      adapter: h.paystackAdapter,
+      source: 'webhook',
+    });
+    // Duplicate delayed webhook
+    const w2 = await processPaystackWebhookEvent({
+      payload: webhookPayload,
+      adapter: h.paystackAdapter,
+      source: 'webhook',
+    });
+
+    assert.equal(w1.statusCode, 200);
+    assert.equal(w1.outcome, 'unmatched_deleted_order');
+    assert.equal(w2.statusCode, 200);
+    assert.equal(w2.outcome, 'unmatched_deleted_order');
+    assert.equal(h.orders.has('ord_late_1'), false, 'Deleted order MUST NOT be recreated');
+    assert.equal(h.referralCredits.length, 0, 'Must NOT credit referral');
+    assert.equal(h.unmatchedPayments.size, 1, 'Duplicate webhook must not create duplicate review records');
+
+    const unmatched = h.unmatchedPayments.get('PSTK_LATE_1')!;
+    assert.equal(unmatched.amountPaid, 25);
+    assert.equal(unmatched.currency, 'GHS');
+    assert.equal(unmatched.reason, 'paid_after_deleted');
+    assert.equal(unmatched.status, 'requires_review');
+    assert.equal(unmatched.customerEmail, 'buyer@example.com');
+
+    return 'both webhooks returned 200 unmatched_deleted_order; 1 unmatched_payments doc; 0 order/referral created';
+  });
+
+  await runTest('Firestore deletion failure or unconfirmed delete fails loudly without local tombstone', async () => {
+    const h = createHarness({
+      orders: {
+        ord_fail_del: {
+          id: 'ord_fail_del',
+          status: 'failed',
           paymentStatus: 'failed',
-          paymentReference: 'PSTK_REF_998877',
-          amountPaid: 45,
-          momoSentClicked: true,
+        },
+        ord_unconfirmed: {
+          id: 'ord_unconfirmed',
+          status: 'failed',
+          paymentStatus: 'failed',
         },
       },
     });
 
-    const res = await executeAdminOrderDeletion({
-      requestedOrderId: 'ord_dec_paid',
-      adminEmail: ADMIN_EMAIL,
-      adminUid: ADMIN_UID,
-      nowIso: '2026-12-27T10:05:00.000Z',
-      adapter: h.adapter,
-    });
-
-    assert.equal(res.body.action, 'archived');
-    const saved = h.orders.get('ord_dec_paid')!;
-    assert.ok(saved, 'Document must remain in Firestore');
-    assert.equal(isOrderArchivedOrDeleted(saved), true);
-    assert.equal(saved.status, 'declined');
-    assert.equal(saved.paymentReference, 'PSTK_REF_998877');
-    assert.equal(saved.amountPaid, 45);
-    assert.equal(saved.archivedBy, ADMIN_EMAIL);
-    assert.equal(saved.archivedByUid, ADMIN_UID);
-    assert.equal(saved.archivedAtIso, '2026-12-27T10:05:00.000Z');
-    assert.equal(h.deleteCalls.length, 0);
-    assert.equal(h.simulateMissingOrders(new Set()).length, 0);
-    return 'action=archived, 0 hard deletes, ref PSTK_REF_998877 & amountPaid 45 preserved';
-  });
-
-  await runTest('Processing order is archived with status & payment ref preserved', async () => {
-    const h = createInMemoryHarness({
-      orders: {
-        ord_proc_1: {
-          id: 'ord_proc_1',
-          status: 'processing',
-          paymentStatus: 'success',
-          paymentReference: 'MOO_PROC_123',
-          amountPaid: 90,
-          verifiedByBackend: true,
-        },
-      },
-    });
-
-    const res = await executeAdminOrderDeletion({
-      requestedOrderId: 'ord_proc_1',
-      adminEmail: ADMIN_EMAIL,
-      adminUid: ADMIN_UID,
-      adapter: h.adapter,
-    });
-
-    assert.equal(res.body.action, 'archived');
-    const saved = h.orders.get('ord_proc_1')!;
-    assert.equal(saved.status, 'processing');
-    assert.equal(saved.paymentStatus, 'success');
-    assert.equal(saved.paymentReference, 'MOO_PROC_123');
-    assert.equal(isOrderArchivedOrDeleted(saved), true);
-    assert.equal(isOrderSuccessfullyPaid(saved), false);
-    return 'action=archived, status=processing preserved, excluded from active paid views';
-  });
-
-  await runTest('Delivered agent order archives both orders & agent_orders without touching commissions/balances', async () => {
-    const h = createInMemoryHarness({
-      orders: {
-        ord_deliv_agent: {
-          id: 'ord_deliv_agent',
-          status: 'delivered',
-          paymentStatus: 'success',
-          paymentReference: 'PSTK_AG_7788',
-          amountPaid: 100,
-          agent_id: 'agent_1',
-          agent_profit: 12.5,
-          profit_credited: true,
-          userId: 'cust_2',
-        },
-      },
-      agent_orders: {
-        ord_deliv_agent: {
-          id: 'ord_deliv_agent',
-          status: 'delivered',
-          paymentStatus: 'success',
-          paymentReference: 'PSTK_AG_7788',
-          profit: 12.5,
-          profit_credited: true,
-        },
-      },
-      agents: { agent_1: { profit_balance: 85.0 } },
-      users: { cust_2: { walletBalance: 30.0 } },
-    });
-
-    const res = await executeAdminOrderDeletion({
-      requestedOrderId: 'ord_deliv_agent',
-      adminEmail: ADMIN_EMAIL,
-      adminUid: ADMIN_UID,
-      adapter: h.adapter,
-    });
-
-    assert.equal(res.body.action, 'archived');
-    assert.equal(res.body.agentOrderDocId, 'ord_deliv_agent');
-    assert.equal(isOrderArchivedOrDeleted(h.orders.get('ord_deliv_agent')), true);
-    assert.equal(isOrderArchivedOrDeleted(h.agentOrders.get('ord_deliv_agent')), true);
-    assert.equal(h.orders.get('ord_deliv_agent')?.profit_credited, true);
-    assert.equal(h.orders.get('ord_deliv_agent')?.agent_profit, 12.5);
-    assert.equal(h.agentOrders.get('ord_deliv_agent')?.profit_credited, true);
-    assert.equal(h.agents.get('agent_1')?.profit_balance, 85.0);
-    assert.equal(h.users.get('cust_2')?.walletBalance, 30.0);
-    assert.equal(h.deleteCalls.length, 0);
-    return 'both collections archived; profit_balance=85, walletBalance=30, profit_credited=true intact';
-  });
-
-  await runTest('Mismatch between order.id and Firestore doc.id resolves real doc safely', async () => {
-    const h = createInMemoryHarness({
-      orders: {
-        REAL_DOC_ID_XYZ: {
-          id: 'CUSTOM_LOGICAL_ID_999',
-          status: 'delivered',
-          paymentStatus: 'success',
-          paymentReference: 'REF_XYZ_999',
-          amountPaid: 55,
-        },
-        CUSTOM_LOGICAL_ID_999: {
-          id: 'UNRELATED_GUARD_DOC',
-          status: 'pending',
-          paymentStatus: 'pending',
-        },
-      },
-    });
-
-    // When hint matches real doc ID, it hits REAL_DOC_ID_XYZ directly and leaves CUSTOM_LOGICAL_ID_999 alone
-    const resHint = await executeAdminOrderDeletion({
-      requestedOrderId: 'CUSTOM_LOGICAL_ID_999',
-      firestoreDocIdHint: 'REAL_DOC_ID_XYZ',
-      adminEmail: ADMIN_EMAIL,
-      adminUid: ADMIN_UID,
-      adapter: h.adapter,
-    });
-    assert.equal(resHint.body.firestoreDocId, 'REAL_DOC_ID_XYZ');
-    assert.equal(isOrderArchivedOrDeleted(h.orders.get('REAL_DOC_ID_XYZ')), true);
-    assert.equal(isOrderArchivedOrDeleted(h.orders.get('CUSTOM_LOGICAL_ID_999')), false);
-
-    // Fallback field lookup when no hint is provided and doc key != logical id
-    const h2 = createInMemoryHarness({
-      orders: {
-        REAL_DOC_ONLY: {
-          id: 'LOGICAL_REF_ONLY',
-          status: 'delivered',
-          paymentStatus: 'success',
-          paymentReference: 'REF_FALLBACK_1',
-        },
-      },
-    });
-    const resFallback = await executeAdminOrderDeletion({
-      requestedOrderId: 'LOGICAL_REF_ONLY',
-      adminEmail: ADMIN_EMAIL,
-      adminUid: ADMIN_UID,
-      adapter: h2.adapter,
-    });
-    assert.equal(resFallback.body.firestoreDocId, 'REAL_DOC_ONLY');
-    assert.equal(isOrderArchivedOrDeleted(h2.orders.get('REAL_DOC_ONLY')), true);
-    assert.equal(h2.tombstones.has('REAL_DOC_ONLY'), true);
-    assert.equal(h2.tombstones.has('LOGICAL_REF_ONLY'), true);
-    return 'hint & fallback query resolved REAL_DOC_ID_XYZ / REAL_DOC_ONLY; unrelated doc untouched';
-  });
-
-  await runTest('Duplicate concurrent delete requests are idempotent with single audit entry', async () => {
-    const h = createInMemoryHarness({
-      orders: {
-        ord_dup_1: {
-          id: 'ord_dup_1',
-          status: 'delivered',
-          paymentStatus: 'success',
-          paymentReference: 'PSTK_DUP_1',
-          amountPaid: 25,
-        },
-      },
-    });
-
-    const [r1, r2] = await Promise.all([
-      executeAdminOrderDeletion({
-        requestedOrderId: 'ord_dup_1',
-        adminEmail: ADMIN_EMAIL,
-        adminUid: ADMIN_UID,
-        adapter: h.adapter,
-      }),
-      executeAdminOrderDeletion({
-        requestedOrderId: 'ord_dup_1',
-        adminEmail: ADMIN_EMAIL,
-        adminUid: ADMIN_UID,
-        adapter: h.adapter,
-      }),
-    ]);
-
-    const actions = [r1.body.action, r2.body.action].sort();
-    assert.deepEqual(actions, ['already_archived', 'archived']);
-    assert.equal(h.orders.get('ord_dup_1')?.auditTrail?.length, 1);
-    return `actions=${actions.join(',')}, auditTrail.length=1`;
-  });
-
-  await runTest('Failed backend delete (HTTP 500) rejects cleanly without modifying order or UI', async () => {
-    const h = createInMemoryHarness({
-      orders: {
-        ord_fail_1: {
-          id: 'ord_fail_1',
-          status: 'pending',
-          paymentStatus: 'pending',
-        },
-      },
-    });
-    const failingAdapter: OrderDeletionAdapter = {
-      ...h.adapter,
+    const throwingAdapter: OrderDeletionAdapter = {
+      ...h.deletionAdapter,
       deleteDoc: async () => {
         throw new Error('Simulated Firestore write failure');
       },
@@ -443,63 +659,75 @@ async function main() {
     await assert.rejects(
       () =>
         executeAdminOrderDeletion({
-          requestedOrderId: 'ord_fail_1',
+          requestedOrderId: 'ord_fail_del',
           adminEmail: ADMIN_EMAIL,
           adminUid: ADMIN_UID,
-          adapter: failingAdapter,
+          nowIso: NOW_ISO,
+          nowMs: NOW_MS,
+          adapter: throwingAdapter,
         }),
       /Simulated Firestore write failure/
     );
-    assert.equal(h.orders.has('ord_fail_1'), true);
-    assert.equal(h.tombstones.has('ord_fail_1'), false);
-    return 'threw error, order intact, no tombstone written';
+    assert.equal(h.orders.has('ord_fail_del'), true);
+    assert.equal(h.localTombstones.has('ord_fail_del'), false);
+
+    const unconfirmedAdapter: OrderDeletionAdapter = {
+      ...h.deletionAdapter,
+      verifyDocDeleted: async () => false,
+    };
+    await assert.rejects(
+      () =>
+        executeAdminOrderDeletion({
+          requestedOrderId: 'ord_unconfirmed',
+          adminEmail: ADMIN_EMAIL,
+          adminUid: ADMIN_UID,
+          nowIso: NOW_ISO,
+          nowMs: NOW_MS,
+          adapter: unconfirmedAdapter,
+        }),
+      /could not be confirmed deleted/
+    );
+    assert.equal(h.localTombstones.has('ord_unconfirmed'), false);
+
+    return 'write error & verifyDocDeleted=false both threw without recording local tombstone';
   });
 
-  await runTest('Invalid orderId returns 400 and missing non-tombstoned order returns 404', async () => {
-    const h = createInMemoryHarness({});
-    const bad = await executeAdminOrderDeletion({
-      requestedOrderId: '../bad/id',
-      adminEmail: ADMIN_EMAIL,
-      adminUid: ADMIN_UID,
-      adapter: h.adapter,
-    });
-    assert.equal(bad.statusCode, 400);
-    const missing = await executeAdminOrderDeletion({
-      requestedOrderId: 'does_not_exist_999',
-      adminEmail: ADMIN_EMAIL,
-      adminUid: ADMIN_UID,
-      adapter: h.adapter,
-    });
-    assert.equal(missing.statusCode, 404);
-    return 'badId=400, missingOrder=404';
-  });
-
-  await runTest('Static code integrity checks on server.ts, AdminDashboard.tsx, AgentStore.tsx, Navbar.tsx', async () => {
+  await runTest('Static code integrity checks: missingOrders removed, in-app dialog copy, case-insensitive Paystack check, firestore rules', async () => {
     const serverSrc = fs.readFileSync('server.ts', 'utf8');
     const adminSrc = fs.readFileSync('src/components/AdminDashboard.tsx', 'utf8');
-    const agentSrc = fs.readFileSync('src/components/AgentStore.tsx', 'utf8');
-    const navSrc = fs.readFileSync('src/components/Navbar.tsx', 'utf8');
+    const rulesSrc = fs.readFileSync('firestore.rules', 'utf8');
 
-    assert.ok(serverSrc.includes("app.delete('/api/admin/orders/:orderId', handleAdminDeleteOrder)"));
-    assert.ok(serverSrc.includes("app.post('/api/admin/orders/:orderId/delete', handleAdminDeleteOrder)"));
-    assert.ok(serverSrc.includes('deletedOrderTombstones.has(orderId)'));
-    assert.ok(serverSrc.includes('if (isOrderArchivedOrDeleted(orderData)) return true;'));
-    assert.ok(serverSrc.includes('if (deletedOrderTombstones.has(orderId)) return;'));
+    // server.ts checks
+    assert.ok(serverSrc.includes('missingOrders: []'), 'sync-payments must always return missingOrders: []');
+    assert.ok(serverSrc.includes("normalizedPaymentMethod === 'paystack' ? orderId : generatedRef"), 'case-insensitive paystack check required');
+    assert.ok(serverSrc.includes('isOrderTombstonedDurable'));
+    assert.ok(serverSrc.includes('writeDurableDeletedOrderTombstone'));
+    assert.ok(serverSrc.includes('recordUnmatchedDeletedOrderPayment'));
+    assert.ok(serverSrc.includes("code: 'ORDER_DELETED_PAYMENT_REVIEW'"));
+    assert.ok(serverSrc.includes('ORDER_DELETED_PAYMENT_REVIEW') && !serverSrc.includes('const missingOrders: any[] = []'));
 
-    assert.ok(!adminSrc.includes('deleteDoc(doc(db, "orders"'), 'AdminDashboard must not hard-delete orders client-side');
-    assert.ok(adminSrc.includes('recentlyDeletedOrArchivedIdsRef'));
-    assert.ok(adminSrc.includes('deletingOrderIdsRef'));
-    assert.ok(adminSrc.includes('firestoreDocId: doc.id'));
-    assert.ok(adminSrc.includes('!isOrderArchivedOrDeleted(o)'));
+    // AdminDashboard.tsx checks
+    assert.ok(!adminSrc.includes('setDoc(\n          doc(db, "orders", m.orderId)'), 'AdminDashboard must NOT recreate missingOrders');
+    assert.ok(!adminSrc.includes('data.missingOrders'), 'AdminDashboard must NOT consume data.missingOrders');
+    assert.ok(!adminSrc.includes('deleteDoc(doc(db, "orders"'), 'AdminDashboard must NOT hard-delete orders client-side');
+    assert.ok(adminSrc.includes('Permanently delete this order?'), 'Exact confirmation modal title required');
+    assert.ok(
+      adminSrc.includes('This action cannot be undone. The eligible order will be permanently removed from the database.'),
+      'Exact confirmation modal body required'
+    );
+    assert.ok(!adminSrc.includes('window.confirm(\n      `Royal Command: Remove this'), 'Old window.confirm must be replaced with in-app modal');
+    assert.ok(adminSrc.includes('Unmatched Payments Requiring Review'), 'Admin unmatched payments review panel required');
 
-    assert.ok(agentSrc.includes('firestoreDocId: d.id'));
-    assert.ok(navSrc.includes('firestoreDocId: docSnap.id'));
+    // firestore.rules checks
+    assert.ok(rulesSrc.includes('match /deleted_orders/{orderId}'));
+    assert.ok(rulesSrc.includes('match /unmatched_payments/{paymentId}'));
 
-    // Financial helper sanity check
+    // Helper sanity check
+    assert.equal(evaluateOrderDeletionEligibility(null, null).code, 'ALREADY_DELETED');
     assert.equal(hasFinancialOrCommissionRecords({ id: 'a', status: 'pending', paymentReference: 'a' }, null, 'a'), false);
-    assert.equal(hasFinancialOrCommissionRecords({ id: 'a', status: 'pending', paymentReference: 'PSTK_XYZ' }, null, 'a'), true);
+    assert.equal(hasFinancialOrCommissionRecords({ id: 'a', status: 'requires_review' }, null, 'a'), true);
 
-    return 'zero client-side order deleteDoc calls, all tombstone & docId guards present';
+    return 'all static guards in server.ts, AdminDashboard.tsx, and firestore.rules verified';
   });
 
   const failed = results.filter((r) => r.status === 'FAIL').length;

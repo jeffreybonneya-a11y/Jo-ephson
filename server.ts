@@ -454,22 +454,49 @@ function recordDeletedOrArchivedOrderInLedger(keys: string[], entry: OrderAuditE
                 cleanKeys.includes(String(d.id || '').trim()) ||
                 cleanKeys.includes(String(d.orderId || '').trim()) ||
                 cleanKeys.includes(String(d.reference || '').trim()) ||
-                cleanKeys.includes(String(d.paymentReference || '').trim());
+                cleanKeys.includes(String(d.paymentReference || '').trim()) ||
+                cleanKeys.includes(String(d.paystackReference || '').trim()) ||
+                cleanKeys.includes(String(d.transactionReference || '').trim());
             if (matches) {
                 localOrderLedger.delete(ledgerKey);
             }
         }
-        for (const key of cleanKeys) {
-            localVerifiedPayments.delete(key);
+        for (const [vKey, vEntry] of Array.from(localVerifiedPayments.entries())) {
+            const matchesVerified =
+                cleanKeys.includes(vKey) ||
+                cleanKeys.includes(String(vEntry?.orderId || '').trim()) ||
+                cleanKeys.includes(String(vEntry?.paymentReference || '').trim()) ||
+                cleanKeys.includes(String(vEntry?.paystackReference || '').trim());
+            if (matchesVerified) {
+                localVerifiedPayments.delete(vKey);
+            }
         }
     }
 
     persistLocalLedgerToDisk();
 }
 
+function hasLocalOrderTombstone(keys: Array<string | undefined | null>): boolean {
+    for (const raw of keys) {
+        const k = String(raw || '').trim();
+        if (k && deletedOrderTombstones.has(k)) return true;
+    }
+    return false;
+}
+
 function recordLocalOrder(orderId: string, orderData: any, agentOrderData?: any) {
     if (!orderId || !orderData) return;
-    if (deletedOrderTombstones.has(orderId)) return;
+    if (isOrderArchivedOrDeleted(orderData)) return;
+    const candidateKeys = [
+        orderId,
+        orderData?.id,
+        orderData?.orderId,
+        orderData?.reference,
+        orderData?.paymentReference,
+        orderData?.paystackReference,
+        orderData?.transactionReference,
+    ];
+    if (hasLocalOrderTombstone(candidateKeys)) return;
     localOrderLedger.set(orderId, {
         id: orderId,
         orderData: { ...orderData },
@@ -1378,7 +1405,7 @@ app.post('/api/orders/create', async (req, res) => {
         const generatedRef = 'DGN_' + Date.now() + '_' + crypto.randomBytes(4).toString('hex').toUpperCase();
         const orderAccessToken = crypto.randomBytes(32).toString('hex');
         const orderId = clientDoc(clientCollection(serverClientDb, 'orders')).id;
-        const effectivePaymentRef = paymentMethod === 'paystack' ? orderId : generatedRef;
+        const effectivePaymentRef = normalizedPaymentMethod === 'paystack' ? orderId : generatedRef;
 
         const customerEmail = (providedEmail && providedEmail.includes('@')) 
             ? providedEmail 
@@ -2836,12 +2863,15 @@ app.post('/api/admin/sync-payments', async (req, res) => {
         for (const item of pendingOrders) {
             const orderId = String(item?.id || '').trim();
             if (!orderId) continue;
-            if (deletedOrderTombstones.has(orderId) || isOrderArchivedOrDeleted(localOrderLedger.get(orderId)?.orderData)) {
+            const payRef = String(item?.paymentReference || '').trim();
+            const itemKeys = [orderId, payRef, String(item?.reference || '').trim()].filter(Boolean);
+            if (
+                hasLocalOrderTombstone(itemKeys) ||
+                isOrderArchivedOrDeleted(localOrderLedger.get(orderId)?.orderData) ||
+                (await isOrderTombstonedDurable(itemKeys, String(req.headers['authorization'] || '').slice(7).trim()))
+            ) {
                 continue;
             }
-
-            const payRef = String(item?.paymentReference || '').trim();
-            if (payRef && deletedOrderTombstones.has(payRef)) continue;
             const cached =
                 localVerifiedPayments.get(orderId) ||
                 (payRef ? localVerifiedPayments.get(payRef) : null);
@@ -2948,38 +2978,13 @@ app.post('/api/admin/sync-payments', async (req, res) => {
             }
         }
 
-        // Also surface any recent server-ledger orders not yet present in Firestore
-        // Skip Moolre orders here because Moolre writes durably via Firebase Admin SDK
-        // before calling the gateway, so a missing Moolre order was deleted by an admin.
-        const missingOrders: any[] = [];
-        const cutoffMs = Date.now() - 48 * 60 * 60 * 1000;
-        for (const entry of localOrderLedger.values()) {
-            if (!entry?.id || knownOrderIds.has(entry.id)) continue;
-            if (deletedOrderTombstones.has(entry.id) || isOrderArchivedOrDeleted(entry.orderData)) continue;
-            const refCheck = String(entry.orderData?.paymentReference || '').trim();
-            const altIdCheck = String(entry.orderData?.orderId || '').trim();
-            if ((refCheck && deletedOrderTombstones.has(refCheck)) || (altIdCheck && deletedOrderTombstones.has(altIdCheck))) continue;
-            if ((entry.savedAtMs || 0) < cutoffMs) continue;
-            const entryProvider = String(entry.orderData?.payment_provider || '').toLowerCase().trim();
-            const entryMethod = String(entry.orderData?.paymentMethod || '').toLowerCase().trim();
-            if (
-                (entryProvider === 'moolre' || entryMethod === 'moolre') &&
-                !(isAgentUnlockOrderDoc(entry.orderData) && entry.orderData?.persistedToFirestore === false)
-            ) continue;
-            const merged = getMergedOrderData(entry.id, entry.orderData) || entry.orderData;
-            if (isOrderArchivedOrDeleted(merged)) continue;
-            missingOrders.push({
-                orderId: entry.id,
-                orderData: merged,
-                agentOrderData: entry.agentOrderData || null,
-            });
-        }
-
+        // Eliminated missingOrders resurrection mechanism so deleted orders can never be recreated
+        // in Firestore by dashboard sync polling.
         return res.json({
             success: true,
             verifiedUpdates,
             reviewUpdates,
-            missingOrders
+            missingOrders: []
         });
     } catch (err: any) {
         console.error('[Admin Sync Payments Error]:', err.message || err);
@@ -3419,9 +3424,10 @@ async function deleteAdminFirestoreDoc(
 }
 
 async function findAdminOrderDocByField(
-    fieldName: 'id' | 'reference' | 'orderId' | 'paymentReference',
+    fieldName: 'id' | 'reference' | 'orderId' | 'paymentReference' | 'paystackReference',
     value: string,
-    idToken: string
+    idToken: string,
+    collectionName: 'orders' | 'agent_orders' = 'orders'
 ): Promise<{ exists: boolean; id: string; data: Record<string, any> } | null> {
     const cleanVal = String(value || '').trim();
     if (!cleanVal) return null;
@@ -3434,13 +3440,13 @@ async function findAdminOrderDocByField(
                 fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
                     ? getAdminFirestore(adminApp, fbClientConfig.firestoreDatabaseId)
                     : getAdminFirestore(adminApp);
-            const snap = await adminDb.collection('orders').where(fieldName, '==', cleanVal).limit(1).get();
+            const snap = await adminDb.collection(collectionName).where(fieldName, '==', cleanVal).limit(1).get();
             if (snap.empty) return null;
             const d = snap.docs[0];
             return { exists: true, id: d.id, data: d.data() || {} };
         } catch (adminErr: any) {
             if (!idToken || !isAdminSdkPermissionError(adminErr)) {
-                console.warn(`[Admin Firestore Query] orders.${fieldName}=${cleanVal}:`, adminErr?.message || adminErr);
+                console.warn(`[Admin Firestore Query] ${collectionName}.${fieldName}=${cleanVal}:`, adminErr?.message || adminErr);
                 return null;
             }
         }
@@ -3452,7 +3458,7 @@ async function findAdminOrderDocByField(
             `${baseDocsUrl}:runQuery`,
             {
                 structuredQuery: {
-                    from: [{ collectionId: 'orders' }],
+                    from: [{ collectionId: collectionName }],
                     where: {
                         fieldFilter: {
                             field: { fieldPath: fieldName },
@@ -3484,10 +3490,232 @@ async function findAdminOrderDocByField(
             }
         }
     } catch (restErr: any) {
-        console.warn(`[Admin Firestore Query REST] orders.${fieldName}=${cleanVal}:`, restErr?.message || restErr);
+        console.warn(`[Admin Firestore Query REST] ${collectionName}.${fieldName}=${cleanVal}:`, restErr?.message || restErr);
     }
 
     return null;
+}
+
+function sanitizeFirestoreDocId(raw: string): string {
+    return String(raw || '')
+        .trim()
+        .replace(/[^a-zA-Z0-9_-]/g, '_')
+        .slice(0, 128) || `doc_${Date.now()}`;
+}
+
+async function isOrderTombstonedDurable(
+    rawKeys: Array<string | undefined | null>,
+    idToken?: string
+): Promise<boolean> {
+    const cleanKeys = Array.from(new Set(rawKeys.map((k) => String(k || '').trim()).filter(Boolean)));
+    if (cleanKeys.length === 0) return false;
+    if (hasLocalOrderTombstone(cleanKeys)) return true;
+
+    const adminApp = getResolvedAdminApp();
+    if (adminApp) {
+        try {
+            const { getFirestore: getAdminFirestore } = await import('firebase-admin/firestore');
+            const adminDb =
+                fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
+                    ? getAdminFirestore(adminApp, fbClientConfig.firestoreDatabaseId)
+                    : getAdminFirestore(adminApp);
+            for (const key of cleanKeys.slice(0, 6)) {
+                const safeId = sanitizeFirestoreDocId(key);
+                const snap = await adminDb.collection('deleted_orders').doc(safeId).get();
+                if (snap.exists) return true;
+            }
+            const querySnap = await adminDb
+                .collection('deleted_orders')
+                .where('tombstoneKeys', 'array-contains-any', cleanKeys.slice(0, 10))
+                .limit(1)
+                .get();
+            if (!querySnap.empty) return true;
+        } catch (adminErr: any) {
+            if (!idToken || !isAdminSdkPermissionError(adminErr)) {
+                console.warn('[Deleted Order Tombstone Check]:', adminErr?.message || adminErr);
+            }
+        }
+    }
+
+    if (idToken) {
+        for (const key of cleanKeys.slice(0, 6)) {
+            try {
+                const safeId = sanitizeFirestoreDocId(key);
+                const snap = await getAdminFirestoreDoc('deleted_orders', safeId, idToken);
+                if (snap.exists) return true;
+            } catch {}
+        }
+        try {
+            const { baseDocsUrl } = getFirestoreRestBaseUrl();
+            const resp = await axios.post(
+                `${baseDocsUrl}:runQuery`,
+                {
+                    structuredQuery: {
+                        from: [{ collectionId: 'deleted_orders' }],
+                        where: {
+                            fieldFilter: {
+                                field: { fieldPath: 'tombstoneKeys' },
+                                op: 'ARRAY_CONTAINS_ANY',
+                                value: {
+                                    arrayValue: {
+                                        values: cleanKeys.slice(0, 10).map((s) => ({ stringValue: s })),
+                                    },
+                                },
+                            },
+                        },
+                        limit: 1,
+                    },
+                },
+                {
+                    headers: {
+                        Authorization: `Bearer ${idToken}`,
+                        'Content-Type': 'application/json',
+                    },
+                    timeout: 8000,
+                    validateStatus: () => true,
+                }
+            );
+            if (resp.status === 200 && Array.isArray(resp.data)) {
+                if (resp.data.some((row: any) => Boolean(row?.document))) return true;
+            }
+        } catch {}
+    }
+
+    return false;
+}
+
+async function writeDurableDeletedOrderTombstone(
+    primaryDocId: string,
+    keys: string[],
+    entry: OrderAuditEntry,
+    idToken: string
+): Promise<void> {
+    const safeId = sanitizeFirestoreDocId(primaryDocId);
+    const cleanKeys = Array.from(new Set([safeId, primaryDocId, ...keys].map((k) => String(k || '').trim()).filter(Boolean))).slice(0, 20);
+    const existing = await getAdminFirestoreDoc('deleted_orders', safeId, idToken);
+    if (existing.exists) return;
+
+    const payload = {
+        id: safeId,
+        orderId: String(entry.orderId || primaryDocId).slice(0, 128),
+        firestoreDocId: String(entry.firestoreDocId || primaryDocId).slice(0, 128),
+        tombstoneKeys: cleanKeys,
+        deletedBy: String(entry.actorEmail || '').slice(0, 200),
+        deletedByUid: String(entry.actorUid || '').slice(0, 128),
+        reason: String(entry.reason || 'admin_deleted').slice(0, 200),
+        previousStatus: String(entry.previousStatus || '').slice(0, 64),
+        previousPaymentStatus: String(entry.previousPaymentStatus || '').slice(0, 64),
+        deletedAt: { __firestoreTimestamp: entry.timestampIso },
+        deletedAtIso: String(entry.timestampIso).slice(0, 64),
+    };
+
+    const adminApp = getResolvedAdminApp();
+    if (adminApp) {
+        try {
+            const { getFirestore: getAdminFirestore, Timestamp: AdminTimestamp } = await import('firebase-admin/firestore');
+            const adminDb =
+                fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
+                    ? getAdminFirestore(adminApp, fbClientConfig.firestoreDatabaseId)
+                    : getAdminFirestore(adminApp);
+            await adminDb.collection('deleted_orders').doc(safeId).create({
+                ...payload,
+                deletedAt: parseExactFirestoreTimestamp(entry.timestampIso, AdminTimestamp) || AdminTimestamp.now(),
+            });
+            return;
+        } catch (adminErr: any) {
+            if (Number(adminErr?.code) === 6 || /ALREADY_EXISTS/i.test(String(adminErr?.message || ''))) return;
+            if (!idToken || !isAdminSdkPermissionError(adminErr)) throw adminErr;
+        }
+    }
+
+    const { baseDocsUrl } = getFirestoreRestBaseUrl();
+    const fields: Record<string, any> = {};
+    for (const [k, v] of Object.entries(payload)) {
+        const encoded = encodeFirestoreRestValue(v);
+        if (encoded !== undefined) fields[k] = encoded;
+    }
+    const resp = await axios.post(
+        `${baseDocsUrl}/deleted_orders?documentId=${encodeURIComponent(safeId)}`,
+        { fields },
+        {
+            headers: {
+                Authorization: `Bearer ${idToken}`,
+                'Content-Type': 'application/json',
+            },
+            timeout: 12000,
+            validateStatus: () => true,
+        }
+    );
+    if (resp.status === 200 || resp.status === 409) return;
+    const errMsg = resp.data?.error?.message || `Failed to create durable deletion tombstone (HTTP ${resp.status})`;
+    const err: any = new Error(errMsg);
+    err.httpStatus = resp.status;
+    throw err;
+}
+
+async function recordUnmatchedDeletedOrderPayment(params: {
+    orderId: string;
+    reference: string;
+    amountPaidGhs: number | null;
+    paidPesewas: number | null;
+    currency: string;
+    paymentTimestamp: string;
+    gatewayData: any;
+    source: 'webhook' | 'reconciler' | 'verify_payment' | 'payment_status_sync';
+    reason: string;
+}): Promise<void> {
+    const safeId = sanitizeFirestoreDocId(params.reference || params.orderId);
+    const nowIso = new Date().toISOString();
+    const customerEmail = String(params.gatewayData?.customer?.email || '').slice(0, 200);
+    const customerPhone = String(params.gatewayData?.customer?.phone || '').slice(0, 40);
+    const channel = String(params.gatewayData?.channel || '').slice(0, 64);
+
+    const basePayload = {
+        id: safeId,
+        orderId: String(params.orderId || params.reference).slice(0, 128),
+        paymentReference: String(params.reference || params.orderId).slice(0, 128),
+        amountPaid: params.amountPaidGhs,
+        paidPesewas: params.paidPesewas,
+        currency: String(params.currency || 'GHS').toUpperCase().slice(0, 16),
+        paymentTimestamp: String(params.paymentTimestamp || nowIso).slice(0, 64),
+        ...(customerEmail ? { customerEmail } : {}),
+        ...(customerPhone ? { customerPhone } : {}),
+        ...(channel ? { channel } : {}),
+        source: params.source,
+        status: 'requires_review',
+        reason: String(params.reason || 'paid_after_deleted').slice(0, 120),
+    };
+
+    console.warn(
+        `[Unmatched Payment Review] ref=${basePayload.paymentReference} orderId=${basePayload.orderId} amount=${basePayload.amountPaid ?? 'unknown'} ${basePayload.currency} source=${basePayload.source} reason=${basePayload.reason}`
+    );
+
+    const adminApp = getResolvedAdminApp();
+    if (adminApp) {
+        try {
+            const { getFirestore: getAdminFirestore, FieldValue } = await import('firebase-admin/firestore');
+            const adminDb =
+                fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
+                    ? getAdminFirestore(adminApp, fbClientConfig.firestoreDatabaseId)
+                    : getAdminFirestore(adminApp);
+            const docRef = adminDb.collection('unmatched_payments').doc(safeId);
+            const existing = await docRef.get();
+            if (!existing.exists) {
+                await docRef.set({
+                    ...basePayload,
+                    createdAt: FieldValue.serverTimestamp(),
+                    updatedAt: FieldValue.serverTimestamp(),
+                });
+            }
+            return;
+        } catch (err: any) {
+            console.error('[Unmatched Payment Write Error]:', err?.message || err);
+        }
+    } else {
+        console.error(
+            `[Unmatched Payment Persistence Warning] FIREBASE_SERVICE_ACCOUNT is not configured; cannot durably save unmatched_payments/${safeId} without admin credentials.`
+        );
+    }
 }
 
 const serverChristmasOps = {
@@ -4024,7 +4252,14 @@ async function handleAdminDeleteOrder(req: express.Request, res: express.Respons
                     return { exists: snap.exists, id: snap.id, data: snap.data || {} };
                 },
                 findOrderDocByField: async (fieldName, value) => {
-                    return findAdminOrderDocByField(fieldName, value, idToken);
+                    return findAdminOrderDocByField(fieldName, value, idToken, 'orders');
+                },
+                findAgentOrderDocByField: async (fieldName, value) => {
+                    return findAdminOrderDocByField(fieldName, value, idToken, 'agent_orders');
+                },
+                hasCommissionLedger: async (orderId) => {
+                    const snap = await getAdminFirestoreDoc('agent_commissions', orderId, idToken);
+                    return snap.exists;
                 },
                 patchDoc: async (collectionName, docId, updates) => {
                     await patchAdminFirestoreDoc(collectionName, docId, updates, idToken);
@@ -4032,7 +4267,14 @@ async function handleAdminDeleteOrder(req: express.Request, res: express.Respons
                 deleteDoc: async (collectionName, docId) => {
                     await deleteAdminFirestoreDoc(collectionName, docId, idToken);
                 },
+                verifyDocDeleted: async (collectionName, docId) => {
+                    const check = await getAdminFirestoreDoc(collectionName, docId, idToken);
+                    return !check.exists;
+                },
                 isTombstoned: (orderId) => deletedOrderTombstones.has(orderId),
+                isDurableTombstoned: (keys) => isOrderTombstonedDurable(keys, idToken),
+                writeDurableTombstone: (primaryDocId, keys, entry) =>
+                    writeDurableDeletedOrderTombstone(primaryDocId, keys, entry, idToken),
                 recordTombstone: (keys, entry) => recordDeletedOrArchivedOrderInLedger(keys, entry),
                 withLock: (orderId, fn) => withOrderUpdateLock(orderId, fn),
             },
@@ -5023,6 +5265,32 @@ async function updateFirestoreOrderPaymentStatus(
         const agentOrderSnap = await getFirestoreDoc('agent_orders', targetId);
         const agentData = agentOrderSnap?.exists ? agentOrderSnap.data() : null;
 
+        // Guard: Never update or reconstruct a permanently deleted order
+        const deleteCheckKeys = [
+            reference,
+            targetId,
+            String(orderData?.reference || '').trim(),
+            String(orderData?.paymentReference || '').trim(),
+            String(agentData?.paymentReference || '').trim(),
+        ].filter(Boolean);
+        if (await isOrderTombstonedDurable(deleteCheckKeys)) {
+            if (paymentStatus === "success") {
+                await recordUnmatchedDeletedOrderPayment({
+                    orderId: targetId,
+                    reference: String(extraMeta?.paymentReference || reference),
+                    amountPaidGhs: extraMeta?.amountPaid != null ? Number(extraMeta.amountPaid) : null,
+                    paidPesewas: extraMeta?.amountPaid != null ? Math.round(Number(extraMeta.amountPaid) * 100) : null,
+                    currency: String(extraMeta?.currency || 'GHS'),
+                    paymentTimestamp: String(extraMeta?.paymentTimestamp || new Date().toISOString()),
+                    gatewayData: {},
+                    source: 'payment_status_sync',
+                    reason: 'paid_after_deleted',
+                });
+            }
+            console.warn(`[Deleted Order Guard] Refusing to update or reconstruct deleted order ${targetId}`);
+            return;
+        }
+
         // Guard: Never downgrade or mark failed/cancelled/requires_review an order already verified as paid/processing/accepted/delivered/completed
         if (orderData && isProtectedPaidOrFulfilledState(orderData)) {
             const curStatus = String(orderData.status || '').toLowerCase().trim();
@@ -5098,46 +5366,9 @@ async function updateFirestoreOrderPaymentStatus(
             if (orderUpdated && paymentStatus === "success" && isAgentUnlockOrderDoc(orderData) && orderData?.userId) {
                 await grantAgentAccessIdempotent(String(orderData.userId));
             }
-        } else if (agentData && paymentStatus === "success") {
-            // Order existed in agent_orders but not in orders collection - create it in orders
-            const reconstructed = await setFirestoreDoc('orders', targetId, {
-                id: targetId,
-                reference: targetId,
-                paymentStatus: "success",
-                status: "paid",
-                email: agentData.customer_details?.email || "",
-                phone: agentData.customer_details?.phone || "",
-                customerName: agentData.customer_details?.name || "Agent Store Customer",
-                network: agentData.customer_details?.network || "Data Bundle",
-                bundle: agentData.bundle || "Agent Store Bundle",
-                amount: agentData.finalPrice || agentData.agent_price || 0,
-                agentId: agentData.agent_id,
-                agent_id: agentData.agent_id,
-                wholesalePrice: agentData.wholesale_price || 0,
-                wholesale_price: agentData.wholesale_price || 0,
-                agentPrice: agentData.agent_price || 0,
-                agent_price: agentData.agent_price || 0,
-                profit: agentData.profit || 0,
-                agent_profit: agentData.profit || 0,
-                isAgentOrder: true,
-                fastDelivery: Boolean(agentData.fastDelivery),
-                ...(agentData.fastDelivery ? {
-                    fastDeliveryType: agentData.fastDeliveryType || "agent",
-                    fastDeliveryFee: Number(agentData.fastDeliveryFee ?? 1.00),
-                    basePrice: Number(agentData.basePrice || agentData.agent_price || 0),
-                    finalPrice: Number(agentData.finalPrice || agentData.amount || agentData.agent_price || 0),
-                } : {}),
-                ...(extraMeta || {}),
-                createdAt: agentData.created_at || clientServerTimestamp(),
-                updatedAt: clientServerTimestamp()
-            }, true);
-            if (reconstructed) {
-                console.log(`[Server Firestore] Reconstructed order ${targetId} from agent_orders doc`);
-            } else {
-                console.error(`[Server Firestore Write FAILED] Could not reconstruct order ${targetId} from agent_orders in Firestore.`);
-            }
         } else {
-            console.log(`[Server Firestore] Order document ${targetId} not found in Firestore.`);
+            // Never reconstruct a missing/deleted orders document from an orphaned agent_orders record
+            console.log(`[Server Firestore] Order document ${targetId} not found in Firestore (refusing to reconstruct).`);
         }
 
         if (agentOrderSnap && agentOrderSnap.exists) {
@@ -5627,6 +5858,35 @@ async function handlePaystackVerificationRequest(req: express.Request, res: expr
 
             const effectiveAgentUnlockData = existingData || localOrderLedger.get(resolvedId)?.orderData || null;
 
+            // Guard: Never recreate a permanently deleted order during payment verification.
+            // Record the successful payment in unmatched_payments for administrative review instead.
+            const verifyDeleteKeys = [
+                reference,
+                resolvedId,
+                String(existingData?.reference || '').trim(),
+                String(existingData?.paymentReference || '').trim(),
+                String(existingData?.paystackReference || '').trim(),
+            ].filter(Boolean);
+            if (await isOrderTombstonedDurable(verifyDeleteKeys)) {
+                await recordUnmatchedDeletedOrderPayment({
+                    orderId: resolvedId,
+                    reference,
+                    amountPaidGhs: amountInMainCurrency > 0 ? amountInMainCurrency : null,
+                    paidPesewas: amountInMainCurrency > 0 ? Math.round(amountInMainCurrency * 100) : null,
+                    currency,
+                    paymentTimestamp,
+                    gatewayData: paystackData,
+                    source: 'verify_payment',
+                    reason: 'paid_after_deleted',
+                });
+                return res.status(409).json({
+                    success: false,
+                    verified: false,
+                    code: 'ORDER_DELETED_PAYMENT_REVIEW',
+                    error: 'This order was previously deleted. Your payment has been recorded for administrative review — please contact support.',
+                });
+            }
+
             if (resolvedOrder.snap && resolvedOrder.snap.exists) {
                 await updateFirestoreDoc('orders', resolvedId, orderPayload);
                 console.log(`[Server Firestore] Order ${resolvedId} updated to paymentStatus: success (status: ${preservedStatus})`);
@@ -5895,6 +6155,12 @@ const serverPaystackAutoConfirmAdapter: PaystackAutoConfirmAdapter = {
         });
     },
     creditReferralIfEligible,
+    isDeletedOrder: async (keys: string[]) => isOrderTombstonedDurable(keys),
+    recordUnmatchedPayment: async (params) => {
+        await recordUnmatchedDeletedOrderPayment({
+            ...params,
+        });
+    },
 };
 
 let paystackReconcileRunning = false;
@@ -5909,7 +6175,8 @@ async function runBackgroundPaystackReconciliation() {
         // 1. Recent pending Paystack orders from in-process ledger
         for (const entry of localOrderLedger.values()) {
             const d = entry?.orderData || {};
-            if (!entry?.id || deletedOrderTombstones.has(entry.id) || isOrderArchivedOrDeleted(d)) continue;
+            if (!entry?.id || isOrderArchivedOrDeleted(d)) continue;
+            if (hasLocalOrderTombstone([entry.id, d.id, d.reference, d.paymentReference, d.paystackReference])) continue;
             const createdMs = entry.savedAtMs || extractTimestampMs(d.createdAt) || 0;
             if (createdMs && createdMs < cutoffMs) continue;
             candidatesMap.set(entry.id, {
@@ -5942,6 +6209,7 @@ async function runBackgroundPaystackReconciliation() {
                     .get();
                 for (const docSnap of snap.docs) {
                     const d = docSnap.data() || {};
+                    if (await isOrderTombstonedDurable([docSnap.id, d.id, d.reference, d.paymentReference, d.paystackReference])) continue;
                     const createdMs = extractTimestampMs(d.createdAt) || 0;
                     if (createdMs && createdMs < cutoffMs) continue;
                     candidatesMap.set(docSnap.id, {
