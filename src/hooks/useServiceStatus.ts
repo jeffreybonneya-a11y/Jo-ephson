@@ -13,14 +13,54 @@ import {
   getServiceIdForProduct,
 } from "@/src/lib/serviceStatus";
 
+const SERVICE_STATUS_CACHE_KEY = "dgn_last_service_status_v1";
+
 interface ServiceStatusStoreState {
   statuses: Record<ServiceId, ServiceStatusRecord>;
   loading: boolean;
+  quotaExceeded?: boolean;
+}
+
+function readCachedServiceStatusMap(): Record<ServiceId, ServiceStatusRecord> | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = localStorage.getItem(SERVICE_STATUS_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    const next = createDefaultServiceStatusMap();
+    for (const def of ALL_SERVICE_DEFINITIONS) {
+      const remote = parsed[def.id];
+      if (remote && (remote.status === "out_of_stock" || remote.status === "in_stock")) {
+        next[def.id] = {
+          serviceId: def.id,
+          serviceName: remote.serviceName || def.name,
+          description: def.description,
+          status: remote.status,
+          updatedAt: remote.updatedAt,
+          updatedBy: remote.updatedBy,
+        };
+      }
+    }
+    return next;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedServiceStatusMap(map: Record<ServiceId, ServiceStatusRecord>) {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.setItem(SERVICE_STATUS_CACHE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 let storeState: ServiceStatusStoreState = {
-  statuses: createDefaultServiceStatusMap(),
+  statuses: readCachedServiceStatusMap() || createDefaultServiceStatusMap(),
   loading: true,
+  quotaExceeded: false,
 };
 
 let initialized = false;
@@ -33,6 +73,27 @@ function notifyListeners() {
   }
 }
 
+export function applyLocalServiceStatusOverride(
+  serviceId: ServiceId,
+  status: ServiceAvailabilityStatus,
+  serviceName?: string
+) {
+  const def = getServiceDefinition(serviceId);
+  const next: Record<ServiceId, ServiceStatusRecord> = {
+    ...storeState.statuses,
+    [serviceId]: {
+      serviceId,
+      serviceName: serviceName || storeState.statuses[serviceId]?.serviceName || def?.name || serviceId,
+      description: def?.description || storeState.statuses[serviceId]?.description || "",
+      status,
+      updatedAt: new Date().toISOString(),
+    },
+  };
+  writeCachedServiceStatusMap(next);
+  storeState = { ...storeState, statuses: next, loading: false };
+  notifyListeners();
+}
+
 function initSharedServiceStatusListener() {
   if (initialized || typeof window === "undefined") return;
   initialized = true;
@@ -43,6 +104,16 @@ function initSharedServiceStatusListener() {
     .then(({ ok, data }) => {
       if (hasRealtimeSnapshot) return;
       if (ok && data?.success && data?.statuses) {
+        if (data.stale && readCachedServiceStatusMap()) {
+          // Do not overwrite last known good local statuses (e.g. out_of_stock) with a stale fallback
+          storeState = {
+            ...storeState,
+            loading: false,
+            quotaExceeded: Boolean(data.quotaExceeded),
+          };
+          notifyListeners();
+          return;
+        }
         const next = createDefaultServiceStatusMap();
         for (const def of ALL_SERVICE_DEFINITIONS) {
           const remote = data.statuses[def.id];
@@ -57,7 +128,14 @@ function initSharedServiceStatusListener() {
             };
           }
         }
-        storeState = { statuses: next, loading: false };
+        if (!data.stale) {
+          writeCachedServiceStatusMap(next);
+        }
+        storeState = {
+          statuses: next,
+          loading: false,
+          quotaExceeded: Boolean(data.quotaExceeded),
+        };
         notifyListeners();
       } else {
         storeState = { ...storeState, loading: false };
@@ -93,12 +171,21 @@ function initSharedServiceStatusListener() {
             };
           }
         });
-        storeState = { statuses: next, loading: false };
+        writeCachedServiceStatusMap(next);
+        storeState = { statuses: next, loading: false, quotaExceeded: false };
         notifyListeners();
       },
       (err) => {
+        const msg = String((err as any)?.message || err || "").toLowerCase();
+        const isQuota =
+          String((err as any)?.code || "").toLowerCase().includes("resource-exhausted") ||
+          msg.includes("quota");
         logFirestoreNotice("[Service Status]", err);
-        storeState = { ...storeState, loading: false };
+        storeState = {
+          ...storeState,
+          loading: false,
+          ...(isQuota ? { quotaExceeded: true } : {}),
+        };
         notifyListeners();
       }
     );
@@ -169,6 +256,7 @@ export function useServiceStatus() {
   return {
     statuses: state.statuses,
     loading: state.loading,
+    quotaExceeded: Boolean(state.quotaExceeded),
     getStatus,
     isOutOfStock,
     isInStock,

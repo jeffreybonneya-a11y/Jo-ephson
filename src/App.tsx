@@ -420,26 +420,43 @@ export default function App() {
       if (data) setAnnouncement(data as any);
     });
 
-    // Check for returning redirect auth credential
-    getRedirectResult(auth)
-      .then((res) => {
-        if (res?.user && !res.user.isAnonymous) {
-          console.log("[App Auth] Redirect result resolved:", res.user.email);
-          setUser(res.user);
-          setIsAuthLoading(false);
+    // Check for returning redirect auth credential ONLY when a redirect sign-in was initiated
+    // outside an iframe. Calling getRedirectResult unconditionally opens Firebase's hidden auth
+    // iframe, whose ping times out with auth/network-request-failed in preview iframes/strict browsers.
+    let shouldCheckRedirect = false;
+    try {
+      const inIframe = window.self !== window.top;
+      shouldCheckRedirect = !inIframe && sessionStorage.getItem('dgn_auth_redirect_pending') === '1';
+    } catch {
+      shouldCheckRedirect = false;
+    }
+
+    if (shouldCheckRedirect) {
+      getRedirectResult(auth)
+        .then((res) => {
+          if (res?.user && !res.user.isAnonymous) {
+            console.log("[App Auth] Redirect result resolved:", res.user.email);
+            setUser(res.user);
+            setIsAuthLoading(false);
+            try {
+              localStorage.setItem('dgn_authenticated_user', 'true');
+              localStorage.setItem('dgn_auth_uid', res.user.uid);
+              if (res.user.email) localStorage.setItem('dgn_auth_email', res.user.email);
+            } catch {}
+            syncUserCustomerRecord(res.user).catch(console.warn);
+          }
+        })
+        .catch((err) => {
+          if (err?.code && err.code !== 'auth/popup-closed-by-user') {
+            console.warn("[App Auth] getRedirectResult notice:", err);
+          }
+        })
+        .finally(() => {
           try {
-            localStorage.setItem('dgn_authenticated_user', 'true');
-            localStorage.setItem('dgn_auth_uid', res.user.uid);
-            if (res.user.email) localStorage.setItem('dgn_auth_email', res.user.email);
+            sessionStorage.removeItem('dgn_auth_redirect_pending');
           } catch {}
-          syncUserCustomerRecord(res.user).catch(console.warn);
-        }
-      })
-      .catch((err) => {
-        if (err?.code && err.code !== 'auth/popup-closed-by-user') {
-          console.warn("[App Auth] getRedirectResult notice:", err);
-        }
-      });
+        });
+    }
 
     const authUnsubscribe = onAuthStateChanged(auth, async (authUser) => {
       // Prioritize active auth instance or restore from currentUser

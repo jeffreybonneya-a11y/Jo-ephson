@@ -186,9 +186,13 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
         console.warn("[AuthModal] Pop-up blocked by browser policy. Attempting redirect fallback...");
         if (!isIframe) {
           try {
+            sessionStorage.setItem('dgn_auth_redirect_pending', '1');
             await signInWithRedirect(auth, provider);
             return;
           } catch (redirectErr) {
+            try {
+              sessionStorage.removeItem('dgn_auth_redirect_pending');
+            } catch {}
             console.warn("[AuthModal] Redirect fallback notice:", redirectErr);
           }
         }
@@ -214,7 +218,9 @@ export default function AuthModal({ isOpen, onClose }: AuthModalProps) {
           ? "Google login encountered an iframe restriction. Please click 'Open App in New Tab 🔗' below to sign in!"
           : "Google login encountered an internal error. Please try again!";
       } else if (error.code === 'auth/network-request-failed' || error.message?.includes('network-request-failed')) {
-        errorMessage = "Network connection error. Please check your internet connection.";
+        errorMessage = isIframe
+          ? "Google Sign-In could not reach Firebase inside the preview frame. Click 'Open App in New Tab' below to sign in, or check your connection/ad-blocker."
+          : "Network connection error. Please check your internet connection or disable ad-blockers and try again.";
       } else if (error.code === 'auth/invalid-credential' || error.message?.includes('invalid-credential')) {
         errorMessage = "Invalid or expired Google credential. Please try again!";
       } else if (error.code) {

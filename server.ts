@@ -50,6 +50,7 @@ import {
   type PaystackAutoConfirmAdapter,
   type PendingPaystackCandidate,
 } from './src/server/paystackAutoConfirm';
+import { testPostgresConnection } from './src/server/postgres';
 import {
   BASELINE_AIRTELTIGO_BUNDLES,
   BASELINE_MTN_BUNDLES,
@@ -2649,17 +2650,19 @@ app.use(
     })
 );
 
+let lastKnownServiceStatusMap: Record<string, any> | null = null;
+
+function buildDefaultServiceStatusMap(): Record<string, any> {
+    const fallback: Record<string, any> = {};
+    for (const s of ALL_SERVICES_DEF) {
+        fallback[s.id] = { serviceId: s.id, serviceName: s.name, status: 'in_stock', updatedAt: null };
+    }
+    return fallback;
+}
+
 async function fetchServiceStatusMapUncached(): Promise<Record<string, any>> {
     const docs = await serverFirestoreOps.listCollection('service_status', 50);
-    const statusMap: Record<string, any> = {};
-    for (const s of ALL_SERVICES_DEF) {
-        statusMap[s.id] = {
-            serviceId: s.id,
-            serviceName: s.name,
-            status: 'in_stock',
-            updatedAt: null
-        };
-    }
+    const statusMap: Record<string, any> = buildDefaultServiceStatusMap();
     for (const d of docs) {
         const data = d.data();
         const sid = data.serviceId || d.id;
@@ -2672,6 +2675,7 @@ async function fetchServiceStatusMapUncached(): Promise<Record<string, any>> {
             };
         }
     }
+    lastKnownServiceStatusMap = statusMap;
     return statusMap;
 }
 
@@ -2681,12 +2685,16 @@ app.get('/api/service-status', async (_req, res) => {
         const statusMap = await getCachedOrFetch('service_status', 45_000, fetchServiceStatusMapUncached);
         return res.json({ success: true, statuses: statusMap });
     } catch (err: any) {
-        console.warn('[Service Status Get Notice]:', err.message || err);
-        const fallback: Record<string, any> = {};
-        for (const s of ALL_SERVICES_DEF) {
-            fallback[s.id] = { serviceId: s.id, serviceName: s.name, status: 'in_stock' };
-        }
-        return res.json({ success: true, statuses: fallback });
+        const msg = err?.message || String(err);
+        console.warn('[Service Status Get Notice]:', msg);
+        const isQuota = msg.toLowerCase().includes('quota') || msg.toLowerCase().includes('resource_exhausted') || msg.toLowerCase().includes('429');
+        const fallback = lastKnownServiceStatusMap || buildDefaultServiceStatusMap();
+        return res.json({
+            success: true,
+            statuses: fallback,
+            stale: true,
+            ...(isQuota ? { quotaExceeded: true } : {}),
+        });
     }
 });
 
@@ -6845,6 +6853,22 @@ async function startServer() {
       }
       console.log('[Paystack Reconciler] Automatic background payment reconciliation enabled (60s interval).');
     }
+    void (async () => {
+      const pgCheck = await testPostgresConnection();
+      if (pgCheck.status === 'connected') {
+        console.log(
+          `[PostgreSQL] Connection check succeeded (SELECT 1 ok in ${pgCheck.latencyMs ?? 0}ms). Firebase remains active for all operations.`
+        );
+      } else if (pgCheck.status === 'not_configured') {
+        console.log(
+          '[PostgreSQL] Connection check skipped: DATABASE_URL is not configured in this environment. Firebase remains active for all operations.'
+        );
+      } else {
+        console.error(
+          `[PostgreSQL] Connection check failed: ${pgCheck.error || 'Unknown error'}. Firebase remains active for all operations.`
+        );
+      }
+    })();
   });
 }
 

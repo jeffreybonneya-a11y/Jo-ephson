@@ -10,6 +10,8 @@ import { Loader2, ShieldCheck, CheckCircle2, XCircle, RefreshCw, AlertTriangle, 
 import { toast } from "sonner";
 import { usePaymentAvailability, updatePaymentAvailabilitySetting } from "@/src/hooks/usePaymentAvailability";
 import type { PaymentGatewayChoice } from "@/src/lib/moolre";
+import { applyLocalServiceStatusOverride } from "@/src/hooks/useServiceStatus";
+import type { ServiceId } from "@/src/lib/serviceStatus";
 
 interface ServiceItem {
   id: string;
@@ -34,6 +36,7 @@ export default function AdminServiceStatusManager() {
   const [services, setServices] = useState<ServiceItem[]>(DEFAULT_SERVICES);
   const [loading, setLoading] = useState(true);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
+  const [statusQuotaExceeded, setStatusQuotaExceeded] = useState(false);
   const [updatingGateway, setUpdatingGateway] = useState<PaymentGatewayChoice | null>(null);
   const {
     availability: paymentAvailability,
@@ -48,6 +51,7 @@ export default function AdminServiceStatusManager() {
         const res = await fetch(getApiUrl("/api/service-status"));
         const data = await res.json().catch(() => ({}));
         if (res.ok && data.success && data.statuses) {
+          if (data.quotaExceeded) setStatusQuotaExceeded(true);
           const updated = DEFAULT_SERVICES.map((def) => {
             const remote = data.statuses[def.id];
             if (remote) {
@@ -77,6 +81,7 @@ export default function AdminServiceStatusManager() {
       unsubscribe = onSnapshot(
         colRef,
         (snap) => {
+          setStatusQuotaExceeded(false);
           const map: Record<string, any> = {};
           snap.docs.forEach((d) => {
             map[d.id] = d.data();
@@ -98,6 +103,10 @@ export default function AdminServiceStatusManager() {
           setLoading(false);
         },
         (err) => {
+          const msg = String((err as any)?.message || err || "").toLowerCase();
+          if (msg.includes("quota") || String((err as any)?.code || "").toLowerCase().includes("resource-exhausted")) {
+            setStatusQuotaExceeded(true);
+          }
           console.warn("[Service Status] Snapshot listener notice:", err?.message || err);
         }
       );
@@ -143,6 +152,22 @@ export default function AdminServiceStatusManager() {
         });
       }
 
+      // Sync immediately into shared client store + cache so storefront reflects change right away
+      applyLocalServiceStatusOverride(serviceId as ServiceId, newStatus, targetSvc?.name);
+
+      // Invalidate server-side service_status & bootstrap caches immediately (avoid 45-60s stale reads)
+      const token = await auth.currentUser?.getIdToken().catch(() => null);
+      if (token) {
+        fetch(getApiUrl("/api/admin/cache/invalidate"), {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ scope: "settings" }),
+        }).catch(() => {});
+      }
+
       // Optimistic state update
       setServices((prev) =>
         prev.map((s) => (s.id === serviceId ? { ...s, status: newStatus } : s))
@@ -152,8 +177,15 @@ export default function AdminServiceStatusManager() {
         `${targetSvc?.name || serviceId} marked as ${newStatus === "in_stock" ? "In Stock 🟢" : "Out of Stock 🔴"}`
       );
     } catch (err: any) {
+      const msg = String(err?.message || err || "");
+      const isQuota = msg.toLowerCase().includes("quota") || String(err?.code || "").toLowerCase().includes("resource-exhausted");
+      if (isQuota) setStatusQuotaExceeded(true);
       console.error("[Service Status Update Error]:", err);
-      toast.error(err?.message || "Failed to update service status in database");
+      toast.error(
+        isQuota
+          ? "Firestore daily quota exceeded. Service status could not be updated until quota resets at midnight Pacific."
+          : msg || "Failed to update service status in database"
+      );
     } finally {
       setUpdatingId(null);
     }
@@ -360,7 +392,28 @@ export default function AdminServiceStatusManager() {
         </div>
       </CardHeader>
 
-      <CardContent className="p-6 sm:p-8">
+      <CardContent className="p-6 sm:p-8 space-y-4">
+        {statusQuotaExceeded && (
+          <div className="p-4 rounded-2xl border-2 border-amber-500/40 bg-amber-500/10 flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-amber-500 shrink-0 mt-0.5" />
+            <div className="text-xs sm:text-sm">
+              <p className="font-black text-amber-700 dark:text-amber-300 uppercase tracking-tight">
+                Firestore daily read quota reached
+              </p>
+              <p className="font-medium text-amber-800/90 dark:text-amber-200/90 mt-0.5">
+                Live stock status cannot be re-read from Firestore right now, so changes may not sync to other visitors until the free daily quota resets at midnight Pacific.{" "}
+                <a
+                  href="https://console.firebase.google.com/project/gen-lang-client-0995971216/firestore/databases/ai-studio-a987bde9-8b24-4701-9f29-ec4c734ab001/data?openUpgradeDialog=true"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="underline font-bold"
+                >
+                  Upgrade database quota
+                </a>
+              </p>
+            </div>
+          </div>
+        )}
         {loading ? (
           <div className="flex flex-col items-center justify-center py-16">
             <Loader2 className="w-8 h-8 animate-spin text-primary mb-3" />

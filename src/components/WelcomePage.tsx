@@ -7,7 +7,6 @@ import {
   signInWithPopup, 
   signInWithCredential, 
   signInWithRedirect, 
-  getRedirectResult, 
   browserPopupRedirectResolver 
 } from 'firebase/auth';
 import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
@@ -38,42 +37,7 @@ export default function WelcomePage({ onLoginSuccess }: WelcomePageProps) {
     }
   }, []);
 
-  // Handle returning redirect results if redirect auth flow was used
-  useEffect(() => {
-    let isMounted = true;
-    getRedirectResult(auth)
-      .then(async (result) => {
-        if (!isMounted || !result || !result.user) return;
-        const user = result.user;
-        console.log("[WelcomePage] Google Redirect Sign-In resolved successfully:", user.email);
-
-        try {
-          localStorage.setItem('dgn_authenticated_user', 'true');
-          localStorage.setItem('dgn_auth_uid', user.uid);
-          if (user.email) localStorage.setItem('dgn_auth_email', user.email);
-        } catch {}
-
-        syncUserCustomerRecord(user).catch((err) => {
-          console.warn("[WelcomePage] Background customer record sync notice:", err);
-        });
-
-        const userFullName = user.displayName || (user.email ? user.email.split('@')[0] : 'Customer');
-        toast.success(`Welcome to DATAGHANAnow, ${userFullName}!`);
-        if (onLoginSuccess) {
-          onLoginSuccess();
-        }
-      })
-      .catch((redirectErr: any) => {
-        if (!isMounted) return;
-        if (redirectErr?.code && redirectErr.code !== 'auth/popup-closed-by-user') {
-          console.error("[WelcomePage] Redirect sign-in error:", redirectErr);
-        }
-      });
-
-    return () => {
-      isMounted = false;
-    };
-  }, [onLoginSuccess]);
+  // Returning redirect results are handled centrally in App.tsx (guarded by dgn_auth_redirect_pending)
 
   // Initialize Monetag In-Page Push zone 11767716 ONLY when WelcomePage is active and user is unauthenticated
   useEffect(() => {
@@ -270,9 +234,13 @@ export default function WelcomePage({ onLoginSuccess }: WelcomePageProps) {
         console.warn("[Firebase Auth] Pop-up blocked by browser policy. Attempting redirect fallback...");
         if (!isIframe) {
           try {
+            sessionStorage.setItem('dgn_auth_redirect_pending', '1');
             await signInWithRedirect(auth, provider);
             return;
           } catch (redirectErr) {
+            try {
+              sessionStorage.removeItem('dgn_auth_redirect_pending');
+            } catch {}
             console.warn("[Firebase Auth] Redirect fallback notice:", redirectErr);
           }
         }
@@ -295,7 +263,9 @@ export default function WelcomePage({ onLoginSuccess }: WelcomePageProps) {
       } else if (error.code === 'auth/operation-not-supported-in-this-environment') {
         userFriendlyMsg = "Pop-up authentication is not supported in this browser environment. Please open in Chrome or Safari directly.";
       } else if (error.code === 'auth/network-request-failed' || error.message?.includes('network-request-failed')) {
-        userFriendlyMsg = "Network connection interrupted. Please check your internet connection and try again.";
+        userFriendlyMsg = isIframe
+          ? "Google Sign-In could not reach Firebase inside the preview frame. Click 'Open App in New Tab' to sign in, or check your connection/ad-blocker."
+          : "Network connection interrupted. Please check your internet connection or disable ad-blockers and try again.";
       } else if (error.code === 'auth/internal-error' || error.message?.includes('internal-error')) {
         userFriendlyMsg = isIframe 
           ? "Google Sign-In encountered an iframe restriction. Open in a new tab to complete login!"

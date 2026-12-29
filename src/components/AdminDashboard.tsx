@@ -5,6 +5,7 @@ import {
   subscribePublicSetting,
   subscribePublicBundles,
   isFirestoreQuotaCoolingDown,
+  isFirestoreQuotaError,
   logFirestoreNotice,
   invalidatePublicCatalogCaches,
   getBundleOfferKey,
@@ -265,6 +266,8 @@ export default function AdminDashboard() {
   const [complaintFilter, setComplaintFilter] = useState<"all" | "open" | "in_progress" | "resolved">("all");
   const [isRefreshingComplaints, setIsRefreshingComplaints] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [ordersQuotaExceeded, setOrdersQuotaExceeded] = useState(false);
+  const [ordersLoadError, setOrdersLoadError] = useState<string | null>(null);
   const [editingBundle, setEditingBundle] = useState<Bundle | null>(null);
 
 
@@ -471,13 +474,18 @@ export default function AdminDashboard() {
 
     const quotaBlocked = isFirestoreQuotaCoolingDown();
     const noop = () => {};
+    if (quotaBlocked) {
+      setOrdersQuotaExceeded(true);
+    }
 
-    // 3. Listen for Orders (bounded to 500 most recent orders to keep reads & memory lean)
+    // 3. Listen for Orders (bounded to 150 most recent orders to preserve daily read quota)
     const unsubOrders = quotaBlocked
       ? noop
       : onSnapshot(
-          query(collection(db, "orders"), orderBy("createdAt", "desc"), limit(500)),
+          query(collection(db, "orders"), orderBy("createdAt", "desc"), limit(150)),
           (snapshot) => {
+            setOrdersQuotaExceeded(false);
+            setOrdersLoadError(null);
             const allOrders = snapshot.docs.map((doc) => ({
               ...(doc.data() as any),
               id: doc.id,
@@ -522,6 +530,11 @@ export default function AdminDashboard() {
             }
           },
           (err: any) => {
+            if (isFirestoreQuotaError(err)) {
+              setOrdersQuotaExceeded(true);
+            } else {
+              setOrdersLoadError(err?.message || String(err));
+            }
             logFirestoreNotice("[Admin Orders]", err);
           }
         );
@@ -530,135 +543,6 @@ export default function AdminDashboard() {
       setNotifierCount(0);
     };
     window.addEventListener('RESET_ADMIN_NOTIFIER', handleResetNotifierEvent);
-
-    // 4. Listen for Messages (bounded)
-    const unsubMessages = quotaBlocked
-      ? noop
-      : onSnapshot(
-          query(collection(db, "messages"), orderBy("createdAt", "desc"), limit(100)),
-          (snapshot) => {
-            setMessages(
-              snapshot.docs.map(
-                (doc) => ({ id: doc.id, ...doc.data() }) as Message,
-              ),
-            );
-          },
-          (err: any) => {
-            logFirestoreNotice("[Admin Messages]", err);
-          }
-        );
-
-    // 5. Fetch Users (bounded)
-    const unsubUsers = quotaBlocked
-      ? noop
-      : onSnapshot(
-          query(collection(db, "users"), limit(300)),
-          (snapshot) => {
-            setUsers(
-              snapshot.docs.map(
-                (doc) => ({ id: doc.id, ...doc.data() }) as any as UserProfile,
-              ),
-            );
-          },
-          (err: any) => {
-            logFirestoreNotice("[Admin Users]", err);
-          }
-        );
-
-    // 6. Listen for Complaints (bounded)
-    const unsubComplaints = quotaBlocked
-      ? noop
-      : onSnapshot(
-          query(collection(db, "complaints"), orderBy("createdAt", "desc"), limit(200)),
-          (snapshot) => {
-            setComplaints(
-              snapshot.docs.map(
-                (doc) => ({ id: doc.id, ...doc.data() }) as Complaint,
-              ),
-            );
-          },
-          (err: any) => {
-            logFirestoreNotice("[Admin Complaints]", err);
-          }
-        );
-
-    // 7. Listen for Agents & keep sanitized public /agent_stores catalog in sync (once per session)
-    const syncedAgentStoreIds = new Set<string>();
-    let didSessionAgentSync = false;
-    try {
-      didSessionAgentSync = sessionStorage.getItem('dgn_agent_stores_synced_v1') === '1';
-    } catch {}
-    const unsubAgents = quotaBlocked
-      ? noop
-      : onSnapshot(
-          query(collection(db, "agents"), limit(200)),
-          (snapshot) => {
-            const list = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
-            setAgents(list);
-            if (!didSessionAgentSync) {
-              didSessionAgentSync = true;
-              try { sessionStorage.setItem('dgn_agent_stores_synced_v1', '1'); } catch {}
-              list.forEach((ag: any) => {
-                if (!ag?.id || !ag?.agent_slug || !ag?.agent_name || syncedAgentStoreIds.has(ag.id)) return;
-                syncedAgentStoreIds.add(ag.id);
-                setDoc(
-                  doc(db, "agent_stores", ag.id),
-                  {
-                    id: ag.id,
-                    agent_name: String(ag.agent_name).trim(),
-                    agent_slug: String(ag.agent_slug).trim(),
-                    prices: ag.prices || {},
-                    updated_at: serverTimestamp(),
-                  },
-                  { merge: true }
-                ).catch(() => {});
-              });
-            }
-          },
-          (err: any) => {
-            logFirestoreNotice("[Admin Agents]", err);
-          }
-        );
-
-    // 8. Listen for Profit Requests (bounded)
-    const unsubProfitRequests = quotaBlocked
-      ? noop
-      : onSnapshot(
-          query(collection(db, "profit_requests"), limit(200)),
-          (snapshot) => {
-            const list = snapshot.docs.map((doc) => ({
-              id: doc.id,
-              ...doc.data(),
-            }));
-            setProfitRequests(list);
-          },
-          (err: any) => {
-            logFirestoreNotice("[Admin Profit Requests]", err);
-          }
-        );
-
-    // 8b. Listen for Unmatched Payments requiring admin review (bounded, sorted client-side)
-    const unsubUnmatchedPayments = quotaBlocked
-      ? noop
-      : onSnapshot(
-          query(collection(db, "unmatched_payments"), limit(50)),
-          (snapshot) => {
-            const list = snapshot.docs
-              .map((d) => ({
-                id: d.id,
-                ...d.data(),
-              }))
-              .sort((a: any, b: any) => {
-                const aMs = getCustomerTimestampMillis(a.detectedAt || a.createdAtIso || a.updatedAt);
-                const bMs = getCustomerTimestampMillis(b.detectedAt || b.createdAtIso || b.updatedAt);
-                return bMs - aMs;
-              });
-            setUnmatchedPayments(list);
-          },
-          (err: any) => {
-            logFirestoreNotice("[Admin Unmatched Payments]", err);
-          }
-        );
 
     // 9. Listen for Results Checker Settings (shared cache)
     const unsubResultsChecker = subscribePublicSetting(
@@ -838,12 +722,6 @@ export default function AdminDashboard() {
       unsubAnnouncement();
       unsubBundles();
       unsubOrders();
-      unsubMessages();
-      unsubUsers();
-      unsubComplaints();
-      unsubAgents();
-      unsubProfitRequests();
-      unsubUnmatchedPayments();
       unsubResultsChecker();
       unsubFreeData();
       unsubReferralPromo();
@@ -854,20 +732,117 @@ export default function AdminDashboard() {
     };
   }, []);
 
-  // Load referrals only when the Free Data Settings tab is opened
+  // Lazy-load secondary admin collections only when their tab is opened (prevents burning daily read quota)
   useEffect(() => {
-    if (activeAdminTab !== "disable_free_data" || isFirestoreQuotaCoolingDown()) return;
-    const unsubAllReferrals = onSnapshot(
-      query(collection(db, "referrals"), limit(200)),
-      (snapshot) => {
-        const list = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
-        setAllReferralsList(list);
-      },
-      (err) => {
-        logFirestoreNotice("[Admin Referrals]", err);
-      }
-    );
-    return () => unsubAllReferrals();
+    if (isFirestoreQuotaCoolingDown()) return;
+    if (activeAdminTab === "users") {
+      const unsubUsers = onSnapshot(
+        query(collection(db, "users"), limit(200)),
+        (snapshot) => {
+          setUsers(
+            snapshot.docs.map(
+              (d) => ({ id: d.id, ...d.data() }) as any as UserProfile,
+            ),
+          );
+        },
+        (err: any) => logFirestoreNotice("[Admin Users]", err)
+      );
+      return () => unsubUsers();
+    }
+    if (activeAdminTab === "complaints") {
+      const unsubComplaints = onSnapshot(
+        query(collection(db, "complaints"), orderBy("createdAt", "desc"), limit(150)),
+        (snapshot) => {
+          setComplaints(
+            snapshot.docs.map((d) => ({ id: d.id, ...d.data() }) as Complaint),
+          );
+        },
+        (err: any) => logFirestoreNotice("[Admin Complaints]", err)
+      );
+      const unsubMessages = onSnapshot(
+        query(collection(db, "messages"), orderBy("createdAt", "desc"), limit(100)),
+        (snapshot) => {
+          setMessages(
+            snapshot.docs.map((d) => ({ id: d.id, ...d.data() }) as Message),
+          );
+        },
+        (err: any) => logFirestoreNotice("[Admin Messages]", err)
+      );
+      return () => {
+        unsubComplaints();
+        unsubMessages();
+      };
+    }
+    if (activeAdminTab === "agents") {
+      const syncedAgentStoreIds = new Set<string>();
+      let didSessionAgentSync = false;
+      try {
+        didSessionAgentSync = sessionStorage.getItem('dgn_agent_stores_synced_v1') === '1';
+      } catch {}
+      const unsubAgents = onSnapshot(
+        query(collection(db, "agents"), limit(150)),
+        (snapshot) => {
+          const list = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+          setAgents(list);
+          if (!didSessionAgentSync) {
+            didSessionAgentSync = true;
+            try { sessionStorage.setItem('dgn_agent_stores_synced_v1', '1'); } catch {}
+            list.forEach((ag: any) => {
+              if (!ag?.id || !ag?.agent_slug || !ag?.agent_name || syncedAgentStoreIds.has(ag.id)) return;
+              syncedAgentStoreIds.add(ag.id);
+              setDoc(
+                doc(db, "agent_stores", ag.id),
+                {
+                  id: ag.id,
+                  agent_name: String(ag.agent_name).trim(),
+                  agent_slug: String(ag.agent_slug).trim(),
+                  prices: ag.prices || {},
+                  updated_at: serverTimestamp(),
+                },
+                { merge: true }
+              ).catch(() => {});
+            });
+          }
+        },
+        (err: any) => logFirestoreNotice("[Admin Agents]", err)
+      );
+      const unsubProfitRequests = onSnapshot(
+        query(collection(db, "profit_requests"), limit(150)),
+        (snapshot) => {
+          setProfitRequests(snapshot.docs.map((d) => ({ id: d.id, ...d.data() })));
+        },
+        (err: any) => logFirestoreNotice("[Admin Profit Requests]", err)
+      );
+      const unsubUnmatchedPayments = onSnapshot(
+        query(collection(db, "unmatched_payments"), limit(50)),
+        (snapshot) => {
+          const list = snapshot.docs
+            .map((d) => ({ id: d.id, ...d.data() }))
+            .sort((a: any, b: any) => {
+              const aMs = getCustomerTimestampMillis(a.detectedAt || a.createdAtIso || a.updatedAt);
+              const bMs = getCustomerTimestampMillis(b.detectedAt || b.createdAtIso || b.updatedAt);
+              return bMs - aMs;
+            });
+          setUnmatchedPayments(list);
+        },
+        (err: any) => logFirestoreNotice("[Admin Unmatched Payments]", err)
+      );
+      return () => {
+        unsubAgents();
+        unsubProfitRequests();
+        unsubUnmatchedPayments();
+      };
+    }
+    if (activeAdminTab === "disable_free_data") {
+      const unsubAllReferrals = onSnapshot(
+        query(collection(db, "referrals"), limit(150)),
+        (snapshot) => {
+          setAllReferralsList(snapshot.docs.map((d) => ({ id: d.id, ...d.data() })));
+        },
+        (err) => logFirestoreNotice("[Admin Referrals]", err)
+      );
+      return () => unsubAllReferrals();
+    }
   }, [activeAdminTab]);
 
   const ordersRef = React.useRef<any[]>([]);
@@ -3243,9 +3218,36 @@ export default function AdminDashboard() {
                     <TableRow>
                       <TableCell
                         colSpan={5}
-                        className="h-32 text-center text-slate-400 font-bold dark:bg-slate-950"
+                        className="h-36 text-center dark:bg-slate-950 p-6"
                       >
-                        No matching paid orders found. Successfully paid orders will appear here in real time 👑
+                        {ordersQuotaExceeded ? (
+                          <div className="max-w-lg mx-auto space-y-2 text-amber-700 dark:text-amber-300">
+                            <div className="flex items-center justify-center gap-2 font-black text-sm uppercase">
+                              <AlertTriangle className="w-5 h-5 text-amber-500 shrink-0" />
+                              Firestore daily read quota exceeded
+                            </div>
+                            <p className="text-xs font-medium text-amber-800/90 dark:text-amber-200/90 leading-relaxed">
+                              Your orders are safe in the database, but today&apos;s free-tier daily read limit has been reached (HTTP 429). Quota resets at midnight Pacific, or you can upgrade the database limit directly in Firebase Console.
+                            </p>
+                            <a
+                              href="https://console.firebase.google.com/project/gen-lang-client-0995971216/firestore/databases/ai-studio-a987bde9-8b24-4701-9f29-ec4c734ab001/data?openUpgradeDialog=true"
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1.5 text-xs font-black underline hover:opacity-80"
+                            >
+                              Open Firebase Quota &amp; Upgrade <ExternalLink className="w-3.5 h-3.5" />
+                            </a>
+                          </div>
+                        ) : ordersLoadError ? (
+                          <div className="max-w-lg mx-auto space-y-1 text-red-600 dark:text-red-400">
+                            <p className="font-black text-sm uppercase">Could not load orders</p>
+                            <p className="text-xs font-medium opacity-90">{ordersLoadError}</p>
+                          </div>
+                        ) : (
+                          <span className="text-slate-400 font-bold">
+                            No matching paid orders found. Successfully paid orders will appear here in real time 👑
+                          </span>
+                        )}
                       </TableCell>
                     </TableRow>
                   ) : (
