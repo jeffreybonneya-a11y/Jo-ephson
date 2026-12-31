@@ -126,7 +126,7 @@ export default function Navbar({
 
       window.addEventListener('RESET_ADMIN_NOTIFIER', handleResetNotifier);
 
-      if (isFirestoreQuotaCoolingDown()) {
+      if (isFirestoreQuotaCoolingDown() || isAdminView) {
         return () => window.removeEventListener('RESET_ADMIN_NOTIFIER', handleResetNotifier);
       }
 
@@ -142,50 +142,47 @@ export default function Navbar({
         }
       );
 
-      let unsubOrders: (() => void) | null = null;
-      if (!isAdminView) {
-        const qOrders = query(collection(db, 'orders'), orderBy('createdAt', 'desc'), limit(50));
-        let lastOrderCount = -1;
-        unsubOrders = onSnapshot(
-          qOrders,
-          (snapshot) => {
-            const resetTimeMs = getResetTime();
-            const visibleOrders = snapshot.docs.filter((docSnap) => {
-              const o = { ...(docSnap.data() as Record<string, any>), id: docSnap.id, firestoreDocId: docSnap.id };
-              if (!isOrderSuccessfullyPaid(o)) return false;
-              const orderTime = getOrderMillis(docSnap);
-              return orderTime > resetTimeMs;
-            });
+      const qOrders = query(collection(db, 'orders'), orderBy('createdAt', 'desc'), limit(50));
+      let lastOrderCount = -1;
+      const unsubOrders = onSnapshot(
+        qOrders,
+        (snapshot) => {
+          const resetTimeMs = getResetTime();
+          const visibleOrders = snapshot.docs.filter((docSnap) => {
+            const o = { ...(docSnap.data() as Record<string, any>), id: docSnap.id, firestoreDocId: docSnap.id };
+            if (!isOrderSuccessfullyPaid(o)) return false;
+            const orderTime = getOrderMillis(docSnap);
+            return orderTime > resetTimeMs;
+          });
 
-            const newOrdersCount = visibleOrders.length;
-            if (lastOrderCount !== -1 && newOrdersCount > lastOrderCount) {
-              try {
-                const ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
-                const osc = ctx.createOscillator();
-                const gain = ctx.createGain();
-                osc.type = 'sine';
-                osc.frequency.setValueAtTime(587.33, ctx.currentTime);
-                osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.2);
-                gain.gain.setValueAtTime(0.3, ctx.currentTime);
-                gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.5);
-                osc.connect(gain);
-                gain.connect(ctx.destination);
-                osc.start();
-                osc.stop(ctx.currentTime + 0.5);
-              } catch {
-                // Audio context policy catch
-              }
-              toast.success(`NEW ORDER RECEIVED! (${newOrdersCount} new)`);
+          const newOrdersCount = visibleOrders.length;
+          if (lastOrderCount !== -1 && newOrdersCount > lastOrderCount) {
+            try {
+              const ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
+              const osc = ctx.createOscillator();
+              const gain = ctx.createGain();
+              osc.type = 'sine';
+              osc.frequency.setValueAtTime(587.33, ctx.currentTime);
+              osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.2);
+              gain.gain.setValueAtTime(0.3, ctx.currentTime);
+              gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.5);
+              osc.connect(gain);
+              gain.connect(ctx.destination);
+              osc.start();
+              osc.stop(ctx.currentTime + 0.5);
+            } catch {
+              // Audio context policy catch
             }
-            lastOrderCount = newOrdersCount;
-            ordersCount = newOrdersCount;
-            updateCount();
-          },
-          (err) => {
-            logFirestoreNotice('Navbar Orders', err);
+            toast.success(`NEW ORDER RECEIVED! (${newOrdersCount} new)`);
           }
-        );
-      }
+          lastOrderCount = newOrdersCount;
+          ordersCount = newOrdersCount;
+          updateCount();
+        },
+        (err) => {
+          logFirestoreNotice('Navbar Orders', err);
+        }
+      );
 
       const qProfitRequests = query(collection(db, 'profit_requests'), where('status', '==', 'pending'), limit(50));
       const unsubProfitRequests = onSnapshot(
@@ -202,7 +199,7 @@ export default function Navbar({
       return () => {
         window.removeEventListener('RESET_ADMIN_NOTIFIER', handleResetNotifier);
         unsubMessages();
-        if (unsubOrders) unsubOrders();
+        unsubOrders();
         unsubProfitRequests();
       };
     } else {

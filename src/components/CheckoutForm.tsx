@@ -18,7 +18,6 @@ import { getGatewayUnavailableMessage, isGatewayAvailable, resolveSelectedGatewa
 import { MOOLRE_PAYMENT_CHARGE, MOOLRE_PAYMENT_CHARGE_LABEL, roundMoney } from "@/src/lib/paymentFees";
 import {
   doc,
-  onSnapshot,
   setDoc,
   serverTimestamp,
 } from "firebase/firestore";
@@ -384,7 +383,6 @@ export default function CheckoutForm({
 
   useEffect(() => {
     let interval: any;
-    let unsubscribe: (() => void) | undefined;
 
     if (orderStatus === "processing" && orderId) {
       // 1. Primary: Secure token-based HTTP status polling
@@ -408,28 +406,10 @@ export default function CheckoutForm({
 
       pollStatus();
       interval = setInterval(pollStatus, 3000);
-
-      // 2. Secondary: Firestore listener if permitted
-      try {
-        unsubscribe = onSnapshot(doc(db, "orders", orderId), (docSnap) => {
-          if (docSnap.exists()) {
-            const data = docSnap.data();
-            if (data.status === "delivered" || data.status === "success" || data.status === "paid") {
-              setOrderStatus("success");
-            } else if (data.status === "declined" || data.status === "failed") {
-              toast.error("Order was declined or failed.");
-              onClose();
-            }
-          }
-        }, () => {
-          // Graceful fallback to HTTP polling
-        });
-      } catch (e) {}
     }
 
     return () => {
       if (interval) clearInterval(interval);
-      if (unsubscribe) unsubscribe();
     };
   }, [orderStatus, orderId, orderAccessToken, onClose, bundle]);
 

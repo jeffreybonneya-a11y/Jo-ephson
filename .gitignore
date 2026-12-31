@@ -6,6 +6,7 @@ coverage/
 *.log
 .env*
 !.env.example
+database/checkpoints/
 
 # Android Keystores & Signing Secrets (Never commit private keys or credentials)
 *.jks

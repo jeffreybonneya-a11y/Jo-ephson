@@ -52,6 +52,13 @@ import {
 } from './src/server/paystackAutoConfirm';
 import { testPostgresConnection } from './src/server/postgres';
 import {
+  PAYSTACK_RECONCILE_INTERVAL_MS,
+  buildSanitizedDocIds,
+  buildTombstoneLookupKeys,
+  serverFirestoreQuotaGuard,
+  serverTombstoneCache,
+} from './src/server/firestoreQuotaGuard';
+import {
   BASELINE_AIRTELTIGO_BUNDLES,
   BASELINE_MTN_BUNDLES,
   BASELINE_TELECEL_BUNDLES,
@@ -418,6 +425,7 @@ function recordDeletedOrArchivedOrderInLedger(keys: string[], entry: OrderAuditE
     for (const key of cleanKeys) {
         deletedOrderTombstones.set(key, entry);
     }
+    serverTombstoneCache.markPositive(cleanKeys);
 
     if (entry.action === 'archived') {
         const archiveFlags = {
@@ -3517,44 +3525,86 @@ async function isOrderTombstonedDurable(
 ): Promise<boolean> {
     const cleanKeys = Array.from(new Set(rawKeys.map((k) => String(k || '').trim()).filter(Boolean)));
     if (cleanKeys.length === 0) return false;
-    if (hasLocalOrderTombstone(cleanKeys)) return true;
+    if (hasLocalOrderTombstone(cleanKeys)) {
+        serverTombstoneCache.markPositive(cleanKeys);
+        return true;
+    }
+
+    const cached = serverTombstoneCache.lookup(cleanKeys);
+    if (cached !== null) {
+        return cached;
+    }
+
+    // During active quota cooldown, avoid hammering Firestore; local & cached positives already returned above.
+    if (serverFirestoreQuotaGuard.isCoolingDown()) {
+        return false;
+    }
+
+    // Primary: single array-contains-any lookup on tombstoneKeys (1 read).
+    // Fallback: single documentId/__name__ IN lookup for legacy tombstones missing tombstoneKeys (max 2 reads total on cold miss, vs 7 previously).
+    const lookupKeys = buildTombstoneLookupKeys(cleanKeys, sanitizeFirestoreDocId, 10);
+    const safeDocIds = buildSanitizedDocIds(cleanKeys, sanitizeFirestoreDocId, 10);
+    let querySucceeded = false;
 
     const adminApp = getResolvedAdminApp();
     if (adminApp) {
         try {
-            const { getFirestore: getAdminFirestore } = await import('firebase-admin/firestore');
+            const { getFirestore: getAdminFirestore, FieldPath } = await import('firebase-admin/firestore');
             const adminDb =
                 fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
                     ? getAdminFirestore(adminApp, fbClientConfig.firestoreDatabaseId)
                     : getAdminFirestore(adminApp);
-            for (const key of cleanKeys.slice(0, 6)) {
-                const safeId = sanitizeFirestoreDocId(key);
-                const snap = await adminDb.collection('deleted_orders').doc(safeId).get();
-                if (snap.exists) return true;
-            }
-            const querySnap = await adminDb
-                .collection('deleted_orders')
-                .where('tombstoneKeys', 'array-contains-any', cleanKeys.slice(0, 10))
+            const tombstonesCol = adminDb.collection('deleted_orders');
+            const querySnap = await tombstonesCol
+                .where('tombstoneKeys', 'array-contains-any', lookupKeys)
                 .limit(1)
                 .get();
-            if (!querySnap.empty) return true;
+            if (!querySnap.empty) {
+                serverFirestoreQuotaGuard.recordSuccess();
+                serverTombstoneCache.markPositive(cleanKeys);
+                return true;
+            }
+            if (safeDocIds.length > 0) {
+                const legacySnap = await tombstonesCol
+                    .where(FieldPath.documentId(), 'in', safeDocIds)
+                    .limit(1)
+                    .get();
+                querySucceeded = true;
+                serverFirestoreQuotaGuard.recordSuccess();
+                if (!legacySnap.empty) {
+                    serverTombstoneCache.markPositive(cleanKeys);
+                    return true;
+                }
+                serverTombstoneCache.markNegative(cleanKeys);
+                return false;
+            }
+            querySucceeded = true;
+            serverFirestoreQuotaGuard.recordSuccess();
+            serverTombstoneCache.markNegative(cleanKeys);
+            return false;
         } catch (adminErr: any) {
+            if (isServerFirestoreQuotaError(adminErr)) {
+                const { cooldownMs, shouldLog } = serverFirestoreQuotaGuard.recordQuotaExceeded();
+                if (shouldLog) {
+                    console.warn(
+                        `[Deleted Order Tombstone Check] Firestore quota exhausted; backing off for ${Math.round(cooldownMs / 1000)}s.`
+                    );
+                }
+                return false;
+            }
             if (!idToken || !isAdminSdkPermissionError(adminErr)) {
                 console.warn('[Deleted Order Tombstone Check]:', adminErr?.message || adminErr);
             }
         }
     }
 
-    if (idToken) {
-        for (const key of cleanKeys.slice(0, 6)) {
-            try {
-                const safeId = sanitizeFirestoreDocId(key);
-                const snap = await getAdminFirestoreDoc('deleted_orders', safeId, idToken);
-                if (snap.exists) return true;
-            } catch {}
-        }
+    if (idToken && !querySucceeded && !serverFirestoreQuotaGuard.isCoolingDown()) {
         try {
-            const { baseDocsUrl } = getFirestoreRestBaseUrl();
+            const { baseDocsUrl, documentPrefix } = getFirestoreRestBaseUrl();
+            const restHeaders = {
+                Authorization: `Bearer ${idToken}`,
+                'Content-Type': 'application/json',
+            };
             const resp = await axios.post(
                 `${baseDocsUrl}:runQuery`,
                 {
@@ -3566,7 +3616,7 @@ async function isOrderTombstonedDurable(
                                 op: 'ARRAY_CONTAINS_ANY',
                                 value: {
                                     arrayValue: {
-                                        values: cleanKeys.slice(0, 10).map((s) => ({ stringValue: s })),
+                                        values: lookupKeys.map((s) => ({ stringValue: s })),
                                     },
                                 },
                             },
@@ -3575,16 +3625,79 @@ async function isOrderTombstonedDurable(
                     },
                 },
                 {
-                    headers: {
-                        Authorization: `Bearer ${idToken}`,
-                        'Content-Type': 'application/json',
-                    },
+                    headers: restHeaders,
                     timeout: 8000,
                     validateStatus: () => true,
                 }
             );
+            if (resp.status === 429) {
+                const { cooldownMs, shouldLog } = serverFirestoreQuotaGuard.recordQuotaExceeded();
+                if (shouldLog) {
+                    console.warn(
+                        `[Deleted Order Tombstone Check] Firestore REST quota exhausted (429); backing off for ${Math.round(cooldownMs / 1000)}s.`
+                    );
+                }
+                return false;
+            }
             if (resp.status === 200 && Array.isArray(resp.data)) {
-                if (resp.data.some((row: any) => Boolean(row?.document))) return true;
+                const hit = resp.data.some((row: any) => Boolean(row?.document));
+                if (hit) {
+                    serverFirestoreQuotaGuard.recordSuccess();
+                    serverTombstoneCache.markPositive(cleanKeys);
+                    return true;
+                }
+                if (safeDocIds.length > 0 && !serverFirestoreQuotaGuard.isCoolingDown()) {
+                    const legacyResp = await axios.post(
+                        `${baseDocsUrl}:runQuery`,
+                        {
+                            structuredQuery: {
+                                from: [{ collectionId: 'deleted_orders' }],
+                                where: {
+                                    fieldFilter: {
+                                        field: { fieldPath: '__name__' },
+                                        op: 'IN',
+                                        value: {
+                                            arrayValue: {
+                                                values: safeDocIds.map((id) => ({
+                                                    referenceValue: `${documentPrefix}/deleted_orders/${id}`,
+                                                })),
+                                            },
+                                        },
+                                    },
+                                },
+                                limit: 1,
+                            },
+                        },
+                        {
+                            headers: restHeaders,
+                            timeout: 8000,
+                            validateStatus: () => true,
+                        }
+                    );
+                    if (legacyResp.status === 429) {
+                        const { cooldownMs, shouldLog } = serverFirestoreQuotaGuard.recordQuotaExceeded();
+                        if (shouldLog) {
+                            console.warn(
+                                `[Deleted Order Tombstone Check] Firestore REST legacy lookup quota exhausted (429); backing off for ${Math.round(cooldownMs / 1000)}s.`
+                            );
+                        }
+                        return false;
+                    }
+                    if (legacyResp.status === 200 && Array.isArray(legacyResp.data)) {
+                        serverFirestoreQuotaGuard.recordSuccess();
+                        const legacyHit = legacyResp.data.some((row: any) => Boolean(row?.document));
+                        if (legacyHit) {
+                            serverTombstoneCache.markPositive(cleanKeys);
+                            return true;
+                        }
+                        serverTombstoneCache.markNegative(cleanKeys);
+                        return false;
+                    }
+                    return false;
+                }
+                serverFirestoreQuotaGuard.recordSuccess();
+                serverTombstoneCache.markNegative(cleanKeys);
+                return false;
             }
         } catch {}
     }
@@ -3600,6 +3713,7 @@ async function writeDurableDeletedOrderTombstone(
 ): Promise<void> {
     const safeId = sanitizeFirestoreDocId(primaryDocId);
     const cleanKeys = Array.from(new Set([safeId, primaryDocId, ...keys].map((k) => String(k || '').trim()).filter(Boolean))).slice(0, 20);
+    serverTombstoneCache.markPositive(cleanKeys);
     const existing = await getAdminFirestoreDoc('deleted_orders', safeId, idToken);
     if (existing.exists) return;
 
@@ -6201,9 +6315,9 @@ async function runBackgroundPaystackReconciliation() {
             });
         }
 
-        // 2. When Firebase Admin SDK is configured, also scan recent pending orders in Firestore
+        // 2. When Firebase Admin SDK is configured and quota is not cooling down, also scan recent pending orders in Firestore
         const adminApp = getResolvedAdminApp();
-        if (adminApp) {
+        if (adminApp && !serverFirestoreQuotaGuard.isCoolingDown()) {
             try {
                 const { getFirestore: getAdminFirestore } = await import('firebase-admin/firestore');
                 const adminDb =
@@ -6215,6 +6329,7 @@ async function runBackgroundPaystackReconciliation() {
                     .where('paymentStatus', '==', 'pending')
                     .limit(40)
                     .get();
+                serverFirestoreQuotaGuard.recordSuccess();
                 for (const docSnap of snap.docs) {
                     const d = docSnap.data() || {};
                     if (await isOrderTombstonedDurable([docSnap.id, d.id, d.reference, d.paymentReference, d.paystackReference])) continue;
@@ -6234,7 +6349,16 @@ async function runBackgroundPaystackReconciliation() {
                     });
                 }
             } catch (adminErr: any) {
-                console.warn('[Paystack Reconciler] Admin Firestore scan notice:', adminErr?.message || adminErr);
+                if (isServerFirestoreQuotaError(adminErr)) {
+                    const { cooldownMs, shouldLog } = serverFirestoreQuotaGuard.recordQuotaExceeded();
+                    if (shouldLog) {
+                        console.warn(
+                            `[Paystack Reconciler] Firestore quota exhausted; backing off Firestore scans for ${Math.round(cooldownMs / 1000)}s (in-process ledger orders continue reconciling).`
+                        );
+                    }
+                } else {
+                    console.warn('[Paystack Reconciler] Admin Firestore scan notice:', adminErr?.message || adminErr);
+                }
             }
         }
 
@@ -6847,11 +6971,13 @@ async function startServer() {
     if (getPaystackSecretKey()) {
       const reconcileInterval = setInterval(() => {
         void runBackgroundPaystackReconciliation();
-      }, 60_000);
+      }, PAYSTACK_RECONCILE_INTERVAL_MS);
       if (typeof reconcileInterval.unref === 'function') {
         reconcileInterval.unref();
       }
-      console.log('[Paystack Reconciler] Automatic background payment reconciliation enabled (60s interval).');
+      console.log(
+        `[Paystack Reconciler] Automatic background payment reconciliation enabled (${Math.round(PAYSTACK_RECONCILE_INTERVAL_MS / 1000)}s interval).`
+      );
     }
     void (async () => {
       const pgCheck = await testPostgresConnection();

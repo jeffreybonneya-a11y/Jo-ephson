@@ -1045,17 +1045,20 @@ export default function AdminDashboard() {
 
   useEffect(() => {
     const interval = setInterval(() => {
+      if (isFirestoreQuotaCoolingDown()) {
+        return;
+      }
       const hasAnyPending = (ordersRef.current || []).some((o) => {
         const s = String(o.status || "").toLowerCase().trim();
         const ps = String(o.paymentStatus || "").toLowerCase().trim();
         return s !== "delivered" && s !== "completed" && s !== "declined" && s !== "cancelled" && s !== "failed" && s !== "paid" && s !== "success" && s !== "successful" && ps !== "success" && ps !== "paid";
       });
-      // Throttle background sync to 30s when there are zero pending orders
-      if (!hasAnyPending && Date.now() - lastPaymentSyncAtRef.current < 30000) {
+      // Throttle background sync to 90s when there are zero pending orders
+      if (!hasAnyPending && Date.now() - lastPaymentSyncAtRef.current < 90000) {
         return;
       }
       syncPendingPaymentsWithBackend(false);
-    }, 10000);
+    }, 30000);
     return () => clearInterval(interval);
   }, [syncPendingPaymentsWithBackend]);
 
