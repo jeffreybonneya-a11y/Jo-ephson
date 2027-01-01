@@ -14,8 +14,7 @@ import {
   validateFirebaseAdminConfig,
 } from './config.ts';
 import {
-  createInitialCheckpoint,
-  loadCheckpoint,
+  prepareMigrationCheckpointState,
   recordRedactedFailure,
   saveCheckpointAtomically,
 } from './checkpoint.ts';
@@ -326,6 +325,20 @@ async function main(): Promise<void> {
       `BatchSize=${opts.batchSize} MaxReads=${opts.maxReads}`
   );
 
+  // Validate checkpoint compatibility BEFORE opening PostgreSQL/Firestore connections
+  // or mutating any checkpoint state.
+  const initialState = opts.validateOnly
+    ? null
+    : prepareMigrationCheckpointState({
+        checkpointFile: opts.checkpointFile,
+        target: opts.target,
+        endpointId: targetConn.endpointId,
+        databaseName: targetConn.databaseName,
+        dryRun: opts.dryRun,
+        resume: opts.resume,
+        resetCheckpoint: opts.resetCheckpoint,
+      });
+
   const pool = new pg.Pool({
     connectionString: targetConn.connectionString,
     max: 2,
@@ -344,28 +357,7 @@ async function main(): Promise<void> {
     }
 
     const db = initAdminFirestore();
-    let state: MigrationCheckpointState;
-    if (opts.resume && !opts.resetCheckpoint) {
-      state =
-        loadCheckpoint(opts.checkpointFile, opts.target) ||
-        createInitialCheckpoint({
-          target: opts.target,
-          endpointId: targetConn.endpointId,
-          databaseName: targetConn.databaseName,
-          dryRun: opts.dryRun,
-        });
-    } else {
-      state = createInitialCheckpoint({
-        target: opts.target,
-        endpointId: targetConn.endpointId,
-        databaseName: targetConn.databaseName,
-        dryRun: opts.dryRun,
-      });
-    }
-
-    state.dryRun = opts.dryRun;
-    state.endpointId = targetConn.endpointId;
-    state.databaseName = targetConn.databaseName;
+    const state = initialState!;
 
     let sessionReads = 0;
 

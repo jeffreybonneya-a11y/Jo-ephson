@@ -53,9 +53,33 @@ export function createInitialCheckpoint(params: {
   };
 }
 
+export function assertCheckpointModeCompatibility(
+  checkpoint: Pick<MigrationCheckpointState, 'dryRun'>,
+  checkpointFile: string,
+  requestedDryRun?: boolean
+): void {
+  if (requestedDryRun !== false) {
+    return;
+  }
+  if (checkpoint.dryRun === true) {
+    throw new Error(
+      `Refusing to resume dry-run checkpoint "${checkpointFile}" with --execute. ` +
+        `A dry-run checkpoint cannot be resumed for actual execution because previously validated documents would be skipped. ` +
+        `Specify a new --checkpoint-file path for actual execution.`
+    );
+  }
+  if (typeof checkpoint.dryRun !== 'boolean') {
+    throw new Error(
+      `Refusing to resume checkpoint "${checkpointFile}" with --execute because its dryRun flag is missing or invalid. ` +
+        `Specify a new --checkpoint-file path for actual execution.`
+    );
+  }
+}
+
 export function loadCheckpoint(
   checkpointFile: string,
-  expectedTarget: MigrationTarget
+  expectedTarget: MigrationTarget,
+  options?: { dryRun?: boolean }
 ): MigrationCheckpointState | null {
   if (!fs.existsSync(checkpointFile)) {
     return null;
@@ -69,6 +93,8 @@ export function loadCheckpoint(
       `Checkpoint target mismatch: file is for "${parsed.target}", but CLI requested "${expectedTarget}".`
     );
   }
+  // Validate mode compatibility BEFORE mutating or backfilling any loaded checkpoint state.
+  assertCheckpointModeCompatibility(parsed, checkpointFile, options?.dryRun);
   // Backfill any newly added collections without losing existing progress.
   for (const name of ALL_COLLECTION_NAMES) {
     if (!parsed.collections[name]) {
@@ -76,6 +102,35 @@ export function loadCheckpoint(
     }
   }
   return parsed;
+}
+
+export function prepareMigrationCheckpointState(params: {
+  checkpointFile: string;
+  target: MigrationTarget;
+  endpointId: string | null;
+  databaseName: string | null;
+  dryRun: boolean;
+  resume: boolean;
+  resetCheckpoint: boolean;
+}): MigrationCheckpointState {
+  const loaded =
+    params.resume && !params.resetCheckpoint
+      ? loadCheckpoint(params.checkpointFile, params.target, { dryRun: params.dryRun })
+      : null;
+
+  const state =
+    loaded ||
+    createInitialCheckpoint({
+      target: params.target,
+      endpointId: params.endpointId,
+      databaseName: params.databaseName,
+      dryRun: params.dryRun,
+    });
+
+  state.dryRun = params.dryRun;
+  state.endpointId = params.endpointId;
+  state.databaseName = params.databaseName;
+  return state;
 }
 
 /**
