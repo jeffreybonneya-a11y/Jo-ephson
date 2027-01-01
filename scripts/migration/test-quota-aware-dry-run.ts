@@ -7,18 +7,24 @@ import {
   EXPECTED_MIGRATION_FIREBASE_PROJECT_ID,
 } from './config.ts';
 import {
+  buildDirectNodeInvocation,
   buildIsolatedMigrationEnv,
   buildMigrationArgs,
   classifyHaltReason,
+  createSpawnExecutor,
   DEFAULT_PHASE_6_3_MAX_PER_COLLECTION,
   DEFAULT_PHASE_6_3_MAX_TOTAL_READS,
   DEFAULT_PRIORITY_COLLECTIONS,
   hasExplicitMigrationEnv,
+  MAX_ERROR_SUMMARY_LENGTH,
   parseWrapperCliOptions,
   QUOTA_EXIT_CODE,
+  redactDiagnosticText,
+  resolveLocalTsxCliPath,
   resolveWrapperSourceEnv,
   runQuotaAwareDryRun,
   SKIPPED_ALREADY_SAMPLED_COLLECTIONS,
+  summarizeExecutionError,
   validatePlanOptions,
 } from './dry-run-quota-aware.ts';
 import type { FirestoreCollectionName } from './types.ts';
@@ -318,6 +324,257 @@ function runTests() {
   assert.equal(capReport.totalAdditionalReads, 50);
   assert.equal(capReport.dryRun, true);
   pass('cli_options_and_50_read_cap_enforcement');
+
+  // 13. Local tsx CLI resolution works on Windows & POSIX and fails clearly when missing
+  const winPkgPath = 'C:\\Users\\Dev User\\dataghananow\\node_modules\\tsx\\dist\\cli.mjs';
+  assert.equal(
+    resolveLocalTsxCliPath({
+      platform: 'win32',
+      cwd: 'C:\\Users\\Dev User\\dataghananow',
+      resolveFn: () => winPkgPath,
+      existsSyncFn: (p) => p === winPkgPath,
+    }),
+    winPkgPath
+  );
+
+  // Fallback to local node_modules\tsx\dist\cli.mjs when package export throws
+  assert.equal(
+    resolveLocalTsxCliPath({
+      platform: 'win32',
+      cwd: 'C:\\repo',
+      resolveFn: () => {
+        throw new Error('Cannot find module');
+      },
+      existsSyncFn: (p) => p === 'C:\\repo\\node_modules\\tsx\\dist\\cli.mjs',
+    }),
+    'C:\\repo\\node_modules\\tsx\\dist\\cli.mjs'
+  );
+
+  // Fails clearly when missing (never downloads or installs dependencies)
+  assert.throws(
+    () =>
+      resolveLocalTsxCliPath({
+        platform: 'win32',
+        cwd: 'C:\\missing-repo',
+        resolveFn: () => {
+          throw new Error('Cannot find module');
+        },
+        existsSyncFn: () => false,
+      }),
+    /Unable to resolve locally installed tsx CLI entrypoint.*Automatic dependency installation is disabled/
+  );
+
+  // Direct Node resolution on current workspace actually finds local tsx/cli
+  const localTsxPath = resolveLocalTsxCliPath();
+  assert.equal(fs.existsSync(localTsxPath), true);
+  assert.equal(localTsxPath.includes('tsx'), true);
+  pass('local_tsx_cli_resolution_windows_and_local');
+
+  // 14. buildDirectNodeInvocation uses process.execPath + shell: false (never npx.cmd)
+  const invocation = buildDirectNodeInvocation({
+    args: buildMigrationArgs({
+      collection: 'users',
+      cap: 20,
+      checkpointFile: 'database/checkpoints/phase-6-2-users.json',
+    }),
+    tsxCliPath: winPkgPath,
+    nodeExecPath: 'C:\\Program Files\\nodejs\\node.exe',
+  });
+  assert.equal(invocation.command, 'C:\\Program Files\\nodejs\\node.exe');
+  assert.equal(invocation.shell, false);
+  assert.equal(invocation.args[0], winPkgPath);
+  assert.equal(invocation.args[1], 'scripts/migration/migrate.ts');
+  assert.equal(invocation.args.includes('npx.cmd'), false);
+  assert.equal(invocation.args.includes('npx'), false);
+  assert.equal(invocation.args.includes('--dry-run'), true);
+  assert.equal(invocation.args.includes('--execute'), false);
+  pass('direct_node_invocation_uses_shell_false_no_npx');
+
+  // 15. Windows PATH/Path deduplication & case-insensitive production var stripping
+  const dupWinEnv: NodeJS.ProcessEnv = {
+    ...winEnv,
+    PATH: 'C:\\Windows\\System32;C:\\Tools',
+    Path: 'c:\\windows\\system32;C:\\Program Files\\nodejs;C:\\Tools',
+    LOCALAPPDATA: 'C:\\Users\\Dev\\AppData\\Local',
+    firebase_service_account: '{"project_id":"forbidden"}',
+    Database_Url: 'postgresql://prod:secret@prod.example.neon.tech/prod',
+  };
+  const dedupIsolated = buildIsolatedMigrationEnv(dupWinEnv, 'win32');
+  const pathKeys = Object.keys(dedupIsolated).filter((k) => k.toLowerCase() === 'path');
+  assert.equal(pathKeys.length, 1);
+  assert.equal(
+    dedupIsolated[pathKeys[0]],
+    'c:\\windows\\system32;C:\\Program Files\\nodejs;C:\\Tools'
+  );
+  assert.equal(dedupIsolated.LOCALAPPDATA, 'C:\\Users\\Dev\\AppData\\Local');
+  for (const k of Object.keys(dedupIsolated)) {
+    assert.notEqual(k.toLowerCase(), 'firebase_service_account');
+    assert.notEqual(k.toLowerCase(), 'database_url');
+  }
+  pass('windows_path_deduplication_and_case_insensitive_isolation');
+
+  // 16. createSpawnExecutor distinguishes spawn failure, null status, signal, and missing tsx
+  let spawnCalls = 0;
+  const missingTsxExecutor = createSpawnExecutor({
+    resolveTsxCliPathFn: () => {
+      throw new Error('tsx CLI missing');
+    },
+    spawnSyncFn: (() => {
+      spawnCalls += 1;
+      throw new Error('Should never spawn when tsx is missing');
+    }) as any,
+  });
+  const missingTsxOut = missingTsxExecutor({
+    collection: 'users',
+    args: buildMigrationArgs({
+      collection: 'users',
+      cap: 10,
+      checkpointFile: 'database/checkpoints/nonexistent-phase83-test.json',
+    }),
+    env: dedupIsolated,
+    checkpointFile: 'database/checkpoints/nonexistent-phase83-test.json',
+  });
+  assert.equal(spawnCalls, 0);
+  assert.equal(missingTsxOut.exitCode, 1);
+  assert.equal(missingTsxOut.failureSource, 'spawn');
+  assert.match(String(missingTsxOut.errorSummary), /Process launch failed.*tsx CLI missing/);
+
+  let capturedCmd = '';
+  let capturedShell: boolean | undefined;
+  let capturedArgs: string[] = [];
+  const spawnErrExecutor = createSpawnExecutor({
+    nodeExecPath: 'C:\\Program Files\\nodejs\\node.exe',
+    resolveTsxCliPathFn: () => winPkgPath,
+    spawnSyncFn: ((cmd: string, cmdArgs: string[], opts: { shell?: boolean }) => {
+      capturedCmd = cmd;
+      capturedArgs = cmdArgs;
+      capturedShell = opts.shell;
+      const err = Object.assign(new Error('spawn C:\\Program Files\\nodejs\\node.exe ENOENT'), {
+        code: 'ENOENT',
+      });
+      return { status: null, signal: null, stdout: '', stderr: '', error: err };
+    }) as any,
+  });
+  const spawnErrOut = spawnErrExecutor({
+    collection: 'users',
+    args: buildMigrationArgs({
+      collection: 'users',
+      cap: 10,
+      checkpointFile: 'database/checkpoints/nonexistent-phase83-test.json',
+    }),
+    env: dedupIsolated,
+    checkpointFile: 'database/checkpoints/nonexistent-phase83-test.json',
+  });
+  assert.equal(capturedCmd, 'C:\\Program Files\\nodejs\\node.exe');
+  assert.equal(capturedShell, false);
+  assert.equal(capturedArgs[0], winPkgPath);
+  assert.equal(spawnErrOut.exitCode, 1);
+  assert.equal(spawnErrOut.failureSource, 'spawn');
+  assert.match(String(spawnErrOut.errorSummary), /Process launch failed \(ENOENT\)/);
+
+  const nullStatusSummary = summarizeExecutionError({
+    spawnStatus: null,
+    spawnSignal: null,
+    stdout: '',
+    stderr: '',
+    exitCode: 1,
+  });
+  assert.equal(nullStatusSummary.failureSource, 'spawn');
+  assert.match(String(nullStatusSummary.errorSummary), /null exit status/);
+
+  const signalSummary = summarizeExecutionError({
+    spawnStatus: null,
+    spawnSignal: 'SIGTERM',
+    stdout: '',
+    stderr: '',
+    exitCode: 1,
+  });
+  assert.equal(signalSummary.failureSource, 'child');
+  assert.match(String(signalSummary.errorSummary), /SIGTERM/);
+  pass('spawn_failure_null_status_and_signal_diagnostics');
+
+  // 17. Child nonzero exit preserves exit code, picks multiline error tail, and redacts secrets
+  const secretLeakStderr = [
+    '(node:1234) ExperimentalWarning: something noisy',
+    '[Migration] Mode=DRY_RUN Target=dev Endpoint=ep-lively-rain-boqjlzjo DB=neondb',
+    'DEBUG payload={"type":"service_account","project_id":"gen-lang-client-0995971216","private_key":"-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0\\n-----END PRIVATE KEY-----\\n","client_email":"sa@gen-lang-client-0995971216.iam.gserviceaccount.com"}',
+    '[Migration] Aborted: connect failed for postgresql://neondb_owner:SuperSecretPass@ep-lively-rain-boqjlzjo-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require Authorization: Bearer ya29.a0AfH6SMCSuperSecretToken',
+  ].join('\n');
+
+  const childErrExecutor = createSpawnExecutor({
+    nodeExecPath: 'C:\\Program Files\\nodejs\\node.exe',
+    resolveTsxCliPathFn: () => winPkgPath,
+    spawnSyncFn: (() => ({
+      status: 2,
+      signal: null,
+      stdout: '',
+      stderr: secretLeakStderr,
+      error: undefined,
+    })) as any,
+  });
+
+  const childErrReport = runQuotaAwareDryRun({
+    sourceEnv: winEnv,
+    maxTotalReads: 50,
+    maxPerCollection: 20,
+    checkpointDir: 'database/checkpoints/__nonexistent_phase83__',
+    executor: childErrExecutor,
+  });
+  assert.equal(childErrReport.haltedEarly, true);
+  assert.equal(childErrReport.haltReason, 'error');
+  assert.equal(childErrReport.haltedCollection, 'users');
+  assert.equal(childErrReport.results.length, 1);
+  const childResult = childErrReport.results[0];
+  assert.equal(childResult.exitCode, 2);
+  assert.equal(childResult.failureSource, 'child');
+  assert.equal(childResult.readsUsed, 0);
+  const summary = String(childResult.errorSummary);
+  assert.match(summary, /Child exited with code 2/);
+  assert.match(summary, /\[REDACTED_DB_URL\]/);
+  assert.equal(summary.includes('SuperSecretPass'), false);
+  assert.equal(summary.includes('MIIEvQIBADANBgkqhkiG9w0'), false);
+  assert.equal(summary.includes('ya29.a0AfH6SMCSuperSecretToken'), false);
+  assert.equal(summary.includes('sa@gen-lang-client-0995971216.iam.gserviceaccount.com'), false);
+  assert.equal(summary.length <= MAX_ERROR_SUMMARY_LENGTH, true);
+  pass('child_nonzero_exit_preserves_code_and_redacts_secrets');
+
+  // 18. Comprehensive secret redaction & truncation edge cases
+  const rawSecrets = [
+    '-----BEGIN PRIVATE KEY-----\nTOPSECRETKEYMATERIAL123456\n-----END PRIVATE KEY-----',
+    '{"password":"QuotedPassword!","client_secret":"MyClientSecret","private_key_id":"kid123"}',
+    'PGPASSWORD=DbEnvPassword token=RawTok123',
+    'jwt=eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturePartHere',
+    'conn=postgres://admin:p@ss@ep-lively-rain-boqjlzjo.neon.tech/neondb?sslmode=require',
+    'email=user@example.com phone=+233241234567',
+  ].join(' ');
+  const redacted = redactDiagnosticText(rawSecrets, 300);
+  assert.equal(redacted.length <= 300, true);
+  for (const leaked of [
+    'TOPSECRETKEYMATERIAL123456',
+    'QuotedPassword!',
+    'MyClientSecret',
+    'kid123',
+    'DbEnvPassword',
+    'RawTok123',
+    'signaturePartHere',
+    'p@ss',
+    'user@example.com',
+    '241234567',
+  ]) {
+    assert.equal(redacted.includes(leaked), false, `Expected "${leaked}" to be redacted in: ${redacted}`);
+  }
+  assert.match(redacted, /\[REDACTED_PRIVATE_KEY\]/);
+  assert.match(redacted, /\[REDACTED_DB_URL\]/);
+  assert.match(redacted, /\[REDACTED_JWT\]/);
+  assert.match(redacted, /\[REDACTED_EMAIL\]/);
+
+  const truncatedPem = redactDiagnosticText(
+    'err=-----BEGIN RSA PRIVATE KEY-----\nTRUNCATEDSECRET999\nMORE_SECRET_LINES'
+  );
+  assert.equal(truncatedPem.includes('TRUNCATEDSECRET999'), false);
+  assert.equal(truncatedPem.includes('MORE_SECRET_LINES'), false);
+  assert.match(truncatedPem, /\[REDACTED_PRIVATE_KEY\]/);
+  pass('comprehensive_secret_redaction_and_length_cap');
 
   console.log(`ALL_QUOTA_AWARE_DRY_RUN_TESTS_PASSED=${passed}`);
 }

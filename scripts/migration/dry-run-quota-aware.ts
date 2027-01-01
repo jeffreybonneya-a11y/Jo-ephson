@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
+import { createRequire } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   DEFAULT_DEV_DATABASE_NAME,
   DEFAULT_DEV_ENDPOINT_ID,
@@ -25,6 +26,9 @@ export const SKIPPED_ALREADY_SAMPLED_COLLECTIONS = new Set<FirestoreCollectionNa
 export const DEFAULT_PHASE_6_3_MAX_TOTAL_READS = 30;
 export const DEFAULT_PHASE_6_3_MAX_PER_COLLECTION = 10;
 export const DEFAULT_CHECKPOINT_DIR = 'database/checkpoints';
+export const MAX_ERROR_SUMMARY_LENGTH = 400;
+
+export type FailureSource = 'none' | 'spawn' | 'child';
 
 export interface QuotaAwareCollectionResult {
   collection: FirestoreCollectionName;
@@ -37,6 +41,8 @@ export interface QuotaAwareCollectionResult {
   transformFailed: number;
   status: string;
   haltReason: 'none' | 'budget_reached' | 'resource_exhausted' | 'permission_denied' | 'error';
+  failureSource?: FailureSource;
+  errorSummary?: string | null;
   failures: Array<{ collection: string; docIdHash: string; reason: string }>;
 }
 
@@ -63,6 +69,8 @@ export interface CollectionExecutorOutput {
   transformSucceeded: number;
   transformFailed: number;
   status: string;
+  failureSource?: FailureSource;
+  errorSummary?: string | null;
   failures: Array<{ collection: string; docIdHash: string; reason: string }>;
 }
 
@@ -81,18 +89,64 @@ export function getDefaultCheckpointFile(
   return path.posix.join(checkpointDir, `phase-6-2-${collection}.json`);
 }
 
-export function buildIsolatedMigrationEnv(sourceEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+function findEnvKeyCaseInsensitive(env: NodeJS.ProcessEnv, targetKey: string): string | undefined {
+  const lower = targetKey.toLowerCase();
+  return Object.keys(env).find((k) => k.toLowerCase() === lower);
+}
+
+function mergeDeduplicatedPath(values: string[], delimiter: string, caseInsensitive: boolean): string {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of values) {
+    for (const part of raw.split(delimiter)) {
+      const entry = part.trim();
+      if (!entry) continue;
+      const norm = caseInsensitive ? entry.toLowerCase() : entry;
+      if (seen.has(norm)) continue;
+      seen.add(norm);
+      out.push(entry);
+    }
+  }
+  return out.join(delimiter);
+}
+
+export function buildIsolatedMigrationEnv(
+  sourceEnv: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform
+): NodeJS.ProcessEnv {
   const isolated: NodeJS.ProcessEnv = {};
+  const isWin = platform === 'win32';
+  const pathDelimiter = isWin ? ';' : ':';
+
+  // Deduplicate PATH/Path entries so Windows never receives duplicate conflicting keys.
+  const sourcePathKeys = Object.keys(sourceEnv).filter((k) => k.toLowerCase() === 'path');
+  const sourcePathValues = sourcePathKeys
+    .map((k) => sourceEnv[k])
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+  if (sourcePathValues.length > 0) {
+    const mergedPath = mergeDeduplicatedPath(sourcePathValues, pathDelimiter, isWin);
+    const preferredPathKey = isWin && sourceEnv.Path !== undefined ? 'Path' : 'PATH';
+    isolated[preferredPathKey] = mergedPath;
+  } else {
+    const fallbackPath = isWin ? (process.env.Path ?? process.env.PATH) : process.env.PATH;
+    if (typeof fallbackPath === 'string' && fallbackPath.trim().length > 0 && platform === process.platform) {
+      isolated[isWin ? 'Path' : 'PATH'] = fallbackPath;
+    }
+  }
+
   const passthroughKeys = [
-    'PATH',
-    'Path',
     'PATHEXT',
     'SystemRoot',
     'ComSpec',
+    'windir',
+    'OS',
     'TEMP',
     'TMP',
     'APPDATA',
+    'LOCALAPPDATA',
     'USERPROFILE',
+    'ProgramFiles',
+    'ProgramFiles(x86)',
     'HOME',
     'NODE_ENV',
     'FIREBASE_MIGRATION_SERVICE_ACCOUNT',
@@ -101,15 +155,28 @@ export function buildIsolatedMigrationEnv(sourceEnv: NodeJS.ProcessEnv): NodeJS.
     'NEON_DEV_DATABASE_URL_V2',
     'NEON_DEV_DATABASE_URL',
   ];
+
   for (const key of passthroughKeys) {
-    const val = sourceEnv[key] ?? (key === 'PATH' ? process.env.PATH : key === 'HOME' ? process.env.HOME : key === 'NODE_ENV' ? process.env.NODE_ENV : undefined);
+    let val = sourceEnv[key];
+    if (val === undefined && isWin) {
+      const matchedKey = findEnvKeyCaseInsensitive(sourceEnv, key);
+      if (matchedKey) val = sourceEnv[matchedKey];
+    }
+    if (val === undefined && (key === 'HOME' || key === 'NODE_ENV') && platform === process.platform) {
+      val = process.env[key];
+    }
     if (val !== undefined) {
       isolated[key] = val;
     }
   }
-  // Explicitly ensure production variables are never present.
-  delete isolated.FIREBASE_SERVICE_ACCOUNT;
-  delete isolated.DATABASE_URL;
+
+  // Explicitly ensure production variables are never present (case-insensitive for Windows).
+  const forbidden = new Set(['firebase_service_account', 'database_url']);
+  for (const key of Object.keys(isolated)) {
+    if (forbidden.has(key.toLowerCase())) {
+      delete isolated[key];
+    }
+  }
   return isolated;
 }
 
@@ -140,13 +207,182 @@ export function classifyHaltReason(
   return 'none';
 }
 
+function redactSensitivePreservingLines(input: unknown): string {
+  const msg =
+    input instanceof Error
+      ? input.message
+      : typeof input === 'string'
+        ? input
+        : String(input ?? 'Unknown error');
+
+  return msg
+    // Full or truncated PEM private key blocks (real or escaped newlines).
+    .replace(
+      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi,
+      '[REDACTED_PRIVATE_KEY]'
+    )
+    // Entire Firebase service account JSON objects if echoed in stderr/stdout.
+    .replace(/\{[^{}]*"type"\s*:\s*"service_account"[^{}]*\}/gi, '[REDACTED_SERVICE_ACCOUNT]')
+    // Quoted JSON credential fields.
+    .replace(
+      /"(private_key|private_key_id|client_email|client_id|client_x509_cert_url|password|passwd|secret|client_secret|token|access_token|refresh_token|id_token|api_?key|authorization|FIREBASE_MIGRATION_SERVICE_ACCOUNT|FIREBASE_SERVICE_ACCOUNT|DATABASE_URL|NEON_DEV_DATABASE_URL(?:_V2)?)"\s*:\s*"(?:\\.|[^"\\])*"/gi,
+      '"$1":"[REDACTED]"'
+    )
+    // Bearer / OAuth / JWT tokens.
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\bya29\.[A-Za-z0-9._-]+/g, '[REDACTED_TOKEN]')
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_JWT]')
+    // Connection strings and credentialed URLs.
+    .replace(/\bpostgres(?:ql)?:\/\/[^\s'"`]+/gi, '[REDACTED_DB_URL]')
+    .replace(/\/\/[^/\s:@]+:[^/\s@]+@/g, '//[REDACTED]@')
+    // Key=value or key:value secrets (quoted or unquoted).
+    .replace(
+      /\b(password|passwd|pgpassword|secret|client_secret|token|access_token|refresh_token|id_token|apikey|api_key|private_key)\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}\]]+)/gi,
+      '$1=[REDACTED]'
+    )
+    // PII: emails and phone/account-like digit runs.
+    .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, '[REDACTED_EMAIL]')
+    .replace(/\+?\d[\d\s\-()]{8,}\d/g, '[REDACTED_NUMBER]');
+}
+
+/**
+ * Redacts private keys, Firebase service account JSON blobs, connection strings,
+ * passwords, OAuth/JWT/Bearer tokens, emails, and long numbers before truncating.
+ */
+export function redactDiagnosticText(
+  input: unknown,
+  maxLength = MAX_ERROR_SUMMARY_LENGTH
+): string {
+  const msg = redactSensitivePreservingLines(input).replace(/\s+/g, ' ').trim();
+  if (!msg) return '';
+  if (maxLength <= 3) return msg.slice(0, Math.max(0, maxLength));
+  return msg.length > maxLength ? `${msg.slice(0, maxLength - 3)}...` : msg;
+}
+
+function selectOutputTail(raw: string, maxLines = 4): string {
+  const redactedLines = redactSensitivePreservingLines(raw)
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (redactedLines.length === 0) return '';
+  const errorLines = redactedLines.filter((line) =>
+    /error|abort|fail|denied|exhausted|enoent|eacces|timeout|econn|enotfound|refused/i.test(line)
+  );
+  const chosen = errorLines.length > 0 ? errorLines.slice(-maxLines) : redactedLines.slice(-maxLines);
+  return chosen.join(' | ');
+}
+
+export function summarizeExecutionError(params: {
+  spawnError?: Error & { code?: string };
+  spawnStatus: number | null;
+  spawnSignal?: NodeJS.Signals | null;
+  stdout?: string;
+  stderr?: string;
+  exitCode: number;
+  maxLength?: number;
+}): { failureSource: FailureSource; errorSummary: string | null } {
+  const maxLength = params.maxLength ?? MAX_ERROR_SUMMARY_LENGTH;
+  const stderrTail = selectOutputTail(params.stderr || '');
+  const stdoutTail = selectOutputTail(params.stdout || '');
+  const detail = stderrTail || stdoutTail;
+
+  if (params.spawnError) {
+    const codePart = params.spawnError.code ? ` (${params.spawnError.code})` : '';
+    const rawMsg = `Process launch failed${codePart}: ${params.spawnError.message}${detail ? ` | ${detail}` : ''}`;
+    return {
+      failureSource: 'spawn',
+      errorSummary: redactDiagnosticText(rawMsg, maxLength),
+    };
+  }
+
+  if (params.spawnStatus === null) {
+    if (params.spawnSignal) {
+      const rawMsg = `Child terminated by signal ${params.spawnSignal}${detail ? `: ${detail}` : ''}`;
+      return {
+        failureSource: 'child',
+        errorSummary: redactDiagnosticText(rawMsg, maxLength),
+      };
+    }
+    const rawMsg = `Process launch failed (null exit status)${detail ? `: ${detail}` : ''}`;
+    return {
+      failureSource: 'spawn',
+      errorSummary: redactDiagnosticText(rawMsg, maxLength),
+    };
+  }
+
+  if (params.exitCode !== 0) {
+    const rawMsg = detail
+      ? `Child exited with code ${params.exitCode}: ${detail}`
+      : `Child exited with code ${params.exitCode} with no diagnostic output.`;
+    return {
+      failureSource: 'child',
+      errorSummary: redactDiagnosticText(rawMsg, maxLength),
+    };
+  }
+
+  return { failureSource: 'none', errorSummary: null };
+}
+
+export function resolveLocalTsxCliPath(options?: {
+  cwd?: string;
+  baseUrl?: string;
+  platform?: NodeJS.Platform;
+  existsSyncFn?: (filePath: string) => boolean;
+  resolveFn?: (specifier: string) => string;
+}): string {
+  const platform = options?.platform ?? process.platform;
+  const pathImpl = platform === 'win32' ? path.win32 : path.posix;
+  const cwd = options?.cwd ?? process.cwd();
+  const baseUrl = options?.baseUrl ?? import.meta.url;
+  const existsSyncFn = options?.existsSyncFn ?? fs.existsSync;
+  const resolveFn =
+    options?.resolveFn ?? ((specifier: string) => createRequire(baseUrl).resolve(specifier));
+
+  const checked: string[] = [];
+
+  try {
+    const resolved = resolveFn('tsx/cli');
+    if (resolved) {
+      checked.push(resolved);
+      if (existsSyncFn(resolved)) {
+        return resolved;
+      }
+    }
+  } catch {
+    checked.push('package:tsx/cli (unresolved)');
+  }
+
+  const cwdCandidate = pathImpl.join(cwd, 'node_modules', 'tsx', 'dist', 'cli.mjs');
+  checked.push(cwdCandidate);
+  if (existsSyncFn(cwdCandidate)) {
+    return cwdCandidate;
+  }
+
+  // Only derive module-relative fallback when baseUrl is a valid file URL for this platform.
+  if (!options?.platform || options.platform === process.platform) {
+    try {
+      const moduleDir = pathImpl.dirname(fileURLToPath(baseUrl));
+      const relCandidate = pathImpl.resolve(moduleDir, '..', '..', 'node_modules', 'tsx', 'dist', 'cli.mjs');
+      checked.push(relCandidate);
+      if (existsSyncFn(relCandidate)) {
+        return relCandidate;
+      }
+    } catch {
+      // Ignore invalid baseUrl in tests.
+    }
+  }
+
+  throw new Error(
+    `Unable to resolve locally installed tsx CLI entrypoint (checked: ${checked.join(', ')}). Automatic dependency installation is disabled.`
+  );
+}
+
 export function buildMigrationArgs(params: {
   collection: FirestoreCollectionName;
   cap: number;
   checkpointFile: string;
 }): string[] {
   return [
-    'tsx',
     'scripts/migration/migrate.ts',
     '--target=dev',
     '--dry-run',
@@ -156,6 +392,19 @@ export function buildMigrationArgs(params: {
     `--collections=${params.collection}`,
     `--checkpoint-file=${params.checkpointFile}`,
   ];
+}
+
+export function buildDirectNodeInvocation(params: {
+  args: string[];
+  tsxCliPath: string;
+  nodeExecPath?: string;
+}): { command: string; args: string[]; shell: false } {
+  const scriptArgs = params.args[0] === 'tsx' ? params.args.slice(1) : params.args;
+  return {
+    command: params.nodeExecPath ?? process.execPath,
+    args: [params.tsxCliPath, ...scriptArgs],
+    shell: false,
+  };
 }
 
 function readCheckpointDeltas(
@@ -177,42 +426,97 @@ function readCheckpointDeltas(
   };
 }
 
-function defaultSpawnExecutor(params: {
-  collection: FirestoreCollectionName;
-  args: string[];
-  env: NodeJS.ProcessEnv;
-  checkpointFile: string;
-}): CollectionExecutorOutput {
-  const before = readCheckpointDeltas(params.checkpointFile, params.collection);
-  const npxCmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
-  const res = spawnSync(npxCmd, params.args, {
-    env: params.env,
-    encoding: 'utf8',
-    stdio: 'pipe',
-    shell: process.platform === 'win32',
-  });
-  const combinedOutput = `${res.stdout || ''}\n${res.stderr || ''}`;
-  const after = readCheckpointDeltas(params.checkpointFile, params.collection);
-  let newFailures: Array<{ collection: string; docIdHash: string; reason: string }> = [];
-  if (fs.existsSync(params.checkpointFile)) {
-    const cp = JSON.parse(fs.readFileSync(params.checkpointFile, 'utf8'));
-    newFailures = (cp?.failures || []).slice(before.failureCount).map((f: any) => ({
-      collection: String(f.collection || params.collection),
-      docIdHash: String(f.docIdHash || 'unknown'),
-      reason: redactSensitiveText(f.reason),
-    }));
-  }
-  return {
-    exitCode: res.status ?? 1,
-    combinedOutput,
-    readsUsed: Math.max(0, after.readsUsed - before.readsUsed),
-    processed: Math.max(0, after.processed - before.processed),
-    transformSucceeded: Math.max(0, after.written - before.written),
-    transformFailed: Math.max(0, after.failed - before.failed),
-    status: after.status,
-    failures: newFailures,
+export interface SpawnExecutorDependencies {
+  spawnSyncFn?: typeof spawnSync;
+  resolveTsxCliPathFn?: () => string;
+  nodeExecPath?: string;
+}
+
+export function createSpawnExecutor(deps: SpawnExecutorDependencies = {}) {
+  const spawnSyncFn = deps.spawnSyncFn ?? spawnSync;
+  const resolveTsxCliPathFn = deps.resolveTsxCliPathFn ?? resolveLocalTsxCliPath;
+  const nodeExecPath = deps.nodeExecPath ?? process.execPath;
+
+  return function spawnExecutor(params: {
+    collection: FirestoreCollectionName;
+    args: string[];
+    env: NodeJS.ProcessEnv;
+    checkpointFile: string;
+    cap?: number;
+  }): CollectionExecutorOutput {
+    const before = readCheckpointDeltas(params.checkpointFile, params.collection);
+
+    let tsxCliPath: string;
+    try {
+      tsxCliPath = resolveTsxCliPathFn();
+    } catch (err) {
+      const msg = redactDiagnosticText(err);
+      return {
+        exitCode: 1,
+        combinedOutput: msg,
+        readsUsed: 0,
+        processed: 0,
+        transformSucceeded: 0,
+        transformFailed: 0,
+        status: before.status,
+        failureSource: 'spawn',
+        errorSummary: redactDiagnosticText(`Process launch failed: ${msg}`),
+        failures: [],
+      };
+    }
+
+    const invocation = buildDirectNodeInvocation({
+      args: params.args,
+      tsxCliPath,
+      nodeExecPath,
+    });
+
+    const res = spawnSyncFn(invocation.command, invocation.args, {
+      env: params.env,
+      encoding: 'utf8',
+      stdio: 'pipe',
+      shell: invocation.shell,
+    });
+
+    const stdout = typeof res.stdout === 'string' ? res.stdout : '';
+    const stderr = typeof res.stderr === 'string' ? res.stderr : '';
+    const combinedOutput = `${stdout}\n${stderr}${res.error ? `\n${res.error.message}` : ''}`;
+    const exitCode = res.error ? 1 : res.status ?? 1;
+    const { failureSource, errorSummary } = summarizeExecutionError({
+      spawnError: res.error as (Error & { code?: string }) | undefined,
+      spawnStatus: res.status,
+      spawnSignal: res.signal,
+      stdout,
+      stderr,
+      exitCode,
+    });
+
+    const after = readCheckpointDeltas(params.checkpointFile, params.collection);
+    let newFailures: Array<{ collection: string; docIdHash: string; reason: string }> = [];
+    if (fs.existsSync(params.checkpointFile)) {
+      const cp = JSON.parse(fs.readFileSync(params.checkpointFile, 'utf8'));
+      newFailures = (cp?.failures || []).slice(before.failureCount).map((f: any) => ({
+        collection: String(f.collection || params.collection),
+        docIdHash: String(f.docIdHash || 'unknown'),
+        reason: redactSensitiveText(f.reason),
+      }));
+    }
+    return {
+      exitCode,
+      combinedOutput,
+      readsUsed: Math.max(0, after.readsUsed - before.readsUsed),
+      processed: Math.max(0, after.processed - before.processed),
+      transformSucceeded: Math.max(0, after.written - before.written),
+      transformFailed: Math.max(0, after.failed - before.failed),
+      status: after.status,
+      failureSource,
+      errorSummary,
+      failures: newFailures,
+    };
   };
 }
+
+export const defaultSpawnExecutor = createSpawnExecutor();
 
 export function validatePlanOptions(params: {
   collections: FirestoreCollectionName[];
@@ -293,6 +597,19 @@ export function runQuotaAwareDryRun(options?: {
     const haltReason = classifyHaltReason(out.exitCode, out.combinedOutput);
     totalAdditionalReads += out.readsUsed;
 
+    const failureSource: FailureSource =
+      out.failureSource ?? (out.exitCode !== 0 ? 'child' : 'none');
+    const errorSummary =
+      out.errorSummary !== undefined
+        ? out.errorSummary === null
+          ? null
+          : redactDiagnosticText(out.errorSummary)
+        : haltReason === 'resource_exhausted' ||
+            haltReason === 'permission_denied' ||
+            haltReason === 'error'
+          ? redactDiagnosticText(selectOutputTail(out.combinedOutput) || out.combinedOutput) || null
+          : null;
+
     results.push({
       collection,
       checkpointFile,
@@ -304,6 +621,8 @@ export function runQuotaAwareDryRun(options?: {
       transformFailed: out.transformFailed,
       status: out.status,
       haltReason,
+      failureSource,
+      errorSummary,
       failures: out.failures,
     });
 
@@ -441,11 +760,14 @@ if (isMainModule) {
       ...cliOpts,
     });
     console.log('QUOTA_AWARE_DRY_RUN_REPORT=' + JSON.stringify(report));
+    const lastExitCode = report.results[report.results.length - 1]?.exitCode;
     process.exit(
       report.haltReason === 'resource_exhausted'
         ? QUOTA_EXIT_CODE
         : report.haltReason === 'permission_denied' || report.haltReason === 'error'
-          ? 1
+          ? typeof lastExitCode === 'number' && Number.isInteger(lastExitCode) && lastExitCode > 0
+            ? lastExitCode
+            : 1
           : 0
     );
   } catch (err) {
