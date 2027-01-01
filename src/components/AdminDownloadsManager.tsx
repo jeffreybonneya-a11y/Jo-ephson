@@ -4,11 +4,13 @@ import {
   onSnapshot,
   query,
   orderBy,
+  limit,
   doc,
   deleteDoc,
   getDocs
 } from "firebase/firestore";
 import { db } from "@/src/lib/firebase";
+import { isFirestoreQuotaCoolingDown, logFirestoreNotice } from "@/src/lib/publicStoreCache";
 import { AppDownload } from "@/src/types";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -50,8 +52,12 @@ export default function AdminDownloadsManager() {
   const [isDeletingId, setIsDeletingId] = useState<string | null>(null);
 
   useEffect(() => {
+    if (isFirestoreQuotaCoolingDown()) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
-    const q = query(collection(db, "app_downloads"), orderBy("downloadedAt", "desc"));
+    const q = query(collection(db, "app_downloads"), orderBy("downloadedAt", "desc"), limit(200));
     const unsubscribe = onSnapshot(
       q,
       (snapshot) => {
@@ -79,7 +85,7 @@ export default function AdminDownloadsManager() {
       (error: any) => {
         const msg = error?.message || String(error);
         if (error?.code === 'resource-exhausted' || msg.toLowerCase().includes('quota')) {
-          console.warn("[AdminDownloads] Firestore daily quota exceeded.");
+          logFirestoreNotice("AdminDownloads", error);
         } else {
           console.error("Error listening to app_downloads:", error);
           toast.error("Failed to load app downloads in real-time");

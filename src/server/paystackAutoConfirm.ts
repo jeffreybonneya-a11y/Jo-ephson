@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { parsePositivePesewas } from '../lib/orderPaymentGate.ts';
+import { normalizeTombstoneState, type TombstoneLookupState } from './firestoreQuotaGuard.ts';
 
 export const PAYSTACK_PENDING_EVENT_STATUSES = new Set([
   'pending',
@@ -276,7 +277,7 @@ export interface PaystackAutoConfirmAdapter {
     existingOrder: any | null
   ) => Promise<void>;
   creditReferralIfEligible?: (orderId: string, existingOrder: any) => Promise<void>;
-  isDeletedOrder?: (keys: string[]) => Promise<boolean> | boolean;
+  isDeletedOrder?: (keys: string[]) => Promise<boolean | TombstoneLookupState> | boolean | TombstoneLookupState;
   recordUnmatchedPayment?: (params: {
     orderId: string;
     reference: string;
@@ -295,6 +296,7 @@ export type WebhookProcessOutcome =
   | 'already_confirmed'
   | 'requires_review'
   | 'unmatched_deleted_order'
+  | 'deferred_tombstone_unknown'
   | 'kept_pending'
   | 'failed'
   | 'ignored';
@@ -340,9 +342,21 @@ export async function processPaystackWebhookEvent(params: {
     )
   );
 
-  // Guard: If this order was permanently deleted, NEVER recreate it, deliver it, or credit commission.
-  // If Paystack reports a successful payment for it, record it in unmatched_payments for admin review.
-  if (adapter.isDeletedOrder && (await adapter.isDeletedOrder(candidateKeys))) {
+  // Guard: Tri-state durable tombstone check.
+  // - DELETED: NEVER recreate, deliver, or credit commission; record successful payment for admin review.
+  // - UNKNOWN: NEVER treat as NOT_DELETED; defer with 503 so Paystack/reconciler retries once Firestore recovers.
+  const tombstoneState: TombstoneLookupState = adapter.isDeletedOrder
+    ? normalizeTombstoneState(await adapter.isDeletedOrder(candidateKeys))
+    : 'NOT_DELETED';
+  if (tombstoneState === 'UNKNOWN') {
+    return {
+      statusCode: 503,
+      outcome: 'deferred_tombstone_unknown',
+      orderId: resolvedId,
+      message: 'Unable to verify order deletion status; payment remains pending for retry.',
+    };
+  }
+  if (tombstoneState === 'DELETED') {
     if (event === 'charge.success' && (gatewayStatus === 'success' || gatewayStatus === 'paid')) {
       const paidPesewasRaw = Number(data?.amount);
       const validPaidPesewas =
@@ -622,12 +636,19 @@ export async function reconcilePendingPaystackOrders(params: {
       continue;
     }
 
-    if (
-      adapter.isDeletedOrder &&
-      (await adapter.isDeletedOrder(Array.from(new Set([item.id, refToCheck].filter(Boolean)))))
-    ) {
-      summary.skipped += 1;
-      continue;
+    if (adapter.isDeletedOrder) {
+      const tombState = normalizeTombstoneState(
+        await adapter.isDeletedOrder(Array.from(new Set([item.id, refToCheck].filter(Boolean))))
+      );
+      if (tombState === 'DELETED') {
+        summary.skipped += 1;
+        continue;
+      }
+      if (tombState === 'UNKNOWN') {
+        summary.stillPending += 1;
+        summary.errors += 1;
+        continue;
+      }
     }
 
     summary.checked += 1;

@@ -8,8 +8,8 @@ import {
   BASELINE_TELECEL_BUNDLES,
 } from './seoPriceTables';
 
-const PUBLIC_CACHE_STORAGE_KEY = 'dgn_public_store_cache_v1';
-const CACHE_TTL_MS = 5 * 60 * 1000;
+export const PUBLIC_CACHE_STORAGE_KEY = 'dgn_public_store_cache_v1';
+export const CACHE_TTL_MS = 5 * 60 * 1000;
 const QUOTA_COOLDOWN_MS = 2 * 60 * 1000;
 
 export function isFirestoreQuotaError(err: unknown): boolean {
@@ -66,6 +66,8 @@ interface PublicBootstrapPayload {
 let memoryBootstrap: PublicBootstrapPayload | null = null;
 let inFlightBootstrap: Promise<PublicBootstrapPayload> | null = null;
 let bootstrapNetworkSucceeded = false;
+let bootstrapSatisfied = false;
+let lastBootstrapSource: 'none' | 'cache' | 'network' | 'fallback' = 'none';
 
 const settingSubscribers = new Map<PublicSettingDocId, Set<(data: Record<string, any> | null) => void>>();
 const liveSettingUnsubs = new Map<PublicSettingDocId, () => void>();
@@ -159,6 +161,8 @@ export async function ensurePublicBootstrap(forceRefresh = false): Promise<Publi
   if (!forceRefresh) {
     const cached = readLocalBootstrap();
     if (cached && Array.isArray(cached.bundles) && cached.bundles.length > 0) {
+      bootstrapSatisfied = true;
+      lastBootstrapSource = 'cache';
       return cached;
     }
   }
@@ -176,6 +180,8 @@ export async function ensurePublicBootstrap(forceRefresh = false): Promise<Publi
         const data = await res.json().catch(() => null);
         if (data?.success) {
           bootstrapNetworkSucceeded = true;
+          bootstrapSatisfied = true;
+          lastBootstrapSource = 'network';
           const payload: PublicBootstrapPayload = {
             fetchedAt: Date.now(),
             bundles: Array.isArray(data.bundles) ? data.bundles : [],
@@ -189,7 +195,11 @@ export async function ensurePublicBootstrap(forceRefresh = false): Promise<Publi
       // Fallback safely below
     }
     const existing = readLocalBootstrap();
-    if (existing) return existing;
+    if (existing) {
+      lastBootstrapSource = 'cache';
+      return existing;
+    }
+    lastBootstrapSource = 'fallback';
     return {
       fetchedAt: Date.now(),
       bundles: getBaselineFallbackBundles(),
@@ -239,16 +249,17 @@ function updateCachedSetting(docId: PublicSettingDocId, data: Record<string, any
   });
 }
 
-function updateCachedBundles(bundles: Bundle[]) {
+export function updateCachedBundles(bundles: Bundle[], refreshTimestamp = true) {
   cachedNormalizedBundles = bundles;
-  const current = readLocalBootstrap() || {
+  const existing = readLocalBootstrap();
+  const current = existing || {
     fetchedAt: Date.now(),
     bundles: [],
     settings: {},
   };
   writeLocalBootstrap({
     ...current,
-    fetchedAt: Date.now(),
+    fetchedAt: refreshTimestamp ? Date.now() : current.fetchedAt,
     bundles,
   });
 }
@@ -362,8 +373,6 @@ export function subscribePublicSetting(
     if (!subs?.has(callback)) return;
     if (Object.prototype.hasOwnProperty.call(bootstrap.settings, docId)) {
       callback(bootstrap.settings[docId] ?? null);
-    } else if (options?.live && !isFirestoreQuotaCoolingDown()) {
-      ensureLiveSettingListener(docId);
     }
     if (options?.live && !isFirestoreQuotaCoolingDown()) {
       ensureLiveSettingListener(docId);
@@ -406,14 +415,18 @@ export function subscribePublicBundles(
 
   ensurePublicBootstrap().then((bootstrap) => {
     if (!bundleSubscribers.has(callback)) return;
-    const raw =
-      Array.isArray(bootstrap.bundles) && bootstrap.bundles.length > 0
-        ? bootstrap.bundles
-        : getBaselineFallbackBundles();
-    updateCachedBundles(raw);
+    const hasRealBundles = Array.isArray(bootstrap.bundles) && bootstrap.bundles.length > 0;
+    const raw = hasRealBundles ? bootstrap.bundles : getBaselineFallbackBundles();
+    if (hasRealBundles && lastBootstrapSource === 'network') {
+      cachedNormalizedBundles = raw;
+    } else if (hasRealBundles && lastBootstrapSource === 'cache') {
+      cachedNormalizedBundles = raw;
+    }
     callback(raw);
 
-    if ((options?.live || !bootstrapNetworkSucceeded) && !isFirestoreQuotaCoolingDown()) {
+    if (options?.live && !isFirestoreQuotaCoolingDown()) {
+      ensureLiveBundlesListener();
+    } else if (!bootstrapSatisfied && !bootstrapNetworkSucceeded && !hasRealBundles && !isFirestoreQuotaCoolingDown()) {
       ensureLiveBundlesListener();
     }
   });
@@ -434,6 +447,8 @@ export function subscribePublicBundles(
 export async function invalidatePublicCatalogCaches(scope: 'all' | 'bundles' | 'settings' = 'all') {
   memoryBootstrap = null;
   cachedNormalizedBundles = null;
+  bootstrapSatisfied = false;
+  lastBootstrapSource = 'none';
   if (typeof window !== 'undefined') {
     try {
       localStorage.removeItem(PUBLIC_CACHE_STORAGE_KEY);

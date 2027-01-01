@@ -4274,9 +4274,15 @@ export default function AdminDashboard() {
                                 size="sm"
                                 variant="outline"
                                 className="h-8 px-3 rounded-xl font-bold uppercase text-[10px] border-red-200 text-red-500 hover:bg-red-50 dark:border-red-900/40 dark:hover:bg-red-950/30 cursor-pointer flex items-center gap-1.5"
-                                onClick={() =>
-                                  deleteDoc(doc(db, "bundles", b.id))
-                                }
+                                onClick={async () => {
+                                  try {
+                                    await deleteDoc(doc(db, "bundles", b.id));
+                                    notifyAdminCacheInvalidation('bundles');
+                                    toast.success("Bundle deleted successfully");
+                                  } catch (err: any) {
+                                    toast.error(err?.message || "Failed to delete bundle");
+                                  }
+                                }}
                               >
                                 <Trash2 className="w-3 h-3" /> Delete
                               </Button>

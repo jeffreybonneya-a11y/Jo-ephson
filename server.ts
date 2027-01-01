@@ -52,11 +52,19 @@ import {
 } from './src/server/paystackAutoConfirm';
 import { testPostgresConnection } from './src/server/postgres';
 import {
+  AGENT_STORE_SLUG_CACHE_TTL_MS,
+  ORDER_STATUS_POLL_CACHE_TTL_MS,
   PAYSTACK_RECONCILE_INTERVAL_MS,
+  PUBLIC_BOOTSTRAP_CACHE_TTL_MS,
+  PUBLIC_BUNDLES_CACHE_TTL_MS,
+  PUBLIC_SETTINGS_CACHE_TTL_MS,
+  SERVICE_STATUS_CACHE_TTL_MS,
   buildSanitizedDocIds,
   buildTombstoneLookupKeys,
   serverFirestoreQuotaGuard,
   serverTombstoneCache,
+  shouldSkipReconcilerTombstoneCheck,
+  type TombstoneLookupState,
 } from './src/server/firestoreQuotaGuard';
 import {
   BASELINE_AIRTELTIGO_BUNDLES,
@@ -177,6 +185,17 @@ function isServerFirestoreQuotaError(err: any): boolean {
     return code.includes('resource-exhausted') || msg.includes('quota') || msg.includes('free daily');
 }
 
+function recordUnifiedServerQuotaExceeded(): void {
+    const { cooldownUntilMs } = serverFirestoreQuotaGuard.recordQuotaExceeded();
+    if (cooldownUntilMs > serverQuotaCooldownUntil) {
+        serverQuotaCooldownUntil = cooldownUntilMs;
+    }
+}
+
+function isUnifiedServerQuotaCoolingDown(now = Date.now()): boolean {
+    return now < serverQuotaCooldownUntil || serverFirestoreQuotaGuard.isCoolingDown(now);
+}
+
 async function getCachedOrFetch<T>(key: string, ttlMs: number, fetcher: () => Promise<T>, fallbackOnQuota?: () => T): Promise<T> {
     const now = Date.now();
     const cached = serverReadCache.get(key);
@@ -184,7 +203,7 @@ async function getCachedOrFetch<T>(key: string, ttlMs: number, fetcher: () => Pr
         return cached.value as T;
     }
 
-    if (now < serverQuotaCooldownUntil) {
+    if (isUnifiedServerQuotaCoolingDown(now)) {
         if (cached) return cached.value as T;
         if (fallbackOnQuota) return fallbackOnQuota();
     }
@@ -201,7 +220,7 @@ async function getCachedOrFetch<T>(key: string, ttlMs: number, fetcher: () => Pr
             return value;
         } catch (err: any) {
             if (isServerFirestoreQuotaError(err)) {
-                serverQuotaCooldownUntil = Date.now() + 90_000;
+                recordUnifiedServerQuotaExceeded();
                 if (cached) return cached.value as T;
                 if (fallbackOnQuota) return fallbackOnQuota();
             }
@@ -228,6 +247,28 @@ function invalidateServerReadCache(prefix?: string) {
     }
 }
 
+// Cached reader for non-PII public `settings/*` documents (never caches read/quota errors).
+// Invalidated immediately whenever admin updates settings via /api/admin/cache/invalidate.
+async function getCachedPublicSetting(
+    docId: string
+): Promise<{ exists: boolean; data: () => any; id: string; ref?: any } | null> {
+    try {
+        return await getCachedOrFetch(
+            `settings:${docId}`,
+            PUBLIC_SETTINGS_CACHE_TTL_MS,
+            async () => {
+                const snap = await serverFirestoreOps.getDoc('settings', docId);
+                if (!snap) {
+                    throw new Error(`Settings read unavailable for settings/${docId}`);
+                }
+                return snap;
+            }
+        );
+    } catch {
+        return null;
+    }
+}
+
 // Test/runtime extensible Firestore adapter (defaults to live Firebase Client SDK)
 const serverFirestoreOps = {
     getDoc: async (collectionName: string, docId: string): Promise<{ exists: boolean; data: () => any; id: string; ref?: any } | null> => {
@@ -242,7 +283,7 @@ const serverFirestoreOps = {
             };
         } catch (err: any) {
             if (isServerFirestoreQuotaError(err)) {
-                serverQuotaCooldownUntil = Date.now() + 90_000;
+                recordUnifiedServerQuotaExceeded();
             }
             console.warn(`[Server Firestore] getDoc notice (${collectionName}/${docId}):`, err.message || err);
             return null;
@@ -424,6 +465,7 @@ function recordDeletedOrArchivedOrderInLedger(keys: string[], entry: OrderAuditE
 
     for (const key of cleanKeys) {
         deletedOrderTombstones.set(key, entry);
+        invalidateServerReadCache(`order:status:${key}`);
     }
     serverTombstoneCache.markPositive(cleanKeys);
 
@@ -566,6 +608,7 @@ function recordVerifiedPayment(orderId: string, verifiedUpdate: Record<string, a
             };
         }
     }
+    invalidateServerReadCache(`order:status:${orderId}`);
     persistLocalLedgerToDisk();
 }
 
@@ -603,6 +646,7 @@ function recordAdminOrderStatusInLedger(orderId: string, statusFields: Record<st
             updatedAtIso: nowIso,
         });
     }
+    invalidateServerReadCache(`order:status:${orderId}`);
     persistLocalLedgerToDisk();
 }
 
@@ -1006,7 +1050,7 @@ async function verifyFastDeliverySettings(params: {
     let agentFee = 1.00;
 
     try {
-        const fdSettingSnap = await getFirestoreDoc('settings', 'fast_delivery');
+        const fdSettingSnap = await getCachedPublicSetting('fast_delivery');
         if (fdSettingSnap && fdSettingSnap.exists) {
             const fdData = fdSettingSnap.data();
             // Customer
@@ -1227,7 +1271,7 @@ async function calculateAuthoritativePrice(params: {
         hiddenFee = MOOLRE_PAYMENT_CHARGE;
     } else {
         try {
-            const hcSnap = await getFirestoreDoc('settings', 'hidden_charges');
+            const hcSnap = await getCachedPublicSetting('hidden_charges');
             if (hcSnap && hcSnap.exists) {
                 const hc = hcSnap.data();
                 const net = resolvedNetwork.toUpperCase();
@@ -1561,8 +1605,35 @@ app.get('/api/orders/status/:orderId', async (req, res) => {
             return res.status(400).json({ success: false, error: 'orderId is required' });
         }
 
-        const orderSnap = await getFirestoreDoc('orders', orderId);
-        const rawData = (orderSnap && orderSnap.exists) ? orderSnap.data() : findLocalOrderEntry(orderId)?.orderData;
+        // Fast path: verified terminal payment already held locally alongside access token (0 Firestore reads)
+        const localVerified = localVerifiedPayments.get(orderId);
+        const localEntry = findLocalOrderEntry(orderId);
+        let rawData: any = null;
+        if (
+            localVerified?.paymentStatus === 'success' &&
+            localVerified?.verifiedByBackend === true &&
+            localEntry?.orderData?.orderAccessToken
+        ) {
+            rawData = localEntry.orderData;
+        } else {
+            let orderSnap: { exists: boolean; data: () => any; id: string; ref?: any } | null = null;
+            try {
+                orderSnap = await getCachedOrFetch(
+                    `order:status:${orderId}`,
+                    ORDER_STATUS_POLL_CACHE_TTL_MS,
+                    async () => {
+                        const snap = await getFirestoreDoc('orders', orderId);
+                        if (!snap) {
+                            throw new Error('Order status read unavailable');
+                        }
+                        return snap;
+                    }
+                );
+            } catch {
+                orderSnap = null;
+            }
+            rawData = (orderSnap && orderSnap.exists) ? orderSnap.data() : localEntry?.orderData;
+        }
         if (!rawData) {
             return res.status(404).json({ success: false, error: 'Order not found' });
         }
@@ -2388,28 +2459,27 @@ app.get('/api/agent-store/:slug', async (req, res) => {
         const slugCandidates = Array.from(new Set([normalizedSlug, rawSlug].filter(Boolean)));
         const cacheKey = `agent_store:${normalizedSlug}`;
 
-        const cachedPublic = await getCachedOrFetch(cacheKey, 30_000, async () => {
+        const cachedPublic = await getCachedOrFetch(cacheKey, AGENT_STORE_SLUG_CACHE_TTL_MS, async () => {
             let found: { id: string; agent_name: string; agent_slug: string; prices: Record<string, any> } | null = null;
             let succeeded = false;
 
-            // 1. If Firebase Admin Service Account is configured (e.g., production), query /agents directly in parallel
+            // 1. If Firebase Admin Service Account is configured (e.g., production), query lowercase slug first
+            //    and only check the raw-case slug if distinct and lowercase returned no match (halves reads on miss).
             if (admin.apps.length > 0 && process.env.FIREBASE_SERVICE_ACCOUNT) {
                 try {
                     const { getFirestore: getAdminFirestore } = await import('firebase-admin/firestore');
                     const adminDb = fbClientConfig.firestoreDatabaseId && fbClientConfig.firestoreDatabaseId !== '(default)'
                         ? getAdminFirestore(admin.app(), fbClientConfig.firestoreDatabaseId)
                         : getAdminFirestore(admin.app());
-                    const snaps = await Promise.all(
-                        slugCandidates.map((c) => adminDb.collection('agents').where('agent_slug', '==', c).limit(1).get())
-                    );
-                    for (let i = 0; i < snaps.length; i++) {
-                        if (!snaps[i].empty) {
-                            const docSnap = snaps[i].docs[0];
+                    for (const candidate of slugCandidates) {
+                        const snap = await adminDb.collection('agents').where('agent_slug', '==', candidate).limit(1).get();
+                        if (!snap.empty) {
+                            const docSnap = snap.docs[0];
                             const docData = docSnap.data() || {};
                             found = {
                                 id: docSnap.id,
                                 agent_name: String(docData.agent_name || 'Agent'),
-                                agent_slug: String(docData.agent_slug || slugCandidates[i]),
+                                agent_slug: String(docData.agent_slug || candidate),
                                 prices: docData.prices || {},
                             };
                             break;
@@ -2417,27 +2487,26 @@ app.get('/api/agent-store/:slug', async (req, res) => {
                     }
                     succeeded = true;
                 } catch (adminErr: any) {
+                    if (isServerFirestoreQuotaError(adminErr)) recordUnifiedServerQuotaExceeded();
                     console.warn('[Agent Store] Admin SDK fallback notice:', adminErr?.message || adminErr);
                 }
             }
 
-            // 2. Query sanitized public /agent_stores collection in parallel
+            // 2. Query sanitized public /agent_stores collection (lowercase first, raw only if needed)
             if (!found) {
                 try {
                     const storeCol = clientCollection(serverClientDb, 'agent_stores');
-                    const snaps = await Promise.all(
-                        slugCandidates.map((c) =>
-                            clientGetDocs(clientQuery(storeCol, clientWhere('agent_slug', '==', c), clientLimit(1)))
-                        )
-                    );
-                    for (let i = 0; i < snaps.length; i++) {
-                        if (!snaps[i].empty) {
-                            const docSnap = snaps[i].docs[0];
+                    for (const candidate of slugCandidates) {
+                        const snap = await clientGetDocs(
+                            clientQuery(storeCol, clientWhere('agent_slug', '==', candidate), clientLimit(1))
+                        );
+                        if (!snap.empty) {
+                            const docSnap = snap.docs[0];
                             const docData = docSnap.data() || {};
                             found = {
                                 id: docData.id || docSnap.id,
                                 agent_name: String(docData.agent_name || 'Agent'),
-                                agent_slug: String(docData.agent_slug || slugCandidates[i]),
+                                agent_slug: String(docData.agent_slug || candidate),
                                 prices: docData.prices || {},
                             };
                             break;
@@ -2445,7 +2514,7 @@ app.get('/api/agent-store/:slug', async (req, res) => {
                     }
                     succeeded = true;
                 } catch (storeErr: any) {
-                    if (isServerFirestoreQuotaError(storeErr)) serverQuotaCooldownUntil = Date.now() + 90_000;
+                    if (isServerFirestoreQuotaError(storeErr)) recordUnifiedServerQuotaExceeded();
                     console.warn('[Agent Store] public agent_stores query notice:', storeErr?.message || storeErr);
                 }
             }
@@ -2690,7 +2759,7 @@ async function fetchServiceStatusMapUncached(): Promise<Record<string, any>> {
 // GET /api/service-status
 app.get('/api/service-status', async (_req, res) => {
     try {
-        const statusMap = await getCachedOrFetch('service_status', 45_000, fetchServiceStatusMapUncached);
+        const statusMap = await getCachedOrFetch('service_status', SERVICE_STATUS_CACHE_TTL_MS, fetchServiceStatusMapUncached);
         return res.json({ success: true, statuses: statusMap });
     } catch (err: any) {
         const msg = err?.message || String(err);
@@ -2739,12 +2808,12 @@ app.get('/api/public/bootstrap', async (_req, res) => {
     try {
         const payload = await getCachedOrFetch(
             'public:bootstrap',
-            60_000,
+            PUBLIC_BOOTSTRAP_CACHE_TTL_MS,
             async () => {
                 const [bundlesResult, serviceStatusResult, ...settingSnaps] = await Promise.all([
                     getLiveBundlesForSeo(),
-                    getCachedOrFetch('service_status', 45_000, fetchServiceStatusMapUncached),
-                    ...PUBLIC_BOOTSTRAP_SETTING_DOCS.map((id) => serverFirestoreOps.getDoc('settings', id)),
+                    getCachedOrFetch('service_status', SERVICE_STATUS_CACHE_TTL_MS, fetchServiceStatusMapUncached),
+                    ...PUBLIC_BOOTSTRAP_SETTING_DOCS.map((id) => getCachedPublicSetting(id)),
                 ]);
 
                 const settings: Record<string, any> = {};
@@ -2881,18 +2950,47 @@ app.post('/api/admin/sync-payments', async (req, res) => {
             if (!orderId) continue;
             const payRef = String(item?.paymentReference || '').trim();
             const itemKeys = [orderId, payRef, String(item?.reference || '').trim()].filter(Boolean);
+            // 1. Always reject locally tombstoned or archived orders first (0 Firestore reads).
             if (
                 hasLocalOrderTombstone(itemKeys) ||
-                isOrderArchivedOrDeleted(localOrderLedger.get(orderId)?.orderData) ||
-                (await isOrderTombstonedDurable(itemKeys, String(req.headers['authorization'] || '').slice(7).trim()))
+                isOrderArchivedOrDeleted(localOrderLedger.get(orderId)?.orderData)
             ) {
                 continue;
             }
             const cached =
                 localVerifiedPayments.get(orderId) ||
                 (payRef ? localVerifiedPayments.get(payRef) : null);
+            const hasCachedSuccess = Boolean(cached && cached.paymentStatus === 'success');
 
-            if (cached && cached.paymentStatus === 'success') {
+            // 2. Skip manual MoMo direct and Moolre orders BEFORE durable tombstone reads (they have their own modules).
+            const methodLower = String(item?.paymentMethod || '').toLowerCase().trim();
+            const providerLower = String(item?.payment_provider || '').toLowerCase().trim();
+            if (
+                !hasCachedSuccess &&
+                (methodLower === 'momo_direct' ||
+                    methodLower === 'momo' ||
+                    methodLower === 'manual_momo' ||
+                    methodLower === 'moolre' ||
+                    providerLower === 'moolre')
+            ) {
+                continue;
+            }
+
+            // 3. Skip stale (>48h) uncached orders BEFORE durable tombstone reads.
+            const ageMs = item?.createdAtMs ? (Date.now() - Number(item.createdAtMs)) : 0;
+            if (!hasCachedSuccess && ageMs > 48 * 60 * 60 * 1000) continue;
+
+            // 4. Durable tri-state tombstone check before returning any verified update or querying Paystack.
+            const syncTombState = await isOrderTombstonedDurable(
+                itemKeys,
+                String(req.headers['authorization'] || '').slice(7).trim()
+            );
+            if (syncTombState === 'DELETED' || syncTombState === 'UNKNOWN') {
+                // DELETED: block resurrection. UNKNOWN: leave pending and retry when Firestore is reachable.
+                continue;
+            }
+
+            if (hasCachedSuccess && cached) {
                 const ledgerStatus = String(localOrderLedger.get(orderId)?.orderData?.status || '').toLowerCase().trim();
                 const cachedStatus = String(cached.status || '').toLowerCase().trim();
                 const preservedStatus = ACTIVE_FULFILLMENT_STATUSES.has(ledgerStatus)
@@ -2913,22 +3011,7 @@ app.post('/api/admin/sync-payments', async (req, res) => {
                 continue;
             }
 
-            // Skip manual MoMo direct and Moolre orders (Moolre has its own verification & callback module)
-            const methodLower = String(item?.paymentMethod || '').toLowerCase().trim();
-            const providerLower = String(item?.payment_provider || '').toLowerCase().trim();
-            if (
-                methodLower === 'momo_direct' ||
-                methodLower === 'momo' ||
-                methodLower === 'manual_momo' ||
-                methodLower === 'moolre' ||
-                providerLower === 'moolre'
-            ) {
-                continue;
-            }
-
             // Live Paystack verification for recent pending orders (within 48h)
-            const ageMs = item?.createdAtMs ? (Date.now() - Number(item.createdAtMs)) : 0;
-            if (ageMs > 48 * 60 * 60 * 1000) continue;
             if (liveGatewayChecks >= MAX_LIVE_CHECKS) continue;
 
             liveGatewayChecks++;
@@ -3522,22 +3605,22 @@ function sanitizeFirestoreDocId(raw: string): string {
 async function isOrderTombstonedDurable(
     rawKeys: Array<string | undefined | null>,
     idToken?: string
-): Promise<boolean> {
+): Promise<TombstoneLookupState> {
     const cleanKeys = Array.from(new Set(rawKeys.map((k) => String(k || '').trim()).filter(Boolean)));
-    if (cleanKeys.length === 0) return false;
+    if (cleanKeys.length === 0) return 'NOT_DELETED';
     if (hasLocalOrderTombstone(cleanKeys)) {
         serverTombstoneCache.markPositive(cleanKeys);
-        return true;
+        return 'DELETED';
     }
 
     const cached = serverTombstoneCache.lookup(cleanKeys);
-    if (cached !== null) {
-        return cached;
-    }
+    if (cached === true) return 'DELETED';
+    if (cached === false) return 'NOT_DELETED';
 
-    // During active quota cooldown, avoid hammering Firestore; local & cached positives already returned above.
+    // During active quota cooldown, avoid hammering Firestore; local & cached positives already returned DELETED above.
+    // Return UNKNOWN (fail-closed) and NEVER cache as negative.
     if (serverFirestoreQuotaGuard.isCoolingDown()) {
-        return false;
+        return 'UNKNOWN';
     }
 
     // Primary: single array-contains-any lookup on tombstoneKeys (1 read).
@@ -3562,7 +3645,7 @@ async function isOrderTombstonedDurable(
             if (!querySnap.empty) {
                 serverFirestoreQuotaGuard.recordSuccess();
                 serverTombstoneCache.markPositive(cleanKeys);
-                return true;
+                return 'DELETED';
             }
             if (safeDocIds.length > 0) {
                 const legacySnap = await tombstonesCol
@@ -3573,24 +3656,27 @@ async function isOrderTombstonedDurable(
                 serverFirestoreQuotaGuard.recordSuccess();
                 if (!legacySnap.empty) {
                     serverTombstoneCache.markPositive(cleanKeys);
-                    return true;
+                    return 'DELETED';
                 }
                 serverTombstoneCache.markNegative(cleanKeys);
-                return false;
+                return 'NOT_DELETED';
             }
             querySucceeded = true;
             serverFirestoreQuotaGuard.recordSuccess();
             serverTombstoneCache.markNegative(cleanKeys);
-            return false;
+            return 'NOT_DELETED';
         } catch (adminErr: any) {
             if (isServerFirestoreQuotaError(adminErr)) {
                 const { cooldownMs, shouldLog } = serverFirestoreQuotaGuard.recordQuotaExceeded();
+                if (cooldownMs > 0) {
+                    serverQuotaCooldownUntil = Math.max(serverQuotaCooldownUntil, Date.now() + cooldownMs);
+                }
                 if (shouldLog) {
                     console.warn(
                         `[Deleted Order Tombstone Check] Firestore quota exhausted; backing off for ${Math.round(cooldownMs / 1000)}s.`
                     );
                 }
-                return false;
+                return 'UNKNOWN';
             }
             if (!idToken || !isAdminSdkPermissionError(adminErr)) {
                 console.warn('[Deleted Order Tombstone Check]:', adminErr?.message || adminErr);
@@ -3632,19 +3718,22 @@ async function isOrderTombstonedDurable(
             );
             if (resp.status === 429) {
                 const { cooldownMs, shouldLog } = serverFirestoreQuotaGuard.recordQuotaExceeded();
+                if (cooldownMs > 0) {
+                    serverQuotaCooldownUntil = Math.max(serverQuotaCooldownUntil, Date.now() + cooldownMs);
+                }
                 if (shouldLog) {
                     console.warn(
                         `[Deleted Order Tombstone Check] Firestore REST quota exhausted (429); backing off for ${Math.round(cooldownMs / 1000)}s.`
                     );
                 }
-                return false;
+                return 'UNKNOWN';
             }
             if (resp.status === 200 && Array.isArray(resp.data)) {
                 const hit = resp.data.some((row: any) => Boolean(row?.document));
                 if (hit) {
                     serverFirestoreQuotaGuard.recordSuccess();
                     serverTombstoneCache.markPositive(cleanKeys);
-                    return true;
+                    return 'DELETED';
                 }
                 if (safeDocIds.length > 0 && !serverFirestoreQuotaGuard.isCoolingDown()) {
                     const legacyResp = await axios.post(
@@ -3676,33 +3765,42 @@ async function isOrderTombstonedDurable(
                     );
                     if (legacyResp.status === 429) {
                         const { cooldownMs, shouldLog } = serverFirestoreQuotaGuard.recordQuotaExceeded();
+                        if (cooldownMs > 0) {
+                            serverQuotaCooldownUntil = Math.max(serverQuotaCooldownUntil, Date.now() + cooldownMs);
+                        }
                         if (shouldLog) {
                             console.warn(
                                 `[Deleted Order Tombstone Check] Firestore REST legacy lookup quota exhausted (429); backing off for ${Math.round(cooldownMs / 1000)}s.`
                             );
                         }
-                        return false;
+                        return 'UNKNOWN';
                     }
                     if (legacyResp.status === 200 && Array.isArray(legacyResp.data)) {
                         serverFirestoreQuotaGuard.recordSuccess();
                         const legacyHit = legacyResp.data.some((row: any) => Boolean(row?.document));
                         if (legacyHit) {
                             serverTombstoneCache.markPositive(cleanKeys);
-                            return true;
+                            return 'DELETED';
                         }
                         serverTombstoneCache.markNegative(cleanKeys);
-                        return false;
+                        return 'NOT_DELETED';
                     }
-                    return false;
+                    return 'UNKNOWN';
+                }
+                if (safeDocIds.length > 0 && serverFirestoreQuotaGuard.isCoolingDown()) {
+                    return 'UNKNOWN';
                 }
                 serverFirestoreQuotaGuard.recordSuccess();
                 serverTombstoneCache.markNegative(cleanKeys);
-                return false;
+                return 'NOT_DELETED';
             }
-        } catch {}
+            return 'UNKNOWN';
+        } catch {
+            return 'UNKNOWN';
+        }
     }
 
-    return false;
+    return 'UNKNOWN';
 }
 
 async function writeDurableDeletedOrderTombstone(
@@ -3844,7 +3942,7 @@ const serverChristmasOps = {
     getSettings: async (): Promise<{ exists: boolean; christmasEnabled: boolean; updatedAt?: any; updatedBy?: string }> => {
         return getCachedOrFetch(
             'settings:christmas',
-            45_000,
+            PUBLIC_SETTINGS_CACHE_TTL_MS,
             async () => {
                 const docSnap = await serverFirestoreOps.getDoc('settings', 'christmas');
                 if (!docSnap) {
@@ -4394,7 +4492,7 @@ async function handleAdminDeleteOrder(req: express.Request, res: express.Respons
                     return !check.exists;
                 },
                 isTombstoned: (orderId) => deletedOrderTombstones.has(orderId),
-                isDurableTombstoned: (keys) => isOrderTombstonedDurable(keys, idToken),
+                isDurableTombstoned: async (keys) => (await isOrderTombstonedDurable(keys, idToken)) === 'DELETED',
                 writeDurableTombstone: (primaryDocId, keys, entry) =>
                     writeDurableDeletedOrderTombstone(primaryDocId, keys, entry, idToken),
                 recordTombstone: (keys, entry) => recordDeletedOrArchivedOrderInLedger(keys, entry),
@@ -4585,7 +4683,7 @@ app.post('/api/agent-access/prepare-order', async (req, res) => {
         // 2. Read authoritative Agent Access fee from Firestore settings/agent_store
         let unlockPrice = 50;
         try {
-            const settingsSnap = await getFirestoreDoc('settings', 'agent_store');
+            const settingsSnap = await getCachedPublicSetting('agent_store');
             if (settingsSnap && settingsSnap.exists && typeof settingsSnap.data()?.price === 'number' && !Number.isNaN(settingsSnap.data()!.price)) {
                 unlockPrice = Number(settingsSnap.data()!.price);
             }
@@ -5095,7 +5193,7 @@ async function handlePaystackInitialize(req: express.Request, res: express.Respo
         if (isAirtimeRequest) {
             try {
                 let airtimeSettings: any = { enabled: true, serviceCharge: 1.00 };
-                const airtimeSettingsSnap = await getFirestoreDoc('settings', 'airtime');
+                const airtimeSettingsSnap = await getCachedPublicSetting('airtime');
                 if (airtimeSettingsSnap && airtimeSettingsSnap.exists) {
                     airtimeSettings = { ...airtimeSettings, ...airtimeSettingsSnap.data() };
                 }
@@ -5395,7 +5493,8 @@ async function updateFirestoreOrderPaymentStatus(
             String(orderData?.paymentReference || '').trim(),
             String(agentData?.paymentReference || '').trim(),
         ].filter(Boolean);
-        if (await isOrderTombstonedDurable(deleteCheckKeys)) {
+        const deleteTombState = await isOrderTombstonedDurable(deleteCheckKeys);
+        if (deleteTombState === 'DELETED') {
             if (paymentStatus === "success") {
                 await recordUnmatchedDeletedOrderPayment({
                     orderId: targetId,
@@ -5410,6 +5509,10 @@ async function updateFirestoreOrderPaymentStatus(
                 });
             }
             console.warn(`[Deleted Order Guard] Refusing to update or reconstruct deleted order ${targetId}`);
+            return;
+        }
+        if (deleteTombState === 'UNKNOWN') {
+            console.warn(`[Deleted Order Guard] Tombstone status UNKNOWN for ${targetId}; leaving order unchanged for retry.`);
             return;
         }
 
@@ -5973,15 +6076,10 @@ async function handlePaystackVerificationRequest(req: express.Request, res: expr
                 updatedAt: clientServerTimestamp()
             };
 
-            recordVerifiedPayment(resolvedId, {
-                ...orderPayload,
-                orderId: resolvedId
-            });
-
             const effectiveAgentUnlockData = existingData || localOrderLedger.get(resolvedId)?.orderData || null;
 
-            // Guard: Never recreate a permanently deleted order during payment verification.
-            // Record the successful payment in unmatched_payments for administrative review instead.
+            // Guard: Never record verified payment or recreate a permanently deleted order.
+            // Check tri-state tombstone BEFORE recordVerifiedPayment so DELETED/UNKNOWN fail closed.
             const verifyDeleteKeys = [
                 reference,
                 resolvedId,
@@ -5989,7 +6087,8 @@ async function handlePaystackVerificationRequest(req: express.Request, res: expr
                 String(existingData?.paymentReference || '').trim(),
                 String(existingData?.paystackReference || '').trim(),
             ].filter(Boolean);
-            if (await isOrderTombstonedDurable(verifyDeleteKeys)) {
+            const verifyTombState = await isOrderTombstonedDurable(verifyDeleteKeys);
+            if (verifyTombState === 'DELETED') {
                 await recordUnmatchedDeletedOrderPayment({
                     orderId: resolvedId,
                     reference,
@@ -6008,6 +6107,19 @@ async function handlePaystackVerificationRequest(req: express.Request, res: expr
                     error: 'This order was previously deleted. Your payment has been recorded for administrative review — please contact support.',
                 });
             }
+            if (verifyTombState === 'UNKNOWN') {
+                return res.status(503).json({
+                    success: false,
+                    verified: false,
+                    code: 'ORDER_VERIFICATION_DEFERRED',
+                    error: 'Could not confirm order status right now due to a temporary database delay. Your payment remains safe and will be confirmed automatically shortly.',
+                });
+            }
+
+            recordVerifiedPayment(resolvedId, {
+                ...orderPayload,
+                orderId: resolvedId
+            });
 
             if (resolvedOrder.snap && resolvedOrder.snap.exists) {
                 await updateFirestoreDoc('orders', resolvedId, orderPayload);
@@ -6332,9 +6444,12 @@ async function runBackgroundPaystackReconciliation() {
                 serverFirestoreQuotaGuard.recordSuccess();
                 for (const docSnap of snap.docs) {
                     const d = docSnap.data() || {};
-                    if (await isOrderTombstonedDurable([docSnap.id, d.id, d.reference, d.paymentReference, d.paystackReference])) continue;
                     const createdMs = extractTimestampMs(d.createdAt) || 0;
-                    if (createdMs && createdMs < cutoffMs) continue;
+                    const tombstoneKeys = [docSnap.id, d.id, d.reference, d.paymentReference, d.paystackReference];
+                    if (hasLocalOrderTombstone(tombstoneKeys)) continue;
+                    if (shouldSkipReconcilerTombstoneCheck(d, cutoffMs, createdMs)) continue;
+                    const recTombState = await isOrderTombstonedDurable(tombstoneKeys);
+                    if (recTombState === 'DELETED' || recTombState === 'UNKNOWN') continue;
                     candidatesMap.set(docSnap.id, {
                         id: docSnap.id,
                         paymentReference: d.paymentReference || docSnap.id,
@@ -6407,7 +6522,7 @@ app.post('/api/paystack-webhook', async (req, res) => {
         );
 
         return res.status(result.statusCode).json({
-            status: true,
+            status: result.statusCode < 400,
             outcome: result.outcome,
             ...(result.reviewReason ? { reviewReason: result.reviewReason } : {}),
             message: result.message,
@@ -6798,13 +6913,13 @@ let cachedSeoBundles: any[] = [];
 let lastSeoBundleFetch = 0;
 async function getLiveBundlesForSeo() {
   const now = Date.now();
-  if (cachedSeoBundles.length > 0 && (now - lastSeoBundleFetch) < 120000) {
+  if (cachedSeoBundles.length > 0 && (now - lastSeoBundleFetch) < PUBLIC_BUNDLES_CACHE_TTL_MS) {
     return cachedSeoBundles;
   }
   try {
     const bundles = await getCachedOrFetch(
       'bundles:all',
-      120_000,
+      PUBLIC_BUNDLES_CACHE_TTL_MS,
       async () => {
         const snap = await clientGetDocs(clientCollection(serverClientDb, "bundles"));
         return snap.docs.map(doc => ({ id: doc.id, ...doc.data() as any }));
@@ -6814,7 +6929,7 @@ async function getLiveBundlesForSeo() {
     cachedSeoBundles = bundles;
     lastSeoBundleFetch = now;
   } catch (err: any) {
-    if (isServerFirestoreQuotaError(err)) serverQuotaCooldownUntil = Date.now() + 90_000;
+    if (isServerFirestoreQuotaError(err)) recordUnifiedServerQuotaExceeded();
     console.warn("[SEO Server Bundles] Notice fetching live bundles:", err.message || err);
   }
   return cachedSeoBundles;

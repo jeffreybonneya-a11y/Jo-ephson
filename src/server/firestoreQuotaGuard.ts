@@ -1,13 +1,79 @@
 export const PAYSTACK_RECONCILE_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes (down from 60s)
 export const TOMBSTONE_POSITIVE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours (deletions are immutable)
-export const TOMBSTONE_NEGATIVE_TTL_MS = 5 * 60 * 1000; // 5 minutes (reduces repeat reads on active orders)
+export const TOMBSTONE_NEGATIVE_TTL_MS = 15 * 60 * 1000; // 15 minutes (3x reconciler interval; avoids 0% hit rate)
 export const TOMBSTONE_CACHE_MAX_ENTRIES = 2000;
+export const PUBLIC_SETTINGS_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes (invalidated on admin save)
+export const PUBLIC_BUNDLES_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes (invalidated on admin save)
+export const PUBLIC_BOOTSTRAP_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes (invalidated on admin save)
+export const SERVICE_STATUS_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes (invalidated on admin PATCH)
+export const AGENT_STORE_SLUG_CACHE_TTL_MS = 3 * 60 * 1000; // 3 minutes
+export const ORDER_STATUS_POLL_CACHE_TTL_MS = 3 * 1000; // 3s micro-cache for checkout polling (invalidated on verify/status change)
+export type TombstoneLookupState = 'DELETED' | 'NOT_DELETED' | 'UNKNOWN';
+
+export function normalizeTombstoneState(value: boolean | TombstoneLookupState | null | undefined): TombstoneLookupState {
+  if (value === true || value === 'DELETED') return 'DELETED';
+  if (value === false || value === 'NOT_DELETED') return 'NOT_DELETED';
+  return 'UNKNOWN';
+}
+
 export const QUOTA_BACKOFF_SCHEDULE_MS = [
   2 * 60 * 1000, // 2m
   5 * 60 * 1000, // 5m
   15 * 60 * 1000, // 15m
   30 * 60 * 1000, // 30m cap
 ] as const;
+
+const TERMINAL_PAID_OR_SKIP_PAYMENT_STATUSES = new Set([
+  'success',
+  'successful',
+  'paid',
+  'completed',
+  'delivered',
+  'failed',
+  'cancelled',
+  'refunded',
+]);
+
+/**
+ * Pure pre-filter run BEFORE querying Firestore `deleted_orders` tombstones.
+ * Returns true for records that cannot or must not be reconciled by the Paystack reconciler
+ * (archived/deleted, older than cutoffMs, Moolre/manual-MoMo, or already paid/terminal).
+ * Does NOT skip eligible pending Paystack orders.
+ */
+export function shouldSkipReconcilerTombstoneCheck(
+  data: Record<string, any> | null | undefined,
+  cutoffMs: number,
+  createdMs = 0
+): boolean {
+  if (!data || typeof data !== 'object') return true;
+  if (
+    data.archived === true ||
+    data.isArchived === true ||
+    data.deleted === true ||
+    data.isDeleted === true
+  ) {
+    return true;
+  }
+  if (createdMs > 0 && createdMs < cutoffMs) {
+    return true;
+  }
+  const methodLower = String(data.paymentMethod || '').toLowerCase().trim();
+  const providerLower = String(data.payment_provider || '').toLowerCase().trim();
+  if (
+    methodLower === 'moolre' ||
+    providerLower === 'moolre' ||
+    methodLower === 'momo_direct' ||
+    methodLower === 'momo' ||
+    methodLower === 'manual_momo'
+  ) {
+    return true;
+  }
+  const payStatus = String(data.paymentStatus || '').toLowerCase().trim();
+  if (TERMINAL_PAID_OR_SKIP_PAYMENT_STATUSES.has(payStatus)) {
+    return true;
+  }
+  return false;
+}
 
 export function isServerFirestoreQuotaError(err: unknown): boolean {
   if (!err) return false;
