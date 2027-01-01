@@ -13,7 +13,10 @@ import {
   DEFAULT_PHASE_6_3_MAX_PER_COLLECTION,
   DEFAULT_PHASE_6_3_MAX_TOTAL_READS,
   DEFAULT_PRIORITY_COLLECTIONS,
+  hasExplicitMigrationEnv,
+  parseWrapperCliOptions,
   QUOTA_EXIT_CODE,
+  resolveWrapperSourceEnv,
   runQuotaAwareDryRun,
   SKIPPED_ALREADY_SAMPLED_COLLECTIONS,
   validatePlanOptions,
@@ -248,6 +251,73 @@ function runTests() {
   assert.equal(migrateSrc.includes('HaltReason=BUDGET_REACHED'), true);
   assert.equal(migrateSrc.includes('process.exitCode = QUOTA_EXIT_CODE'), true);
   pass('migrate_ts_emits_quota_halt_markers');
+
+  // 11. Windows / standalone local execution accepts explicit process.env without /proc
+  const winEnv: NodeJS.ProcessEnv = {
+    Path: 'C:\\Windows\\System32;C:\\Program Files\\nodejs',
+    PATHEXT: '.COM;.EXE;.BAT;.CMD',
+    SystemRoot: 'C:\\Windows',
+    ComSpec: 'C:\\Windows\\System32\\cmd.exe',
+    FIREBASE_MIGRATION_SERVICE_ACCOUNT: makeValidEnv().FIREBASE_MIGRATION_SERVICE_ACCOUNT,
+    FIREBASE_PROJECT_ID: EXPECTED_MIGRATION_FIREBASE_PROJECT_ID,
+    FIREBASE_DATABASE_ID: EXPECTED_MIGRATION_FIREBASE_DATABASE_ID,
+    NEON_DEV_DATABASE_URL: `postgresql://user:pass@${DEFAULT_DEV_ENDPOINT_ID}.example.neon.tech/${DEFAULT_DEV_DATABASE_NAME}`,
+    FIREBASE_SERVICE_ACCOUNT: '{"project_id":"should-be-stripped"}',
+    DATABASE_URL: 'postgresql://prod:secret@prod.example.neon.tech/prod',
+  };
+  assert.equal(hasExplicitMigrationEnv(winEnv), true);
+  assert.equal(resolveWrapperSourceEnv(winEnv, 'win32'), winEnv);
+  const winIsolated = buildIsolatedMigrationEnv(winEnv);
+  assert.equal(winIsolated.SystemRoot, 'C:\\Windows');
+  assert.equal(winIsolated.PATHEXT, '.COM;.EXE;.BAT;.CMD');
+  assert.equal(winIsolated.NEON_DEV_DATABASE_URL, winEnv.NEON_DEV_DATABASE_URL);
+  assert.equal('FIREBASE_SERVICE_ACCOUNT' in winIsolated, false);
+  assert.equal('DATABASE_URL' in winIsolated, false);
+
+  // Missing explicit env on Windows fails cleanly with redacted error (never checks /proc)
+  assert.throws(
+    () => resolveWrapperSourceEnv({ DATABASE_URL: 'postgresql://prod:secret@prod.example.neon.tech/prod' }, 'win32'),
+    /Never falling back to FIREBASE_SERVICE_ACCOUNT or DATABASE_URL/
+  );
+  pass('windows_standalone_env_without_proc');
+
+  // 12. CLI parser validates read caps and rejects unknown flags
+  const parsedOpts = parseWrapperCliOptions([
+    '--approved',
+    '--max-total-reads=50',
+    '--max-per-collection=20',
+    '--collections=users,agents,orders',
+  ]);
+  assert.equal(parsedOpts.maxTotalReads, 50);
+  assert.equal(parsedOpts.maxPerCollection, 20);
+  assert.deepEqual(parsedOpts.collections, ['users', 'agents', 'orders']);
+  assert.throws(() => parseWrapperCliOptions(['--max-total-reads=0']), /positive integer/);
+  assert.throws(() => parseWrapperCliOptions(['--unknown-flag']), /Unknown CLI flag/);
+
+  // 50-read cap stops accurately at 50 across 3 collections (20 + 20 + 10)
+  const capCalls: number[] = [];
+  const capReport = runQuotaAwareDryRun({
+    sourceEnv: winEnv,
+    maxTotalReads: 50,
+    maxPerCollection: 20,
+    executor: ({ cap }) => {
+      capCalls.push(cap);
+      return {
+        exitCode: 0,
+        combinedOutput: '[Migration] HaltReason=BUDGET_REACHED',
+        readsUsed: cap,
+        processed: cap,
+        transformSucceeded: cap,
+        transformFailed: 0,
+        status: 'paused_quota',
+        failures: [],
+      };
+    },
+  });
+  assert.deepEqual(capCalls, [20, 20, 10]);
+  assert.equal(capReport.totalAdditionalReads, 50);
+  assert.equal(capReport.dryRun, true);
+  pass('cli_options_and_50_read_cap_enforcement');
 
   console.log(`ALL_QUOTA_AWARE_DRY_RUN_TESTS_PASSED=${passed}`);
 }

@@ -82,15 +82,35 @@ export function getDefaultCheckpointFile(
 }
 
 export function buildIsolatedMigrationEnv(sourceEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  return {
-    PATH: sourceEnv.PATH || process.env.PATH,
-    HOME: sourceEnv.HOME || process.env.HOME,
-    NODE_ENV: sourceEnv.NODE_ENV || process.env.NODE_ENV,
-    FIREBASE_MIGRATION_SERVICE_ACCOUNT: sourceEnv.FIREBASE_MIGRATION_SERVICE_ACCOUNT,
-    FIREBASE_PROJECT_ID: sourceEnv.FIREBASE_PROJECT_ID,
-    FIREBASE_DATABASE_ID: sourceEnv.FIREBASE_DATABASE_ID,
-    NEON_DEV_DATABASE_URL_V2: sourceEnv.NEON_DEV_DATABASE_URL_V2,
-  };
+  const isolated: NodeJS.ProcessEnv = {};
+  const passthroughKeys = [
+    'PATH',
+    'Path',
+    'PATHEXT',
+    'SystemRoot',
+    'ComSpec',
+    'TEMP',
+    'TMP',
+    'APPDATA',
+    'USERPROFILE',
+    'HOME',
+    'NODE_ENV',
+    'FIREBASE_MIGRATION_SERVICE_ACCOUNT',
+    'FIREBASE_PROJECT_ID',
+    'FIREBASE_DATABASE_ID',
+    'NEON_DEV_DATABASE_URL_V2',
+    'NEON_DEV_DATABASE_URL',
+  ];
+  for (const key of passthroughKeys) {
+    const val = sourceEnv[key] ?? (key === 'PATH' ? process.env.PATH : key === 'HOME' ? process.env.HOME : key === 'NODE_ENV' ? process.env.NODE_ENV : undefined);
+    if (val !== undefined) {
+      isolated[key] = val;
+    }
+  }
+  // Explicitly ensure production variables are never present.
+  delete isolated.FIREBASE_SERVICE_ACCOUNT;
+  delete isolated.DATABASE_URL;
+  return isolated;
 }
 
 export function classifyHaltReason(
@@ -164,10 +184,12 @@ function defaultSpawnExecutor(params: {
   checkpointFile: string;
 }): CollectionExecutorOutput {
   const before = readCheckpointDeltas(params.checkpointFile, params.collection);
-  const res = spawnSync('npx', params.args, {
+  const npxCmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
+  const res = spawnSync(npxCmd, params.args, {
     env: params.env,
     encoding: 'utf8',
     stdio: 'pipe',
+    shell: process.platform === 'win32',
   });
   const combinedOutput = `${res.stdout || ''}\n${res.stderr || ''}`;
   const after = readCheckpointDeltas(params.checkpointFile, params.collection);
@@ -313,6 +335,29 @@ export function runQuotaAwareDryRun(options?: {
   };
 }
 
+export function hasExplicitMigrationEnv(env: NodeJS.ProcessEnv): boolean {
+  const hasSa = Boolean(env.FIREBASE_MIGRATION_SERVICE_ACCOUNT?.trim());
+  const hasDevDb = Boolean(env.NEON_DEV_DATABASE_URL_V2?.trim() || env.NEON_DEV_DATABASE_URL?.trim());
+  return hasSa && hasDevDb;
+}
+
+export function resolveWrapperSourceEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform
+): NodeJS.ProcessEnv {
+  // Prefer explicitly supplied environment variables (Windows PowerShell, macOS, Linux).
+  if (hasExplicitMigrationEnv(env)) {
+    return env;
+  }
+  // Optional fallback only on Linux containers exposing /proc.
+  if (platform === 'linux' && fs.existsSync('/proc')) {
+    return getBackendRuntimeEnv();
+  }
+  throw new Error(
+    'Missing explicit migration environment variables (FIREBASE_MIGRATION_SERVICE_ACCOUNT and NEON_DEV_DATABASE_URL_V2 or NEON_DEV_DATABASE_URL). Never falling back to FIREBASE_SERVICE_ACCOUNT or DATABASE_URL.'
+  );
+}
+
 function getBackendRuntimeEnv(): NodeJS.ProcessEnv {
   for (const entry of fs.readdirSync('/proc')) {
     if (!/^\d+$/.test(entry)) continue;
@@ -325,7 +370,7 @@ function getBackendRuntimeEnv(): NodeJS.ProcessEnv {
           const idx = pair.indexOf('=');
           if (idx > 0) env[pair.slice(0, idx)] = pair.slice(idx + 1);
         }
-        if (env.FIREBASE_MIGRATION_SERVICE_ACCOUNT && env.NEON_DEV_DATABASE_URL_V2) {
+        if (hasExplicitMigrationEnv(env)) {
           return env;
         }
       }
@@ -334,32 +379,77 @@ function getBackendRuntimeEnv(): NodeJS.ProcessEnv {
   throw new Error('Could not locate backend runtime environment containing migration credentials.');
 }
 
+export function parseWrapperCliOptions(args: string[]): {
+  collections?: FirestoreCollectionName[];
+  maxTotalReads?: number;
+  maxPerCollection?: number;
+} {
+  let collections: FirestoreCollectionName[] | undefined;
+  let maxTotalReads: number | undefined;
+  let maxPerCollection: number | undefined;
+
+  for (const arg of args) {
+    if (arg === '--approved' || arg === '--execute') continue;
+    if (arg.startsWith('--max-total-reads=')) {
+      const n = Number(arg.slice('--max-total-reads='.length));
+      if (!Number.isInteger(n) || n < 1) {
+        throw new Error('--max-total-reads must be a positive integer.');
+      }
+      maxTotalReads = n;
+    } else if (arg.startsWith('--max-per-collection=')) {
+      const n = Number(arg.slice('--max-per-collection='.length));
+      if (!Number.isInteger(n) || n < 1) {
+        throw new Error('--max-per-collection must be a positive integer.');
+      }
+      maxPerCollection = n;
+    } else if (arg.startsWith('--collections=')) {
+      collections = arg
+        .slice('--collections='.length)
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean) as FirestoreCollectionName[];
+    } else {
+      throw new Error(`Unknown CLI flag "${arg}".`);
+    }
+  }
+  return { collections, maxTotalReads, maxPerCollection };
+}
+
 const isMainModule =
   Boolean(process.argv[1]) &&
   import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
 if (isMainModule) {
-  // Explicit safety lock: this wrapper NEVER executes live Firestore reads unless --approved is passed.
-  const args = process.argv.slice(2);
-  if (args.includes('--execute')) {
-    console.error('[QuotaAwareDryRun] Refusing --execute. This wrapper is strictly dry-run only.');
-    process.exit(1);
-  }
-  if (!args.includes('--approved')) {
-    console.error(
-      '[QuotaAwareDryRun] Refusing to read live Firestore without explicit --approved flag.'
-    );
-    process.exit(1);
-  }
+  try {
+    // Explicit safety lock: this wrapper NEVER executes live Firestore reads unless --approved is passed.
+    const args = process.argv.slice(2);
+    if (args.includes('--execute')) {
+      console.error('[QuotaAwareDryRun] Refusing --execute. This wrapper is strictly dry-run only.');
+      process.exit(1);
+    }
+    if (!args.includes('--approved')) {
+      console.error(
+        '[QuotaAwareDryRun] Refusing to read live Firestore without explicit --approved flag.'
+      );
+      process.exit(1);
+    }
 
-  const runtimeEnv = getBackendRuntimeEnv();
-  const report = runQuotaAwareDryRun({ sourceEnv: runtimeEnv });
-  console.log('QUOTA_AWARE_DRY_RUN_REPORT=' + JSON.stringify(report));
-  process.exit(
-    report.haltReason === 'resource_exhausted'
-      ? QUOTA_EXIT_CODE
-      : report.haltReason === 'permission_denied' || report.haltReason === 'error'
-        ? 1
-        : 0
-  );
+    const cliOpts = parseWrapperCliOptions(args);
+    const runtimeEnv = resolveWrapperSourceEnv(process.env);
+    const report = runQuotaAwareDryRun({
+      sourceEnv: runtimeEnv,
+      ...cliOpts,
+    });
+    console.log('QUOTA_AWARE_DRY_RUN_REPORT=' + JSON.stringify(report));
+    process.exit(
+      report.haltReason === 'resource_exhausted'
+        ? QUOTA_EXIT_CODE
+        : report.haltReason === 'permission_denied' || report.haltReason === 'error'
+          ? 1
+          : 0
+    );
+  } catch (err) {
+    console.error('[QuotaAwareDryRun] Aborted:', redactSensitiveText(err));
+    process.exit(1);
+  }
 }
